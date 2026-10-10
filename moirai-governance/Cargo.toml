@@ -1,0 +1,87 @@
+[package]
+name = "moirai-governance"
+version = "0.1.0"
+edition = "2024"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "The governance plane: one signed membership log governing many Moirai model logs"
+
+[dependencies]
+# One direction only. This crate takes `Hash`, `Gref` and the admission-oracle
+# trait from the protocol crate; the protocol crate takes nothing from here and
+# must never be made to, or the workspace stops building. `cargo tree` is the
+# check.
+# `serde` is on because the governance stream travels: a `Hash` inside a
+# governance operation's predecessor list has to encode the same way it does
+# inside a gref, and that codec lives behind the protocol crate's own feature.
+# It adds no cryptography there and no arrow back to this crate.
+moirai-protocol = { path = "../moirai-protocol", features = ["serde"] }
+# The reference Ed25519 implementation, pure Rust, and the only signature crate
+# in the workspace. `ring`'s Ed25519 is already in the lockfile through
+# `reqwest`, and was rejected for two reasons: it reaches the tree only through
+# `moirai-network`, which `moirai-protocol` does not depend on, and it compiles
+# assembly, which would end the pure-Rust build property the `flate2` comment
+# in `moirai-network/Cargo.toml` was written to protect.
+#
+# Default features are `fast`, `std` and `zeroize`. `batch` is on for
+# `verify_batch`, which checks a frame's signatures as one equation instead of
+# one each: measured at 19 µs per signature against 40 for `verify_strict`, on
+# the path that is 98 % of a governed replica's receive cost. It pulls `merlin`
+# — a transcript, for the deterministic nonces the batch equation needs — and
+# `rand_core`, which nothing here calls: keypairs are still built from an
+# explicit 32-byte seed, so the entropy decision remains this crate's and is
+# visible in `key.rs` rather than buried in a dependency's default.
+ed25519-dalek = { version = "2.2", features = ["batch"], optional = true }
+# The two checks `verify_strict` makes and the batch equation does not: a
+# signature commitment that is not a curve point, and one of small order. Not a
+# new tree — `ed25519-dalek` is built on it — and named here because
+# `key::verify_batch` would otherwise be quietly weaker than the single-signature
+# path beside it. See `PublicKey::verify` for what that strictness buys.
+curve25519-dalek = { version = "4.1", optional = true }
+# SHA-256, at 32 bytes, because that is the width the gref size arithmetic in
+# `moirai-protocol::governance::hash` assumes. BLAKE3 is faster and would add a
+# dependency tree `ed25519-dalek` does not already bring; the hash is computed
+# once per governance operation, which is the rare path.
+sha2 = "0.10"
+# Operating-system entropy for a fresh keypair, and nothing else. Already in the
+# tree through `reqwest`'s TLS stack. Named here because a signing key seeded
+# from a clock or a process id is not a signing key.
+#
+# `std` is on so that its error type is a `std::error::Error` and can be the
+# source of ours; without it the failure would have to be flattened into a
+# string and the operating system's own reason lost.
+getrandom = { version = "0.3", features = ["std"], optional = true }
+# Library error types are enumerations with messages; writing the `Display` arm
+# by hand is how one drifts from its variant. Already in the lockfile.
+thiserror = "2.0"
+# The wire form of a governance operation, and the payload bytes a model
+# signature covers. `serde` alone would not do: a signature is over bytes, and
+# the only encoder the workspace already agrees on is the one every transport
+# in it uses, so the payload preimage is `serde_json::to_vec` of the operation
+# and the argument for its determinism is in `model.rs` rather than assumed.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# A public key, a signature and a hash all travel as base64 rather than as
+# arrays of JSON numbers: 44 characters against up to 129 for the same
+# thirty-two bytes. Already in the workspace through `moirai-protocol`'s own
+# `Hash` codec and through `moirai-network`.
+base64 = "0.22"
+
+[features]
+# Full D2, the default: Ed25519 identity, per-operation governance signing,
+# batch-verified model signing, the equivocation void rule and the signed
+# membership head. Turning it off is D2-lite — the unsigned safety kernel
+# (membership DAG, fold, mask, fence) for a closed deployment of mutually
+# trusting replicas, and the paper's ablation baseline. The lite build must
+# carry none of the curve crates, which `cargo tree` can check in one line.
+default = ["crypto"]
+crypto = ["dep:ed25519-dalek", "dep:curve25519-dalek", "dep:getrandom"]
+
+# The bootstrap tool mints in the mode it is built in: signed operations under
+# the default `crypto` feature, unsigned lite ones under
+# `--no-default-features` — one command either way, because the two arms' hash
+# spaces never meet and a rig must be able to mint for whichever build its
+# replicas run. (This block used to pin `required-features = ["crypto"]`, from
+# when minting an admission was necessarily signing.)

@@ -205,6 +205,18 @@ where
         self.tcsb.stability()
     }
 
+    /// Deliver every received event that is causally ready.
+    ///
+    /// The entry point a governance host calls after it applies a governance
+    /// operation. No admission gate is wired into delivery here, so nothing is
+    /// held and this is the same drain [`IsReplica::receive`] runs: on an
+    /// up-to-date replica it delivers nothing.
+    pub fn drain_ready(&mut self) {
+        while let Some(e) = self.tcsb.next_causally_ready() {
+            self.deliver(e);
+        }
+    }
+
     /// The log this replica hosts.
     pub fn log_id(&self) -> &LogId {
         self.tcsb.log_id()
