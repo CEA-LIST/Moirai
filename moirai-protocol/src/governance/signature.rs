@@ -26,7 +26,7 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 #[cfg(feature = "test_utils")]
 use deepsize::DeepSizeOf;
 
-use crate::event::Event;
+use crate::{event::Event, log_id::LogId};
 
 /// Length in bytes of the public key an [`EventSignature`] names its author by.
 pub const AUTHOR_LEN: usize = 32;
@@ -261,6 +261,45 @@ pub trait EventAuthenticator<O>: Debug {
     /// exactly what the path did before this existed.
     fn attest_batch(&self, events: &[Event<O>]) -> Vec<Attestation> {
         events.iter().map(|event| self.attest(event)).collect()
+    }
+
+    /// Sign `event` as an operation of the log `log_id`: the destination-bound
+    /// preimage of note 28 section 2.2 (`moirai/model/v2\0`, field 2 the whole
+    /// log id text).
+    ///
+    /// The entry point a governed `Tcsb` signs through, with its own log id
+    /// and never one a caller or a frame supplies, so that an operation
+    /// re-addressed to a sibling log does not verify there. The log-id-less
+    /// methods above keep their bytes for the callers that predate the
+    /// binding; no replica calls them. `None` by default: an authenticator
+    /// that does not implement the binding signs nothing.
+    fn sign_for(&self, _log_id: &LogId, _event: &Event<O>) -> Option<EventSignature> {
+        None
+    }
+
+    /// The name of `event` as an operation of the log `log_id`: a hash of the
+    /// destination-bound preimage. `None` by default.
+    fn digest_for(
+        &self,
+        _log_id: &LogId,
+        _event: &Event<O>,
+    ) -> Option<crate::governance::hash::Hash> {
+        None
+    }
+
+    /// Both answers about `event` as an operation of the log `log_id`, which
+    /// is the receiving `Tcsb`'s own. [`Attestation::default`] by default:
+    /// unproven and unnamed.
+    fn attest_for(&self, _log_id: &LogId, _event: &Event<O>) -> Attestation {
+        Attestation::default()
+    }
+
+    /// [`EventAuthenticator::attest_for`] over a frame, in frame order.
+    fn attest_batch_for(&self, log_id: &LogId, events: &[Event<O>]) -> Vec<Attestation> {
+        events
+            .iter()
+            .map(|event| self.attest_for(log_id, event))
+            .collect()
     }
 }
 

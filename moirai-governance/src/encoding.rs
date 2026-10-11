@@ -52,6 +52,22 @@ pub(crate) const DOMAIN: &[u8] = b"moirai/governance-lite/v1\0";
 /// ordinary work into an admission it never authored.
 pub(crate) const MODEL_DOMAIN: &[u8] = b"moirai/model/v1\0";
 
+/// Domain separator for the destination-bound model preimage (note 28 section
+/// 2.2, DT.18; exercised by DT.12a on the event path).
+///
+/// The sixteen bytes every model signature and every model digest a governed
+/// `Tcsb` makes or checks begins with. Field 2 of that preimage is the log id
+/// of the `Tcsb` that issues or receives the operation, so an operation
+/// re-addressed to a sibling log does not verify there. [`MODEL_DOMAIN`] stays
+/// for the log-id-less entry points the older callers use; no replica builds a
+/// v1 preimage or tries one as a fallback.
+pub(crate) const MODEL_V2_DOMAIN: &[u8] = b"moirai/model/v2\0";
+
+/// The encoding byte of the destination-bound model preimage: `1` in the
+/// crypto and the lite builds alike (note 28 section 2.2), where
+/// [`ENCODING_VERSION`] differs between them.
+pub(crate) const MODEL_V2_ENCODING_VERSION: u8 = 1;
+
 /// An append-only buffer that writes values in a self-delimiting form.
 ///
 /// # Why not `serde_json`, which is already in the workspace
@@ -86,11 +102,18 @@ impl CanonicalWriter {
     /// the first thing in the buffer precisely so that no reader has to get to
     /// the end to know which kind of thing it is holding.
     pub(crate) fn for_domain(domain: &[u8]) -> Self {
+        Self::for_domain_version(domain, ENCODING_VERSION)
+    }
+
+    /// Start a preimage under an explicit domain separator and an explicit
+    /// encoding byte, for a domain whose byte does not follow the build
+    /// ([`MODEL_V2_DOMAIN`]).
+    pub(crate) fn for_domain_version(domain: &[u8], version: u8) -> Self {
         let mut writer = Self {
             buf: Vec::with_capacity(128),
         };
         writer.raw(domain);
-        writer.u8(ENCODING_VERSION);
+        writer.u8(version);
         writer
     }
 
