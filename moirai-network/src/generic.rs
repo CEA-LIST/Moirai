@@ -2035,7 +2035,15 @@ where
                 let Some(log) = self.logs.get_mut(log_id) else {
                     return;
                 };
-                log.replica.adopt(snapshot, state);
+                if let Err(refused) = log.replica.adopt(snapshot, state) {
+                    eprintln!(
+                        "[{}] did not adopt {}'s state for log {}: {}; falling back to a \
+                         delta sync",
+                        self.replica_id, from, log_id, refused
+                    );
+                    self.request_delta_sync(log_id, from);
+                    return;
+                }
                 let stability = log.replica.stability();
                 eprintln!(
                     "[{}] adopted state from {} for log {}: {} members, stable prefix {}, {} events above it",

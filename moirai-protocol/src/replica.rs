@@ -11,7 +11,7 @@ use crate::{
     broadcast::{
         internalizer::{Interner, SharedInterner, lock_interner},
         message::{BatchMessage, EventMessage, SinceMessage},
-        tcsb::{IsTcsb, IssueRefused, IssueWitness, StabilitySnapshot},
+        tcsb::{AdoptRefused, IsTcsb, IssueRefused, IssueWitness, StabilitySnapshot},
     },
     crdt::{eval::EvalNested, query::QueryOperation},
     event::Event,
@@ -354,15 +354,29 @@ where
         self.tcsb.snapshot()
     }
 
-    /// Take over a donor's state wholesale.
+    /// Take over a donor's state wholesale, or say why not.
     ///
     /// The log and the causal bookkeeping have to move together: a matrix clock
     /// claiming operations the log does not contain would make the joiner
     /// silently reject them as duplicates forever.
+    ///
+    /// Only a fresh joiner adopts (ported from `eab1c73`): a replica that has
+    /// delivered anything, or whose admission gate is holding refused work, is
+    /// refused with nothing changed. Read "no history" as "nothing delivered"
+    /// alone and a replica holding a whole partition's work would discard its
+    /// hold and install, from the donor, exactly what its gate refused.
     #[cfg(feature = "serde")]
-    pub fn adopt(&mut self, snapshot: StateSnapshot<L::Op>, state: L) {
+    pub fn adopt(&mut self, snapshot: StateSnapshot<L::Op>, state: L) -> Result<(), AdoptRefused> {
+        let stability = self.tcsb.stability();
+        if stability.delivered > 0 || stability.held > 0 {
+            return Err(AdoptRefused {
+                delivered: stability.delivered,
+                held: stability.held,
+            });
+        }
         self.tcsb.adopt(snapshot);
         self.state = state;
+        Ok(())
     }
 
     fn deliver(&mut self, event: Event<L::Op>) {

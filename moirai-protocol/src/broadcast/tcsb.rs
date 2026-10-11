@@ -104,6 +104,38 @@ pub enum IssueWitness {
     },
 }
 
+/// Why [`Replica::adopt`](crate::replica::Replica::adopt) refused a state
+/// transfer (ported from `eab1c73`).
+///
+/// A state transfer replaces a replica's causal bookkeeping wholesale, which is
+/// sound only on a fresh joiner. A replica that has delivered nothing can still
+/// be sitting on work its own gate refused: adopting there would discard the
+/// hold silently and install, from the donor, exactly the operations the local
+/// gate had refused.
+///
+/// A struct rather than a bare `()` because the two numbers are what a caller
+/// puts in the line explaining why a joiner fell back to a delta sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdoptRefused {
+    /// Operations this replica has already delivered.
+    pub delivered: usize,
+    /// Operations this replica's admission gate is holding.
+    pub held: usize,
+}
+
+impl std::fmt::Display for AdoptRefused {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a replica with {} delivered and {} held operations is not a fresh \
+             joiner; a state transfer would replace both",
+            self.delivered, self.held
+        )
+    }
+}
+
+impl std::error::Error for AdoptRefused {}
+
 /// A read-only view of the causal-stability bookkeeping behind a replica.
 ///
 /// Deliberately *not* behind `test_utils`. Causal stability is the quantity
@@ -114,19 +146,36 @@ pub enum IssueWitness {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StabilitySnapshot {
     /// Per-replica stable sequence number, keyed by replica id. Everything at
-    /// or below it has been delivered by *every* known replica, so it can be
+    /// or below it has been delivered by *every* counted replica, so it can be
     /// compacted out of the PO-Log.
+    ///
+    /// Counted, not merely known (as at `eab1c73`): a principal the
+    /// governance plane does not count occupies a matrix-clock row, but that
+    /// row is masked out of the minimum, and it is left out here too so that
+    /// the report and the frontier describe the same member set. Under the
+    /// always-admit default nothing is ever masked.
     pub stable_version: Vec<(ReplicaIdOwned, Seq)>,
     /// `stable_version` summed: the length of the causally stable prefix. This
     /// is the number that stops advancing when a member goes silent.
     pub stable_prefix: usize,
     /// Operations this replica has delivered locally, stable or not.
     pub delivered: usize,
-    /// Replicas this replica has ever heard of. Never shrinks today — there is
-    /// no eviction, which is precisely the problem phase 2 addresses.
+    /// Replicas in this replica's stability denominator: the counted rows.
+    ///
+    /// A principal with no admission behind it is masked out of the
+    /// denominator and out of this count (as at `eab1c73`). Under the
+    /// always-admit default it is every replica this one has heard of.
     pub known_replicas: usize,
     /// Events received but not yet causally deliverable.
     pub pending: usize,
+    /// Events the admission gate refused to deliver and refused to drop (the
+    /// hold), counted apart from `pending`, which is causal lag and resolves
+    /// when predecessors arrive, while this is governance lag (ported from
+    /// `eab1c73`).
+    pub held: usize,
+    /// Operations the hold declined to buffer because it was full. See
+    /// [`MAX_HELD_PER_ORIGIN`] (ported from `eab1c73`).
+    pub dropped_holds: u64,
     /// Events retained for replay because they are not yet stable everywhere.
     ///
     /// The outbox is pruned only when the stable version advances
@@ -486,7 +535,11 @@ pub trait IsTcsb<O> {
     ///
     /// Only sound for a replica with no history of its own — see
     /// [`StateSnapshot`] — because it takes over the donor's index ordering
-    /// instead of merging into its own.
+    /// instead of merging into its own. [`Replica::adopt`] checks that
+    /// precondition, held operations included, and refuses with
+    /// [`AdoptRefused`].
+    ///
+    /// [`Replica::adopt`]: crate::replica::Replica::adopt
     #[cfg(feature = "serde")]
     fn adopt(&mut self, snapshot: StateSnapshot<O>);
     /// Return the replica IDs of all members in the system
@@ -963,8 +1016,13 @@ where
         // Iterate the resolver rather than the version: a `Version`'s entry
         // vector is grown lazily, so a replica that is known but has not yet
         // contributed an operation has no entry and would be missed.
+        //
+        // Filtered by the mask (as at `eab1c73`): the report and the frontier
+        // quantify over the same counted rows. Under the always-admit default
+        // nothing is masked and nothing changes.
         let stable_version: Vec<(ReplicaIdOwned, Seq)> = (0..resolver.len())
             .map(ReplicaIdx)
+            .filter(|idx| self.matrix_clock.is_admitted(*idx))
             .map(|idx| {
                 let id = resolver
                     .resolve(idx)
@@ -976,10 +1034,12 @@ where
 
         StabilitySnapshot {
             stable_prefix: stable_version.iter().map(|(_, seq)| seq).sum(),
+            known_replicas: stable_version.len(),
             stable_version,
             delivered: self.matrix_clock.origin_version().sum(),
-            known_replicas: resolver.len(),
             pending: self.inbox.len(),
+            held: self.held.values().map(BTreeMap::len).sum(),
+            dropped_holds: self.dropped_holds,
             retained: self.outbox.values().map(BTreeMap::len).sum(),
         }
     }
@@ -1796,6 +1856,12 @@ pub trait IsTcsbTest<O>: IsTcsb<O> {
     where
         O: 'a;
     fn outbox_len(&self) -> usize;
+    /// The operations the admission gate is holding back (ported from
+    /// `eab1c73`).
+    fn held<'a>(&'a self) -> impl Iterator<Item = &'a Event<O>>
+    where
+        O: 'a;
+    fn held_len(&self) -> usize;
     /// The member table this log shares with its node's other logs.
     fn interner(&self) -> &SharedInterner;
 }
@@ -1848,6 +1914,17 @@ where
             .values()
             .map(|events_by_seq| events_by_seq.len())
             .sum()
+    }
+
+    fn held<'a>(&'a self) -> impl Iterator<Item = &'a Event<O>>
+    where
+        O: 'a,
+    {
+        self.held.values().flat_map(BTreeMap::values)
+    }
+
+    fn held_len(&self) -> usize {
+        self.held.values().map(BTreeMap::len).sum()
     }
 
     fn interner(&self) -> &SharedInterner {

@@ -167,6 +167,37 @@ impl MatrixClock {
             .map(|(_, version)| version)
     }
 
+    /// The pointwise minimum over the rows of `members`, a member set the
+    /// caller supplies (ported from `eab1c73`, the deletion query).
+    ///
+    /// Not the folding frontier: it ignores the mask, keeps no floor and is
+    /// never called from the delivery path, so it can answer below the
+    /// frontier `column_wise_min_incremental` reports. An empty member set
+    /// answers zero everywhere, and a member this clock has no row for
+    /// contributes zero rather than vanishing from the scan: a deletion rule
+    /// must never be told an epoch is closed that a member it cannot see never
+    /// acknowledged.
+    ///
+    /// # Complexity
+    /// `O(n * m)` for `n` columns and `m` supplied members.
+    pub fn min_over(&self, members: &[ReplicaIdx]) -> Version {
+        let mut min = Version::new(self.origin_idx, self.resolver.clone());
+        for col in 0..self.resolver.len() {
+            let col_idx = ReplicaIdx(col);
+            let value = members
+                .iter()
+                .map(|idx| {
+                    self.entries
+                        .get(*idx)
+                        .map_or(0, |row| row.seq_by_idx(col_idx))
+                })
+                .min()
+                .unwrap_or(0);
+            min.set_by_idx(col_idx, value);
+        }
+        min
+    }
+
     /// Add zero rows until the clock has `len` of them.
     ///
     /// The resolver a clock is indexed by can be shared with other logs on the
