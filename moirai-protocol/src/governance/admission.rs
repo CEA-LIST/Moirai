@@ -6,7 +6,7 @@ use std::fmt::Debug;
 use crate::{
     event::{id::EventId, lamport::Lamport},
     governance::{gref::Gref, hash::Hash, signature::Authorship, stability::StableFrontier},
-    replica::ReplicaId,
+    replica::{ReplicaId, ReplicaIdOwned},
 };
 
 /// What the delivery path is allowed to do with an operation.
@@ -274,6 +274,57 @@ pub trait AdmissionOracle: Debug {
     /// governs nobody never demotes anybody, which is the behaviour every
     /// replica in this workspace had before the mask could move downwards.
     fn governs_principal(&self, _id: &ReplicaId) -> bool {
+        false
+    }
+
+    /// Decide whether a principal belongs in this replica's stability
+    /// denominator, which is not the same question as whether it may write
+    /// here yet.
+    ///
+    /// DT.40, rule R1m. A principal the cluster has invited to a writing role
+    /// and not yet approved may already be writing: its operations are held
+    /// until the approval and released by it. If the frontier may pass what
+    /// that principal had seen while it waits, a released write is delivered
+    /// below operations already folded as stable, and a copy that arrives
+    /// after the frontier moved is dropped as stale before the gate sees it.
+    /// Counting the invitee keeps every frontier behind it until its first
+    /// operation is delivered here or an effective withdrawal removes it.
+    ///
+    /// Defaults to [`AdmissionOracle::admits_principal`], the denominator
+    /// every oracle had before this method existed.
+    fn counts_principal(&self, id: &ReplicaId) -> bool {
+        self.admits_principal(id)
+    }
+
+    /// The principals every governed log must hold a row for, whether or not
+    /// this replica has heard from them yet.
+    ///
+    /// A counted principal with no matrix-clock row constrains nothing, and a
+    /// row is otherwise created only when a frame from or about that principal
+    /// arrives, by which time the frontier may have passed what it had seen.
+    /// `Tcsb::refresh_denominator` gives every id listed here a row. Empty by
+    /// default: an oracle with no governance plane names nobody.
+    fn pending_principals(&self) -> Vec<ReplicaIdOwned> {
+        Vec::new()
+    }
+
+    /// Whether `id` must hold an issue witness before its first operation in
+    /// a log (DT.40, the readiness contract).
+    ///
+    /// `false` by default, and on a plane with no pinned roster, so that every
+    /// existing deployment and test issues exactly as before. A governed node
+    /// that pins its roster answers `true` for every principal outside it.
+    fn issue_witness_required(&self, _id: &ReplicaId) -> bool {
+        false
+    }
+
+    /// Whether the governance cut `gref` names, folded, counts `id` in the
+    /// stability denominator (DT.40, the readiness contract).
+    ///
+    /// Asked about the declared cut of a delivered marker, or about a
+    /// transfer's verified donor heads. `false` by default and for a cut this
+    /// replica cannot fold.
+    fn counts_at(&self, _gref: &Gref, _id: &ReplicaId) -> bool {
         false
     }
 

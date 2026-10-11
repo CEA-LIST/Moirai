@@ -56,7 +56,7 @@ use moirai_protocol::{
         signature::Authorship,
         stability::StableFrontier,
     },
-    replica::ReplicaId,
+    replica::{ReplicaId, ReplicaIdOwned},
 };
 
 use crate::{
@@ -158,6 +158,51 @@ pub struct GovPlane {
     /// the cut. Monotone, which is the honest shape — a principal that was
     /// revoked and later re-approved is in both sets, and the admit answer wins.
     decided: BTreeSet<String>,
+    /// The display form of every principal invited to a writing role whose
+    /// invitation stands at the local heads: not admitted (the fold drops an
+    /// admitted invitee from its invitations) and not withdrawn by an
+    /// effective decision ([`GovView::withdrawn`]). Refreshed with the fold.
+    ///
+    /// DT.40, rule R1m. Counted in the stability denominator and given a row
+    /// in every hosted log as soon as this replica applies the invitation, so
+    /// that no member's frontier passes what the invitee had seen while its
+    /// approval is pending. Derived from the fold and never from
+    /// [`GovPlane::decided`]: a `Revoke` a member signed, or one below its
+    /// quorum, enters the DAG and `decided` on receipt, and must not end the
+    /// invitee's protection. An invitation to the observer role is left out:
+    /// that seat writes nothing, and counting it would stop every frontier for
+    /// good.
+    invitees: BTreeSet<String>,
+    /// The display form of every principal whose winning decision at the local
+    /// heads is a withdrawal ([`GovView::withdrawn`]): a `Revoke`, or the
+    /// retiring half of a `Succeed`, that the fold carried and arbitration
+    /// chose. Refreshed with the fold.
+    ///
+    /// DT.40, rule R1m-f. The gate's question "decided against" reads this set
+    /// and not [`GovPlane::decided`], which takes a withdrawal-shaped operation
+    /// on receipt whatever its authority: the effective-withdrawal rule that
+    /// ends an invitee's place in the denominator (this type's `invitees`
+    /// field) also decides whether an operation reaches the fence.
+    withdrawn: BTreeSet<String>,
+    /// The effective decision behind each principal in `withdrawn`, by display
+    /// form: the identity the fold gives the carried withdrawal that
+    /// arbitration chose ([`GovView::withdrawals`]). Refreshed with the fold.
+    ///
+    /// DT.40, rule R1m-f-p. What the durable fence record names as the
+    /// withdrawal a fenced operation raced ([`GovPlane::record_fence`]), in
+    /// place of [`GovPlane::revocations`], the last withdrawal-shaped operation
+    /// this replica applied, which can be one without authority and depends on
+    /// the order the withdrawals reached it in.
+    withdrawals: BTreeMap<String, Hash>,
+    /// The writers of the roster this node started from, once the node has
+    /// pinned it (DT.40, the readiness contract).
+    ///
+    /// A principal in it is counted in every hosted log from that log's
+    /// creation, at every member that loaded the same roster before hosting
+    /// anything, so its first operation in any log can be below no member's
+    /// frontier. Every other principal needs an issue witness per log. `None`
+    /// until pinned, which keeps every existing deployment and test as it was.
+    roster: Option<BTreeSet<String>>,
     /// The governance operation that withdrew each principal in
     /// [`GovPlane::decided`] that was withdrawn by one.
     ///
@@ -206,12 +251,19 @@ impl GovPlane {
         let local = local_view(&dag, &mut memo);
         let writers = model_writers(&local);
         let decided = writers.clone();
+        let invitees = pending_invitees(&local);
+        let withdrawn = withdrawn_in(&local);
+        let withdrawals = withdrawals_in(&local);
         Self {
             dag,
             local,
             memo,
             writers,
             decided,
+            invitees,
+            withdrawn,
+            withdrawals,
+            roster: None,
             revocations: BTreeMap::new(),
             fences: FenceLedger::default(),
             pending: Pending::default(),
@@ -423,9 +475,18 @@ impl GovPlane {
     fn refold(&mut self) {
         self.local = local_view(&self.dag, &mut self.memo);
         self.writers = model_writers(&self.local);
+        // DT.40, rule R1m-f: the gate's withdrawn set, from the fold and
+        // refreshed with the writer set; see this type's `withdrawn` field.
+        self.withdrawn = withdrawn_in(&self.local);
+        // DT.40, rule R1m-f-p: the decision behind each withdrawal, which the
+        // fence record names; see this type's `withdrawals` field.
+        self.withdrawals = withdrawals_in(&self.local);
         // Union rather than assignment: `decided` accumulates withdrawals from
         // the history and the fold only ever contributes the current members.
         self.decided.extend(self.writers.iter().cloned());
+        // DT.40: from the fold, so only an effective withdrawal removes an
+        // invitee; see this type's `invitees` field.
+        self.invitees = pending_invitees(&self.local);
     }
 
     /// Whether this plane's history has decided about a principal at all.
@@ -501,6 +562,86 @@ impl GovPlane {
     /// [`Observer`]: Role::Observer
     pub fn admits_principal(&self, id: &ReplicaId) -> bool {
         self.writers.contains(id)
+    }
+
+    /// Whether a principal belongs in this replica's stability denominator:
+    /// a model writer at the local heads, or a pending invitee to a writing
+    /// role (DT.40, rule R1m).
+    ///
+    /// Wider than [`GovPlane::admits_principal`] on purpose, and only for the
+    /// denominator: the gate still holds every operation of an invitee until
+    /// its approval.
+    pub fn counts_principal(&self, id: &ReplicaId) -> bool {
+        self.writers.contains(id) || self.invitees.contains(id)
+    }
+
+    /// The principals every hosted log gives a counted row as soon as this
+    /// plane names them: members approved to write model operations, and
+    /// pending invitees (DT.40, rule R1m).
+    ///
+    /// Members as well as invitees because a governed log on
+    /// `akira/detune-component` has the bootstrap set {own id}, so an approved
+    /// member this replica has not heard from yet would otherwise have no row
+    /// and the same first-write race as an invitee; this also covers a member
+    /// approved with no invitation, and an invitation and approval that arrive
+    /// in one batch. Members and not admins: the cluster's administrator may
+    /// hold no replica at all (the offline founder key), and a counted row
+    /// that never advances would stop every frontier for good. A deployment
+    /// in which an administrator writes model operations is outside this rule.
+    pub fn pending_principals(&self) -> Vec<String> {
+        self.local
+            .members()
+            .iter()
+            .filter(|(_, membership)| membership.role() == Role::Member)
+            .map(|(principal, _)| principal.display_id())
+            .chain(self.invitees.iter().cloned())
+            .collect()
+    }
+
+    /// Pin the roster this node started from: the model writers in the fold at
+    /// `heads` (DT.40, the readiness contract).
+    ///
+    /// Called once by the node after loading its configured roster and before
+    /// hosting any log, with the roster's heads from configuration rather than
+    /// whatever the plane holds at a restart. A second call changes nothing.
+    pub fn pin_roster(&mut self, heads: &[Hash]) -> Result<(), GovernanceError> {
+        if self.roster.is_none() {
+            let view = self.dag.fold(heads)?;
+            self.roster = Some(model_writers(&view));
+        }
+        Ok(())
+    }
+
+    /// The pinned roster, if the node pinned one.
+    pub fn roster(&self) -> Option<&BTreeSet<String>> {
+        self.roster.as_ref()
+    }
+
+    /// Whether `id` needs an issue witness before its first operation in a
+    /// log: a roster is pinned and `id` is not in it (DT.40).
+    pub fn issue_witness_required(&self, id: &ReplicaId) -> bool {
+        self.roster
+            .as_ref()
+            .is_some_and(|roster| !roster.contains(id))
+    }
+
+    /// Whether the governance state at the cut `gref` names makes `id`
+    /// counted in the stability denominator (rule R1m: a model writer or a
+    /// pending invitee) (DT.40, the readiness contract).
+    ///
+    /// A fold at the cut, not memoized: the gate reads the plane under a
+    /// shared lock and the memo needs a mutable one. Asked only while a log
+    /// has issued nothing, once per delivered operation until one witnesses
+    /// readiness, and answered `false` at once for a principal the local heads
+    /// do not count, so a stranger costs one lookup per delivery. An empty
+    /// cut, or one this replica cannot fold, counts nobody.
+    pub fn counts_at(&self, gref: &Gref, id: &ReplicaId) -> bool {
+        if gref.is_empty() || !self.counts_principal(id) {
+            return false;
+        }
+        self.dag
+            .fold(gref.heads())
+            .is_ok_and(|view| counted_in(&view, id))
     }
 
     /// The governance plane's answer about one model operation.
@@ -603,7 +744,14 @@ impl GovPlane {
         // two alike — see `GovView::role_of` — and the difference is exactly
         // what separates a revoked founder from one G has never been asked
         // about.
-        let withdrawn = !admitted && self.decided.contains(id);
+        //
+        // DT.40, rule R1m-f: decided against by an effective withdrawal, read
+        // from the fold at the local heads, never from `decided`, which takes a
+        // withdrawal-shaped operation on receipt whatever its authority. A
+        // `Revoke` a member signed, or one below its quorum, must not open the
+        // fence to a pending invitee: a survivor's tie would then admit the
+        // invitee's operation before this replica applies its approval.
+        let withdrawn = !admitted && self.withdrawn.contains(id);
         let allowed = match request.authorship() {
             Authorship::Refuted => false,
             Authorship::Proven => admitted,
@@ -656,13 +804,16 @@ impl GovPlane {
     /// `revocations` are filled in the same statement, and which refuses rather
     /// than assuming a race.
     fn fence_verdict(&self, id: &ReplicaId, request: &AdmissionRequest<'_>) -> Verdict {
-        let (Some(subject), Some(revocation)) = (request.digest(), self.revocations.get(id)) else {
+        let (Some(subject), Some(_)) = (request.digest(), self.revocations.get(id)) else {
             return Verdict::Unauthorized;
         };
         if self.fences.has_survived(&subject) {
             return Verdict::Survived;
         }
-        if self.declared_after(revocation, request.gref()) {
+        // DT.40, rule R1m-f: "had been told" is read at the writer's declared
+        // cut with the same effective-withdrawal rule, not from the last
+        // withdrawal-shaped operation this replica happened to apply.
+        if self.declared_withdrawn(id, request.gref()) {
             return Verdict::Unauthorized;
         }
         let admits = |author: &str| self.writers.contains(author);
@@ -673,32 +824,37 @@ impl GovPlane {
         }
     }
 
-    /// Whether a governance operation lies in the causal past of a declared cut.
+    /// Whether the cut a writer declared already shows it withdrawn.
     ///
     /// The concurrency test, and the only place the gref is read as more than an
-    /// existence check. A writer whose declared cut *contains* its own
-    /// revocation had applied that revocation before it wrote, so its operation
-    /// is not concurrent with anything: it is defiance, and it is refused
-    /// permanently.
+    /// existence check. A writer whose declared cut, folded, has it withdrawn by
+    /// an effective decision had applied that withdrawal before it wrote, so its
+    /// operation is not concurrent with anything: it is defiance, and it is
+    /// refused permanently.
     ///
-    /// An empty cut declares no governance context at all and therefore contains
+    /// DT.40, rule R1m-f. At `eab1c73` this asked whether the cut contained the
+    /// last withdrawal-shaped operation this replica applied for the principal
+    /// (`revocations`), whatever its authority, so two replicas holding the
+    /// same operations answered differently when an ineffective and an
+    /// effective withdrawal reached them in different orders. A fold of the cut
+    /// answers alike at every replica, and a withdrawal without authority or
+    /// quorum in the cut does not count as having been told.
+    ///
+    /// An empty cut declares no governance context at all and therefore shows
     /// nothing, which reads as concurrent — the honest answer for an operation
-    /// issued by a replica that was not running a plane when it wrote.
-    ///
-    /// `O(|G|)` and paid only for a revoked writer's operation, which is the one
-    /// path in the system where it is not the common case.
-    fn declared_after(&self, revocation: &Hash, gref: &Gref) -> bool {
+    /// issued by a replica that was not running a plane when it wrote. A cut
+    /// this plane cannot fold answers "not withdrawn", which errs towards the
+    /// fence, as before. Not memoized: the gate reads the plane under a shared
+    /// lock and the fold memo needs a mutable one. Paid only for an effectively
+    /// withdrawn writer's operation, at each consultation until it survives or
+    /// is refused.
+    fn declared_withdrawn(&self, id: &ReplicaId, gref: &Gref) -> bool {
         if gref.is_empty() {
             return false;
         }
         self.dag
-            .cut(gref.heads())
-            // A cut this plane cannot build is one whose heads it does not hold,
-            // and `verdict` only reaches here once the cut resolved. Answering
-            // "not after" errs towards the fence, which holds rather than
-            // refuses, which is the direction every default at this boundary
-            // takes.
-            .is_ok_and(|cut| cut.contains(revocation))
+            .fold(gref.heads())
+            .is_ok_and(|view| withdrawn_in(&view).contains(id))
     }
 
     /// Record what an arriving operation says about other operations.
@@ -711,6 +867,14 @@ impl GovPlane {
     /// anything, so a replica with no authenticator records nothing. And a
     /// refuted claim is not evidence of what its named author said, because its
     /// named author did not say it.
+    ///
+    /// DT.40, rule R1m-f-p (DT.42): in the crypto build the second filter
+    /// takes only a proven claim ([`records_evidence`]). An unsigned frame is
+    /// `Unproven`, not refuted, and the origin it claims is a name anybody may
+    /// type; recorded under that name, it let a frame no admitted writer signed
+    /// admit a fenced operation for good. A proven claim is still recorded on
+    /// arrival, before its own delivery and before any revocation reaches this
+    /// replica, which is what the two orders below need.
     ///
     /// # Why there is no third filter, and what it costs
     ///
@@ -740,7 +904,9 @@ impl GovPlane {
     /// — an operation stable at every member can never be fenced — is owed and
     /// is the same shape as the pruning D2 already defers for G itself.
     pub fn witness(&mut self, request: &AdmissionRequest<'_>) {
-        if request.predecessors().is_empty() || request.authorship().is_refuted() {
+        // DT.40, rule R1m-f-p: the evidence filter, the first statement of the
+        // write path.
+        if request.predecessors().is_empty() || !records_evidence(request.authorship()) {
             return;
         }
         let Some(by) = request.digest() else {
@@ -806,7 +972,19 @@ impl GovPlane {
         else {
             return;
         };
-        let Some(revocation) = self.revocations.get(&principal).copied() else {
+        // DT.40, rule R1m-f-p: the effective decision the fold carried
+        // (`withdrawals`), never the last withdrawal-shaped operation this
+        // replica applied, which can be one without authority and depends on
+        // receipt order. This rule reaches a fence outcome only through an
+        // effective withdrawal, so the fallback to `revocations` is not taken
+        // here; it keeps a line for a gate that reaches the fence otherwise
+        // rather than losing a decision from the record.
+        let Some(revocation) = self
+            .withdrawals
+            .get(&principal)
+            .or_else(|| self.revocations.get(&principal))
+            .copied()
+        else {
             return;
         };
         let tag = Tag::new(request.origin().clone(), request.lamport());
@@ -852,6 +1030,13 @@ impl GovPlane {
     /// replica hosting N model logs must not serialise all of them behind a
     /// write lock to be told something it already knows.
     pub fn knows_all_ties(&self, request: &AdmissionRequest<'_>) -> bool {
+        // DT.40, rule R1m-f-p: a frame whose ties the ledger does not take has
+        // nothing to record, so nothing is missing, and the write lock is not
+        // taken to find that out. No answer changes: the write path refuses
+        // the same frames.
+        if !records_evidence(request.authorship()) {
+            return true;
+        }
         let Some(by) = request.digest() else {
             // Nothing to record, so nothing is missing. The write path filters
             // this out too; answering `true` here keeps it from taking the lock
@@ -951,6 +1136,69 @@ fn model_writers(view: &GovView) -> BTreeSet<String> {
         })
         .map(|(principal, _)| principal.display_id())
         .collect()
+}
+
+/// Invitees to a writing role whose invitation stands at a cut: not admitted
+/// (the fold drops an admitted invitee from its invitations) and not withdrawn
+/// by an effective decision. DT.40, rule R1m.
+///
+/// A function of the fold alone, so every replica holding the same heads
+/// answers alike, and a withdrawal-shaped operation without authority or
+/// quorum changes nothing here.
+fn pending_invitees(view: &GovView) -> BTreeSet<String> {
+    view.invitations()
+        .iter()
+        .filter(|(_, invitation)| matches!(invitation.role(), Role::Admin | Role::Member))
+        .filter(|(principal, _)| !view.withdrawn().contains(*principal))
+        .map(|(principal, _)| principal.display_id())
+        .collect()
+}
+
+/// Whether a view counts `id` in the stability denominator under rule R1m: a
+/// model writer, or a pending invitee to a writing role.
+fn counted_in(view: &GovView, id: &ReplicaId) -> bool {
+    model_writers(view).contains(id) || pending_invitees(view).contains(id)
+}
+
+/// The display form of every principal whose winning decision in a view is a
+/// withdrawal ([`GovView::withdrawn`]). DT.40, rule R1m-f: the gate reads the
+/// same effective-withdrawal rule the count reads.
+fn withdrawn_in(view: &GovView) -> BTreeSet<String> {
+    view.withdrawn()
+        .iter()
+        .map(|principal| principal.display_id())
+        .collect()
+}
+
+/// The effective decision behind each principal a view has withdrawn
+/// ([`GovView::withdrawals`]), by display form. DT.40, rule R1m-f-p.
+fn withdrawals_in(view: &GovView) -> BTreeMap<String, Hash> {
+    view.withdrawals()
+        .iter()
+        .map(|(principal, decision)| (principal.display_id(), *decision))
+        .collect()
+}
+
+/// Whether a frame's predecessor references may enter the fence ledger, by
+/// what the receiver established about its writer.
+///
+/// DT.40, rule R1m-f-p (DT.42). A tie lifts a fence for good, so it counts
+/// only from a writer the receiver can prove: in the crypto build, a frame
+/// whose signature verifies over exactly its bytes, predecessor list
+/// included, under the key its origin id spells. An unsigned frame is
+/// `Unproven`, and at `eab1c73` it was recorded all the same, under the name it
+/// claims. A refuted frame is evidence of nothing, as before. The lite build
+/// proves no writer, its fence rests on unproven ties by design (D2-lite's
+/// stated limit), and it keeps taking them.
+const fn records_evidence(authorship: Authorship) -> bool {
+    match authorship {
+        Authorship::Proven => true,
+        Authorship::Refuted => false,
+        #[cfg(feature = "crypto")]
+        Authorship::Unproven => false,
+        #[cfg(not(feature = "crypto"))]
+        Authorship::Unproven => true,
+    }
 }
 
 /// Fold G at its own heads, for the one caller entitled to cache the answer.
@@ -1230,6 +1478,22 @@ impl AdmissionOracle for PlaneOracle {
 
     fn governs_principal(&self, id: &ReplicaId) -> bool {
         self.0.read().governs_principal(id)
+    }
+
+    fn counts_principal(&self, id: &ReplicaId) -> bool {
+        self.0.read().counts_principal(id)
+    }
+
+    fn pending_principals(&self) -> Vec<ReplicaIdOwned> {
+        self.0.read().pending_principals()
+    }
+
+    fn issue_witness_required(&self, id: &ReplicaId) -> bool {
+        self.0.read().issue_witness_required(id)
+    }
+
+    fn counts_at(&self, gref: &Gref, id: &ReplicaId) -> bool {
+        self.0.read().counts_at(gref, id)
     }
 
     /// Also two steps, and the read is the one that usually ends it.

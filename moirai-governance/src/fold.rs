@@ -322,6 +322,11 @@ struct Outcome {
     policy: Policy,
     /// Where concurrency had to be resolved.
     arbitrations: BTreeMap<Subject, Arbitration>,
+    /// The principals whose winning decision at this cut is a withdrawal.
+    withdrawn: BTreeSet<Principal>,
+    /// The identity of that winning decision for each of them. DT.40, rule
+    /// R1m-f-p.
+    withdrawals: BTreeMap<Principal, Hash>,
 }
 
 impl GovDag {
@@ -448,6 +453,8 @@ impl GovDag {
             voids,
             refused_hashes,
             outcome.arbitrations,
+            outcome.withdrawn,
+            outcome.withdrawals,
         ))
     }
 
@@ -665,6 +672,8 @@ impl Arbiter<'_> {
         );
         let mut policy = self.genesis_policy;
         let mut arbitrations = BTreeMap::new();
+        let mut withdrawn = BTreeSet::new();
+        let mut withdrawals = BTreeMap::new();
 
         for (subject, pool) in &by_subject {
             let front = self.front(pool);
@@ -684,6 +693,13 @@ impl Arbiter<'_> {
                 }
                 (Subject::Principal(principal), ClaimKind::Revoke) => {
                     members.remove(principal);
+                    // DT.40: recorded whether or not the principal was a
+                    // member, so that a withdrawn invitation is visible.
+                    withdrawn.insert(principal.to_owned());
+                    // DT.40, rule R1m-f-p: and which decision withdrew it, by
+                    // the identity the tie-break gives a decision, so that a
+                    // fence record can name the effective withdrawal.
+                    withdrawals.insert(principal.to_owned(), winner.decision);
                 }
                 (Subject::Policy, ClaimKind::Adopt(adopted)) => policy = *adopted,
                 // A policy decision about a principal, or a membership decision
@@ -696,6 +712,8 @@ impl Arbiter<'_> {
             members,
             policy,
             arbitrations,
+            withdrawn,
+            withdrawals,
         })
     }
 
