@@ -1708,6 +1708,7 @@ dependencies = [
  "deepsize",
  "flate2",
  "moirai-crdt",
+ "moirai-governance",
  "moirai-protocol",
  "reqwest",
  "rustc-hash 2.1.2",
