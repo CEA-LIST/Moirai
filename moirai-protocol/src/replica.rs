@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::fmt::{Debug, Display, Formatter};
 
 #[cfg(feature = "test_utils")]
 use deepsize::DeepSizeOf;
@@ -11,10 +11,13 @@ use crate::{
     broadcast::{
         internalizer::{Interner, SharedInterner, lock_interner},
         message::{BatchMessage, EventMessage, SinceMessage},
-        tcsb::{IsTcsb, StabilitySnapshot},
+        tcsb::{IsTcsb, IssueRefused, IssueWitness, StabilitySnapshot},
     },
     crdt::{eval::EvalNested, query::QueryOperation},
     event::Event,
+    governance::{
+        admission::AdmissionOracle, gref::Gref, hash::Hash, signature::EventAuthenticator,
+    },
     log_id::LogId,
     state::{effect_context::EffectContext, log::IsLog, sink::SinkCollector},
 };
@@ -95,6 +98,28 @@ where
         interner: SharedInterner,
     ) -> Self;
 }
+
+/// Why [`Replica::send_in_context`] issued nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssueError<R> {
+    /// The log is not ready for its principal's first operation (DT.40, the
+    /// readiness contract). Refused before the command was prepared and before
+    /// any sequence number was allocated.
+    NotReady(IssueRefused),
+    /// The log rejected the prepared operation.
+    Rejected(R),
+}
+
+impl<R: Display> Display for IssueError<R> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotReady(refused) => write!(f, "{refused}"),
+            Self::Rejected(rejection) => write!(f, "{rejection}"),
+        }
+    }
+}
+
+impl<R: Debug + Display> std::error::Error for IssueError<R> {}
 
 #[derive(Debug)]
 #[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
@@ -205,16 +230,77 @@ where
         self.tcsb.stability()
     }
 
-    /// Deliver every received event that is causally ready.
+    /// Re-ask the gate about the denominator and about every held operation,
+    /// then deliver whatever is causally ready (ported from `eab1c73`).
     ///
     /// The entry point a governance host calls after it applies a governance
-    /// operation. No admission gate is wired into delivery here, so nothing is
-    /// held and this is the same drain [`IsReplica::receive`] runs: on an
-    /// up-to-date replica it delivers nothing.
+    /// operation: an admission may count a principal, and may release work the
+    /// gate was holding. Under the always-admit default nothing is held and
+    /// this is the drain [`IsReplica::receive`] runs.
     pub fn drain_ready(&mut self) {
+        self.tcsb.refresh_denominator();
+        self.tcsb.drain_held();
         while let Some(e) = self.tcsb.next_causally_ready() {
             self.deliver(e);
         }
+    }
+
+    /// Install the governance plane's admission gate (ported from `eab1c73`).
+    pub fn set_oracle(&mut self, oracle: Box<dyn AdmissionOracle>) {
+        self.tcsb.set_oracle(oracle);
+    }
+
+    /// Install this replica's signing identity (ported from `eab1c73`).
+    pub fn set_authenticator(&mut self, authenticator: Box<dyn EventAuthenticator<L::Op>>) {
+        self.tcsb.set_authenticator(authenticator);
+    }
+
+    /// Issue a command under a declared governance cut and causal context,
+    /// the governed write route (ported from `eab1c73`).
+    ///
+    /// DT.40, the readiness contract: an unready log refuses before the
+    /// command is prepared and before any sequence number is allocated, so the
+    /// refusal consumes nothing. [`Replica::issue_refusal`] says why.
+    pub fn send_in_context(
+        &mut self,
+        cmd: L::Command,
+        gref: Gref,
+        predecessors: Vec<Hash>,
+    ) -> Result<EventMessage<L::Op>, IssueError<L::Rejection>> {
+        if let Some(refused) = self.tcsb.issue_refusal() {
+            return Err(IssueError::NotReady(refused));
+        }
+        let payload = self.state.prepare(cmd);
+        self.state
+            .is_enabled(&payload)
+            .map_err(IssueError::Rejected)?;
+        let message = self.tcsb.send_in_context(payload, gref, predecessors);
+        self.deliver(message.event().clone());
+        Ok(message)
+    }
+
+    /// The names a new local operation would declare as its causal
+    /// predecessors. See [`IsTcsb::causal_frontier`].
+    pub fn causal_frontier(&self) -> Vec<Hash> {
+        self.tcsb.causal_frontier()
+    }
+
+    /// Why the next local issue in this log would be refused, if it would
+    /// (DT.40, the readiness contract). `None` on every log whose plane pinned
+    /// no roster.
+    pub fn issue_refusal(&self) -> Option<IssueRefused> {
+        self.tcsb.issue_refusal()
+    }
+
+    /// What made this log ready to issue, when a witness was needed.
+    pub fn issue_witness(&self) -> Option<&IssueWitness> {
+        self.tcsb.issue_witness()
+    }
+
+    /// Accept a verified state transfer as this log's issue witness. See
+    /// [`IsTcsb::accept_transfer_witness`].
+    pub fn accept_transfer_witness(&mut self, donor: &ReplicaId, heads: &Gref) -> bool {
+        self.tcsb.accept_transfer_witness(donor, heads)
     }
 
     /// The log this replica hosts.

@@ -1,10 +1,17 @@
-use std::{cmp::Ordering, collections::BTreeMap, fmt::Debug};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    fmt::{Debug, Formatter},
+    ops::Bound,
+};
 
 #[cfg(feature = "test_utils")]
 use deepsize::DeepSizeOf;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "serde")]
+use crate::governance::signature::EventSignature;
 use crate::replica::ReplicaIdOwned;
 use crate::{
     broadcast::{
@@ -14,14 +21,88 @@ use crate::{
         since::Since,
     },
     clock::{
-        matrix_clock::MatrixClock,
+        matrix_clock::{Denominator, MatrixClock},
         version_vector::{Seq, Version},
     },
     event::{Event, id::EventId, lamport::Lamport},
+    governance::{
+        admission::{Admission, AdmissionOracle, AdmissionRequest},
+        gref::Gref,
+        hash::Hash,
+        signature::{Authorship, EventAuthenticator},
+        stability::StableFrontier,
+    },
     log_id::LogId,
     replica::{ReplicaId, ReplicaIdx},
     utils::hashmap::{HashMap, HashSet},
 };
+
+/// The most operations one origin's hold will keep at once (ported from
+/// `eab1c73`).
+///
+/// A hold is the gate's answer to an operation it may not deliver yet, and
+/// the operations it refuses come from a peer that chooses how many to send,
+/// so the buffer needs a bound. It drops the newest and keeps the oldest: a
+/// hold is a suffix hold, released from the bottom, and the frontier cannot
+/// pass an operation this replica has not delivered, so a dropped entry is
+/// still in every peer's outbox and is fetched again by the next sync.
+pub const MAX_HELD_PER_ORIGIN: usize = 1024;
+
+/// The most operations the whole hold will keep at once, across every origin
+/// (ported from `eab1c73`). See [`MAX_HELD_PER_ORIGIN`].
+pub const MAX_HELD: usize = 16_384;
+
+/// Why a local issue was refused before any sequence number was allocated
+/// (DT.40, the readiness contract).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueRefused {
+    /// This principal is outside the roster its plane pinned, and this log
+    /// holds no witness that its first operation here would be causally after
+    /// the governance operation that made it counted at the other members.
+    NotSynchronized,
+}
+
+impl std::fmt::Display for IssueRefused {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSynchronized => write!(
+                f,
+                "this document has not yet delivered an operation from a member \
+                 whose governance cut counts this writer, nor adopted a transfer \
+                 whose donor heads do; nothing was issued"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IssueRefused {}
+
+/// What made a log ready for its principal's first operation (DT.40).
+///
+/// Kept so that an acceptance test, and an operator, can see which event or
+/// transfer the readiness rests on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
+pub enum IssueWitness {
+    /// A delivered, authenticated operation of a counted writer of this log
+    /// whose declared governance cut counts this principal.
+    Marker {
+        /// The writer of the marker.
+        origin: ReplicaIdOwned,
+        /// Its sequence number in this log.
+        seq: Seq,
+        /// Its name, when this replica can compute one.
+        digest: Option<Hash>,
+    },
+    /// An adopted state transfer whose verified donor heads count this
+    /// principal.
+    Transfer {
+        /// The donor the node verified.
+        donor: ReplicaIdOwned,
+        /// The donor's governance heads, as its signed statement gave them.
+        heads: Gref,
+    },
+}
 
 /// A read-only view of the causal-stability bookkeeping behind a replica.
 ///
@@ -137,6 +218,12 @@ struct SnapshotWire<E> {
 
 /// One suffix [`Event`] with its two resolvers taken out. `Op` is `&O` on the
 /// way out and `O` on the way in — see [`SnapshotWire`].
+///
+/// The three governance fields the writer declared and signed travel too, as
+/// at `eab1c73` (note 28 section 5.9): a transferred suffix keeps its events'
+/// grefs, predecessors and signatures, or a peer that catches up through the
+/// joiner receives unsigned copies its gate refuses. Each is left out when
+/// empty, so an ungoverned snapshot is written exactly as before.
 #[cfg(feature = "serde")]
 #[derive(Serialize, Deserialize)]
 struct EventWire<Op> {
@@ -148,6 +235,15 @@ struct EventWire<Op> {
     origin: ReplicaIdx,
     version: Vec<Seq>,
     op: Op,
+    /// The governance cut the writer declared. See [`Event::gref`].
+    #[serde(default, skip_serializing_if = "Gref::is_empty")]
+    gref: Gref,
+    /// The model-plane predecessor hashes. See [`Event::predecessors`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    predecessors: Vec<Hash>,
+    /// The writer's signature, if it made one. See [`Event::signature`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<EventSignature>,
 }
 
 /// A [`Version`]'s entries, positionally, with the resolver dropped.
@@ -204,6 +300,9 @@ where
                 origin: event.version().origin_idx(),
                 version: flatten_version(event.version()),
                 op: event.op(),
+                gref: event.gref().clone(),
+                predecessors: event.predecessors().to_vec(),
+                signature: event.signature().copied(),
             })
             .collect();
         SnapshotWire {
@@ -248,12 +347,15 @@ where
             .suffix
             .into_iter()
             .map(|e| {
-                Event::new(
+                Event::governed(
                     EventId::new(e.idx, e.seq, resolver.clone()),
                     e.lamport,
                     e.op,
                     rebuild_version(e.origin, &e.version, &resolver),
+                    e.gref,
+                    e.predecessors,
                 )
+                .with_signature(e.signature)
             })
             .collect();
 
@@ -310,7 +412,54 @@ pub trait IsTcsb<O> {
     /// Receive a message containing a batch of events from another replica.
     fn receive_batch(&mut self, message: BatchMessage<O>);
     /// Transform an operation into a message containing an event to be broadcast to other replicas.
-    fn send(&mut self, op: O) -> EventMessage<O>;
+    ///
+    /// Declares no governance context: an empty gref, and the causal frontier
+    /// as predecessors, which is empty on a replica with no authenticator, so
+    /// an ungoverned replica's wire is what it was before the gate existed.
+    fn send(&mut self, op: O) -> EventMessage<O> {
+        let predecessors = self.causal_frontier();
+        self.send_in_context(op, Gref::empty(), predecessors)
+    }
+    /// Issue an operation under a declared governance cut (ported from
+    /// `eab1c73`).
+    ///
+    /// Signed, when this replica has an authenticator, over the
+    /// destination-bound preimage with this log's own id (note 28 section
+    /// 2.2), before it reaches the outbox `pull` and `snapshot` answer from.
+    fn send_in_context(&mut self, op: O, gref: Gref, predecessors: Vec<Hash>) -> EventMessage<O>;
+    /// The model-plane operations a new local operation would name as its
+    /// predecessors: the digests of everything delivered here that nothing
+    /// else delivered here covers, sorted. Empty on a replica with no
+    /// authenticator (ported from `eab1c73`).
+    fn causal_frontier(&self) -> Vec<Hash>;
+    /// Re-examine every held operation, releasing the ones the gate now admits
+    /// (ported from `eab1c73`). Called on every receive and from the
+    /// governance-apply path.
+    fn drain_held(&mut self);
+    /// Re-ask the gate which rows belong in the stability denominator, after
+    /// giving every principal the plane names a counted row (ported from
+    /// `eab1c73`, with DT.40's rule R1m).
+    fn refresh_denominator(&mut self);
+    /// Install the governance plane's answer in place of the always-admit
+    /// default (ported from `eab1c73`). The log's rows take their denominators
+    /// from the plane at once, before it sends, receives, drains or
+    /// stabilizes anything (DT.40, C2; note 28 section 4.1).
+    fn set_oracle(&mut self, oracle: Box<dyn AdmissionOracle>);
+    /// Install this replica's signing identity in place of the default that
+    /// signs nothing (ported from `eab1c73`).
+    fn set_authenticator(&mut self, authenticator: Box<dyn EventAuthenticator<O>>);
+    /// Why this log may not issue its principal's next operation, if it may
+    /// not (DT.40, the readiness contract). Asked before an operation is
+    /// prepared and before any sequence number is allocated.
+    fn issue_refusal(&self) -> Option<IssueRefused>;
+    /// What made this log ready to issue, if a witness was needed and found.
+    fn issue_witness(&self) -> Option<&IssueWitness>;
+    /// Accept a verified state transfer as this log's issue witness (DT.40).
+    ///
+    /// Called by the node after `adopt` and after it verified the donor's
+    /// signed statement (DT.20), with the donor and the donor heads that
+    /// statement names. Returns whether the transfer now witnesses readiness.
+    fn accept_transfer_witness(&mut self, donor: &ReplicaId, heads: &Gref) -> bool;
     /// Return a message containing the version vector and except set to pull events from other replicas.
     fn since(&self) -> SinceMessage;
     /// Return the batch of events since the given version and are not in the except set.
@@ -357,6 +506,18 @@ pub struct Tcsb<O> {
     /// It contains events from all replicas, including the local one.
     /// Organized by replica index and then by sequence number for efficient range queries.
     outbox: HashMap<ReplicaIdx, BTreeMap<usize, Event<O>>>,
+    /// Events the admission gate refused to deliver, kept for a later retry
+    /// (ported from `eab1c73`).
+    ///
+    /// Beside the inbox and the outbox rather than a flag in either: a held
+    /// operation is here and nowhere else, so neither `pull` nor `snapshot`,
+    /// which read the outbox, can relay an operation this replica refused to
+    /// apply. A suffix hold, by origin and then by sequence: once an operation
+    /// from an origin is held, every later one from that origin is too.
+    held: HashMap<ReplicaIdx, BTreeMap<usize, Event<O>>>,
+    /// Operations the hold declined to buffer because [`MAX_HELD_PER_ORIGIN`]
+    /// or [`MAX_HELD`] was reached.
+    dropped_holds: u64,
     /// The matrix clock tracks the latest known version of each replica, including the local one.
     matrix_clock: MatrixClock,
     /// The last stable version is the greatest version such that all events causally preceding this version
@@ -367,11 +528,38 @@ pub struct Tcsb<O> {
     /// in step.
     interner: SharedInterner,
     /// The log this replica hosts. Every outgoing message is stamped with it
-    /// and every incoming one is checked against it.
+    /// and every incoming one is checked against it. It is also field 2 of
+    /// every model preimage this log signs or checks (note 28 section 2.2).
     log_id: LogId,
     /// Messages refused because they belong to another log. See
     /// [`IsTcsb::foreign_log_refusals`].
     foreign_log_refusals: u64,
+    /// The governance plane's answer about one operation, or the default that
+    /// has no governance plane behind it and admits everything (ported from
+    /// `eab1c73`).
+    oracle: Box<dyn AdmissionOracle>,
+    /// Whatever holds this replica's signing key, and checks other replicas'
+    /// signatures (ported from `eab1c73`).
+    authenticator: Box<dyn EventAuthenticator<O>>,
+    /// The ids the unsigned bootstrap exemption covers: this replica's own id
+    /// and nothing else (note 28 section 4.1, the governed bootstrap rule).
+    ///
+    /// Fixed at construction and independent of the shared member table: an
+    /// identity another log taught the table is never a bootstrap member of
+    /// this one. Held as ids so that it survives `adopt`.
+    bootstrap: BTreeSet<ReplicaIdOwned>,
+    /// This replica's model-plane causal frontier, as names: one entry per
+    /// origin whose latest delivered operation nothing else delivered here
+    /// covers, with that operation's sequence number and digest (ported from
+    /// `eab1c73`). Empty on every replica with no authenticator.
+    model_heads: HashMap<ReplicaIdx, (Seq, Hash)>,
+    /// What made this log ready for its principal's first operation, once
+    /// something has (DT.40, the readiness contract). Per log and per
+    /// session: an adoption clears it.
+    issue_witness: Option<IssueWitness>,
+    /// Whether this log's bookkeeping came from a state transfer, the only
+    /// case in which a transfer may witness readiness.
+    adopted: bool,
     /// The indices of the columns that were updated in the last matrix clock update, used for efficient stable version computation.
     last_updated_columns: Vec<ReplicaIdx>,
     /// Snapshots of every version at which causal stability advanced.
@@ -380,21 +568,78 @@ pub struct Tcsb<O> {
     lsv_history: Vec<Version>,
 }
 
+/// The folding frontier, in the vocabulary the governance plane speaks
+/// (ported from `eab1c73`): a principal's column of the stable version, by
+/// display id, and zero for one this replica has never interned.
+struct FoldedFrontier<'a> {
+    frontier: &'a Version,
+    interner: &'a SharedInterner,
+}
+
+impl StableFrontier for FoldedFrontier<'_> {
+    fn stable_seq(&self, id: &ReplicaId) -> Seq {
+        lock_interner(self.interner)
+            .get(id)
+            .map_or(0, |idx| self.frontier.seq_by_idx(idx))
+    }
+}
+
+/// Everything the gate is allowed to see about an event (ported from
+/// `eab1c73`).
+fn request_of<O>(event: &Event<O>, bootstrap: bool) -> AdmissionRequest<'_> {
+    AdmissionRequest::new(event.id(), event.gref(), event.predecessors())
+        .with_authorship(event.authorship())
+        .with_lamport(*event.lamport())
+        .with_digest(event.digest())
+        .from_bootstrap(bootstrap)
+}
+
+/// Whether an event's origin is in a bootstrap set, read through the event's
+/// own resolver so that no lock on the member table is needed.
+fn from_bootstrap<O>(event: &Event<O>, bootstrap: &BTreeSet<ReplicaIdOwned>) -> bool {
+    event
+        .id()
+        .resolver()
+        .resolve(event.id().idx())
+        .is_some_and(|id| bootstrap.contains(id))
+}
+
 impl<O> IsTcsb<O> for Tcsb<O>
 where
     O: Clone + Debug,
 {
     fn new(replica_idx: ReplicaIdx, interner: SharedInterner, log_id: LogId) -> Self {
         let resolver = lock_interner(&interner).resolver().clone();
+        // The governed bootstrap rule (note 28 section 4.1): the unsigned
+        // exemption covers this replica's own id alone, whatever else the
+        // shared member table holds at construction. `eab1c73` took every
+        // interned id here, which on a shared table made an identity another
+        // log had learned a bootstrap member of this one.
+        let bootstrap = resolver
+            .resolve(replica_idx)
+            .map(ToOwned::to_owned)
+            .into_iter()
+            .collect();
         Self {
             inbox: HashMap::default(),
             outbox: HashMap::default(),
+            held: HashMap::default(),
+            dropped_holds: 0,
             matrix_clock: MatrixClock::new(replica_idx, resolver.clone()),
             last_stable_version: Version::new(replica_idx, resolver),
             interner,
             replica_idx,
             log_id,
             foreign_log_refusals: 0,
+            // Always-admit and sign-nothing until a plane and a key are
+            // installed: the delivery path then takes the branch it took
+            // before the gate existed.
+            oracle: Box::default(),
+            authenticator: Box::default(),
+            bootstrap,
+            model_heads: HashMap::default(),
+            issue_witness: None,
+            adopted: false,
             last_updated_columns: Vec::new(),
             #[cfg(feature = "test_utils")]
             lsv_history: Vec::new(),
@@ -419,9 +664,21 @@ where
             return;
         }
         self.follow_shared_interner();
-        // TODO: do the checks before internalizing (i.e, before adding new replicas to the matrix clock)
-        let event = self.internalize_event(message);
-        self.record(event);
+        // Attested before internalizing (as at `eab1c73`): the signature covers
+        // the writer's bytes, not this replica's translation of them. Against
+        // this log's own id, never the envelope's (note 28 section 2.2), so an
+        // operation re-addressed to a sibling log is refuted here.
+        let attestation = self.authenticator.attest_for(&self.log_id, message.event());
+        let event = self
+            .internalize_event(message)
+            .with_authorship(attestation.authorship)
+            .with_digest(attestation.digest);
+        if self.is_valid(&event) {
+            self.admit_or_hold(event);
+        }
+        // A model frame is one of the two things that can lift a hold, the
+        // other being a governance apply.
+        self.drain_held();
     }
 
     fn receive_batch(&mut self, message: BatchMessage<O>) {
@@ -431,20 +688,53 @@ where
             return;
         }
         self.follow_shared_interner();
+        // The whole frame, before translation, against this log's own id; the
+        // order of `into_events` is the arrival order, so the lists line up.
+        let attested = self
+            .authenticator
+            .attest_batch_for(&self.log_id, message.batch().events());
         let batch = self.internalize_batch(message);
-        for event in batch.into_events() {
-            self.record(event);
+        for (event, attestation) in batch.into_events().into_iter().zip(attested) {
+            let event = event
+                .with_authorship(attestation.authorship)
+                .with_digest(attestation.digest);
+            if self.is_valid(&event) {
+                self.admit_or_hold(event);
+            }
         }
+        self.drain_held();
     }
 
-    fn send(&mut self, op: O) -> EventMessage<O> {
+    fn send_in_context(&mut self, op: O, gref: Gref, predecessors: Vec<Hash>) -> EventMessage<O> {
         self.follow_shared_interner();
         let seq = self.matrix_clock.origin_version_mut().increment();
         let version = self.matrix_clock.origin_version();
         let lamport = Lamport::from(version);
         let resolver = self.matrix_clock.resolver().clone();
         let event_id = EventId::new(self.replica_idx, seq, resolver.clone());
-        let event = Event::new(event_id, lamport, op, version.clone());
+        let event = Event::governed(event_id, lamport, op, version.clone(), gref, predecessors);
+        // Signed and named before it reaches the outbox, with this log's own id
+        // (note 28 section 2.2). A locally issued operation is never put to
+        // the gate; it is `Proven` here when this replica signed it, and stays
+        // unproven, as every ungoverned event is, when it has no key.
+        let signature = self.authenticator.sign_for(&self.log_id, &event);
+        let digest = self.authenticator.digest_for(&self.log_id, &event);
+        let authorship = if signature.is_some() {
+            Authorship::Proven
+        } else {
+            Authorship::Unproven
+        };
+        let event = event
+            .with_signature(signature)
+            .with_authorship(authorship)
+            .with_digest(digest);
+        // The new operation becomes this replica's whole frontier: its version
+        // dominates everything delivered here.
+        if let Some(digest) = digest {
+            self.model_heads.clear();
+            self.model_heads
+                .insert(event.id().idx(), (event.id().seq(), digest));
+        }
         self.outbox
             .entry(event.id().idx())
             .or_default()
@@ -452,21 +742,122 @@ where
         EventMessage::new(event, resolver, self.log_id.clone())
     }
 
+    fn causal_frontier(&self) -> Vec<Hash> {
+        let mut heads: Vec<Hash> = self.model_heads.values().map(|(_, hash)| *hash).collect();
+        // Sorted, so that the list is a set with one spelling: a signature
+        // covers it.
+        heads.sort_unstable();
+        heads
+    }
+
     fn next_causally_ready(&mut self) -> Option<Event<O>> {
-        let maybe_event = self
-            .inbox
-            .values()
-            .find(|e| self.is_causally_ready(e))
-            .cloned();
-        if let Some(event) = maybe_event {
-            self.inbox.remove(event.id()).unwrap();
-            self.matrix_clock.origin_version_mut().join(event.version());
+        loop {
+            let candidate = self
+                .inbox
+                .values()
+                .find(|e| self.is_causally_ready(e))
+                .cloned()?;
+            // The gate is asked here, at readiness, and a hold keeps the
+            // operation where `is_valid` would have dropped it (as at
+            // `eab1c73`): governance can turn an admitted operation into a held
+            // one while it waits in the inbox.
+            if self.verdict(&candidate).is_hold() {
+                self.hold(candidate);
+                continue;
+            }
+            self.inbox.remove(candidate.id());
+            self.advance_frontier(&candidate);
+            self.matrix_clock
+                .origin_version_mut()
+                .join(candidate.version());
             self.last_updated_columns = self
                 .matrix_clock
-                .set_by_idx_incremental(event.id().idx(), event.version().clone());
-            return Some(event);
+                .set_by_idx_incremental(candidate.id().idx(), candidate.version().clone());
+            // DT.40: a delivered operation, never a received or held one, is
+            // what can make this log ready for its principal's first issue.
+            self.note_issue_witness(&candidate);
+            return Some(candidate);
         }
-        None
+    }
+
+    fn drain_held(&mut self) {
+        // Disjoint field borrows: the oracle is read while the held map is
+        // walked mutably.
+        let oracle = &self.oracle;
+        let bootstrap = &self.bootstrap;
+        let mut released: Vec<Event<O>> = Vec::new();
+        for by_seq in self.held.values_mut() {
+            // Ascending, stopping at the first operation still held: an
+            // origin's hold is a suffix.
+            while let Some((&seq, event)) = by_seq.first_key_value() {
+                let request = request_of(event, from_bootstrap(event, bootstrap));
+                if oracle.verdict(&request).is_hold() {
+                    break;
+                }
+                match by_seq.remove(&seq) {
+                    Some(event) => released.push(event),
+                    None => break,
+                }
+            }
+        }
+        self.held.retain(|_, by_seq| !by_seq.is_empty());
+        for event in released {
+            // Straight back into the delivery path: a held operation was valid
+            // when it arrived, and the stable version cannot pass an operation
+            // this replica has not delivered.
+            self.inbox.insert(event.id().clone(), event.clone());
+            self.outbox
+                .entry(event.id().idx())
+                .or_default()
+                .insert(event.id().seq(), event);
+        }
+    }
+
+    fn refresh_denominator(&mut self) {
+        // DT.40, rule R1m: the rows the plane names first, then the mask walk.
+        let grown = self.materialize_pending();
+        let moved: Vec<(ReplicaIdx, Denominator)> = (0..self.matrix_clock.resolver().len())
+            .map(ReplicaIdx)
+            .filter(|idx| self.matrix_clock.version_by_idx(*idx).is_some())
+            .filter_map(|idx| {
+                let wanted = self.denominator_for(idx);
+                match (self.matrix_clock.is_admitted(idx), wanted) {
+                    (false, Denominator::Counted) => Some((idx, Denominator::Counted)),
+                    // Demotion only for a principal the plane has decided
+                    // about (as at `eab1c73`): a revoked row stops advancing
+                    // and would pin the frontier for good.
+                    (true, Denominator::Masked) if self.is_governed(idx) => {
+                        Some((idx, Denominator::Masked))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        if moved.is_empty() && !grown {
+            return;
+        }
+        for (idx, denominator) in moved {
+            self.matrix_clock.set_denominator(idx, denominator);
+        }
+        // A mask change alters the answer for every column, and the
+        // incremental scan revisits only the columns it is told about.
+        self.rescan_all_columns();
+    }
+
+    fn set_oracle(&mut self, oracle: Box<dyn AdmissionOracle>) {
+        self.oracle = oracle;
+        // A governed log takes the denominator of every row it inherited from
+        // the shared member table from the plane, not the all-counted default
+        // (note 28 section 4.1), and a row, counted, for every principal the
+        // plane names (DT.40, C2), before it sends, receives, drains or
+        // stabilizes anything. Under the always-admit default both change
+        // nothing.
+        self.seat_denominators();
+        self.materialize_pending();
+    }
+
+    fn set_authenticator(&mut self, authenticator: Box<dyn EventAuthenticator<O>>) {
+        self.authenticator = authenticator;
     }
 
     fn is_stable(&mut self) -> Option<&Version> {
@@ -477,11 +868,18 @@ where
             None
         } else {
             self.prune_outbox(&lsv);
+            self.prune_held(&lsv);
             self.last_stable_version = lsv;
 
             #[cfg(feature = "test_utils")]
             self.lsv_history.push(self.last_stable_version.clone());
 
+            // The one place the frontier moves is the one place the plane can
+            // be told it has (as at `eab1c73`); a no-op under the default.
+            self.oracle.note_stable(&FoldedFrontier {
+                frontier: &self.last_stable_version,
+                interner: &self.interner,
+            });
             Some(&self.last_stable_version)
         }
     }
@@ -508,8 +906,10 @@ where
             }
 
             let req_seq = since.version().seq_by_idx(*replica_idx);
-            // Range query: get all events with sequence > req_seq
-            for (_, event) in events_by_seq.range((req_seq + 1)..) {
+            // Range query: get all events with sequence > req_seq. An excluded
+            // bound rather than `req_seq + 1`, which a peer could overflow
+            // (as at `eab1c73`).
+            for (_, event) in events_by_seq.range((Bound::Excluded(req_seq), Bound::Unbounded)) {
                 if !since.except().contains(event.id()) {
                     events.push(event.clone());
                 }
@@ -525,8 +925,20 @@ where
     }
 
     fn since(&self) -> SinceMessage {
+        // Held operations join the inbox in the "do not send me these again"
+        // set (as at `eab1c73`); the held map is empty under the default.
         #[allow(clippy::mutable_key_type)]
-        let except: HashSet<EventId> = self.inbox.keys().cloned().collect();
+        let except: HashSet<EventId> = self
+            .inbox
+            .keys()
+            .cloned()
+            .chain(
+                self.held
+                    .values()
+                    .flat_map(BTreeMap::values)
+                    .map(|event| event.id().clone()),
+            )
+            .collect();
         let version = self.matrix_clock.origin_version().clone();
         let since = Since::new(version, except);
         // The clock's own resolver rather than the shared table's, so the
@@ -701,7 +1113,9 @@ where
         // are unchanged — that is the point of adopting the donor's ordering —
         // but a `Version` compares views by pointer identity, so an event
         // carrying the donor's resolver would trip `partial_cmp` the first time
-        // it met a locally built one.
+        // it met a locally built one. The writer's gref, predecessors and
+        // signature stay on each event (note 28 section 5.9): this outbox is
+        // what a peer catching up through this replica is served.
         let mut outbox: HashMap<ReplicaIdx, BTreeMap<usize, Event<O>>> = HashMap::default();
         for event in suffix {
             let id = EventId::new(event.id().idx(), event.id().seq(), local_resolver.clone());
@@ -710,7 +1124,15 @@ where
                 version.set_by_idx(col, seq);
             }
             let lamport = *event.lamport();
-            let rebound = Event::new(id, lamport, event.op().clone(), version);
+            let rebound = Event::governed(
+                id,
+                lamport,
+                event.op().clone(),
+                version,
+                event.gref().clone(),
+                event.predecessors().to_vec(),
+            )
+            .with_signature(event.signature().copied());
             outbox
                 .entry(rebound.id().idx())
                 .or_default()
@@ -718,11 +1140,27 @@ where
         }
 
         self.inbox.clear();
+        // Both buffers are expressed in an index space this replica stops
+        // using, and so is the causal frontier: a transfer carries no digests,
+        // so a fresh joiner's first operation names no predecessors (as at
+        // `eab1c73`).
+        self.held.clear();
+        self.model_heads.clear();
         self.outbox = outbox;
         self.matrix_clock = clock;
         self.last_stable_version = lsv;
         self.replica_idx = local_idx;
         self.last_updated_columns = Vec::new();
+        // DT.40: a new session's bookkeeping, so readiness starts again; only
+        // the node's verified statement can make this transfer a witness.
+        self.issue_witness = None;
+        self.adopted = true;
+        // The rows take their denominators from this replica's own plane, and
+        // every principal it names gets a counted row, before another frame is
+        // processed (DT.40, C2; note 28 section 4.1). Unchanged under the
+        // always-admit default.
+        self.seat_denominators();
+        self.materialize_pending();
     }
 
     fn members(&self) -> Vec<ReplicaIdOwned> {
@@ -731,6 +1169,42 @@ where
 
     fn members_len(&self) -> usize {
         self.matrix_clock.resolver().len()
+    }
+
+    fn issue_refusal(&self) -> Option<IssueRefused> {
+        if self.issue_witness.is_some() || self.has_issued() {
+            return None;
+        }
+        let own = self.matrix_clock.resolver().resolve(self.replica_idx)?;
+        self.oracle
+            .issue_witness_required(own)
+            .then_some(IssueRefused::NotSynchronized)
+    }
+
+    fn issue_witness(&self) -> Option<&IssueWitness> {
+        self.issue_witness.as_ref()
+    }
+
+    fn accept_transfer_witness(&mut self, donor: &ReplicaId, heads: &Gref) -> bool {
+        if self.issue_witness.is_some() {
+            return true;
+        }
+        if !self.adopted || self.has_issued() {
+            return false;
+        }
+        let Some(own) = self.matrix_clock.resolver().resolve(self.replica_idx) else {
+            return false;
+        };
+        let accepted = donor != own
+            && self.oracle.admits_principal(donor)
+            && self.oracle.counts_at(heads, own);
+        if accepted {
+            self.issue_witness = Some(IssueWitness::Transfer {
+                donor: donor.to_owned(),
+                heads: heads.clone(),
+            });
+        }
+        accepted
     }
 }
 
@@ -743,37 +1217,45 @@ where
     ///
     /// Two things can have happened since the last call, both through another
     /// log on the same node. A member may have been interned by that log's
-    /// traffic, in which case this clock needs the row: the `internalize_*`
-    /// functions used to add rows on the "new id" signal from `intern`, and
-    /// that signal fires once per node, in whichever log sees the peer first.
-    /// Or that log may have adopted a donor's index ordering (`adopt`), which
-    /// rebuilds the table; a log with no history re-seats itself on the new
-    /// ordering here, and a log with history must never see it happen — the
-    /// node refuses such a transfer before it starts.
+    /// traffic, in which case this clock needs the row, with the denominator
+    /// the gate gives it. Or that log may have adopted a donor's index
+    /// ordering (`adopt`), which rebuilds the table; a log with no history
+    /// re-seats itself on the new ordering here, and materializes before its
+    /// next frame (DT.40, C2), and a log with history must never see it
+    /// happen — the node refuses such a transfer before it starts.
     fn follow_shared_interner(&mut self) {
-        let interner = lock_interner(&self.interner);
-        let shared = interner.resolver();
-        if self.matrix_clock.resolver() != shared {
-            debug_assert!(
-                self.matrix_clock.origin_version().sum() == 0
-                    && self.inbox.is_empty()
-                    && self.outbox.is_empty(),
-                "the member table was rebuilt under a log with history"
-            );
-            let own_id = self
-                .matrix_clock
-                .resolver()
-                .resolve(self.replica_idx)
-                .expect("a replica always resolves its own index");
-            let idx = interner
-                .get(own_id)
-                .expect("a rebuilt member table keeps every id it replaced");
-            self.replica_idx = idx;
-            self.matrix_clock = MatrixClock::new(idx, shared.clone());
-            self.last_stable_version = Version::new(idx, shared.clone());
-            self.last_updated_columns.clear();
+        let (reseated, len) = {
+            let interner = lock_interner(&self.interner);
+            let shared = interner.resolver();
+            let mut reseated = false;
+            if self.matrix_clock.resolver() != shared {
+                debug_assert!(
+                    self.matrix_clock.origin_version().sum() == 0
+                        && self.inbox.is_empty()
+                        && self.outbox.is_empty(),
+                    "the member table was rebuilt under a log with history"
+                );
+                let own_id = self
+                    .matrix_clock
+                    .resolver()
+                    .resolve(self.replica_idx)
+                    .expect("a replica always resolves its own index");
+                let idx = interner
+                    .get(own_id)
+                    .expect("a rebuilt member table keeps every id it replaced");
+                self.replica_idx = idx;
+                self.matrix_clock = MatrixClock::new(idx, shared.clone());
+                self.last_stable_version = Version::new(idx, shared.clone());
+                self.last_updated_columns.clear();
+                reseated = true;
+            }
+            (reseated, shared.len())
+        };
+        self.grow_rows(len);
+        if reseated {
+            self.seat_denominators();
+            self.materialize_pending();
         }
-        self.matrix_clock.grow_to(shared.len());
     }
 
     /// `true` when `message` belongs to another log, in which case it has
@@ -796,15 +1278,260 @@ where
         true
     }
 
-    /// Record a received event in the inbox and outbox if it is valid.
-    fn record(&mut self, event: Event<O>) {
-        if self.is_valid(&event) {
-            self.inbox.insert(event.id().clone(), event.clone());
-            self.outbox
-                .entry(event.id().idx())
-                .or_default()
-                .insert(event.id().seq(), event);
+    /// Give every interned index below `len` its matrix-clock row, each with
+    /// the denominator the gate gives it, reporting whether any was missing.
+    ///
+    /// Rows are positional and dense, so the missing ones are a suffix.
+    /// Under the always-admit default every new row is counted, which is
+    /// what `MatrixClock::grow_to` did before the gate existed.
+    fn grow_rows(&mut self, len: usize) -> bool {
+        let mut next = 0;
+        while self.matrix_clock.version_by_idx(ReplicaIdx(next)).is_some() {
+            next += 1;
         }
+        let grown = next < len;
+        while next < len {
+            let idx = ReplicaIdx(next);
+            let denominator = self.denominator_for(idx);
+            self.matrix_clock.add_replica_with(idx, denominator);
+            next += 1;
+        }
+        grown
+    }
+
+    /// What the gate says about a principal's row: is it in this log's
+    /// stability denominator? (ported from `eab1c73`, with DT.40's rule R1m.)
+    ///
+    /// This replica's own row is always counted: a replica is in its own
+    /// denominator by construction. A bootstrap member the plane has never
+    /// decided about is counted; under the governed bootstrap rule that is
+    /// the own id alone. Anybody else is counted when the plane counts it, a
+    /// model writer or a pending invitee (`counts_principal`), and masked
+    /// otherwise. An index that does not resolve is counted, as before the
+    /// gate.
+    fn denominator_for(&self, idx: ReplicaIdx) -> Denominator {
+        if idx == self.replica_idx {
+            return Denominator::Counted;
+        }
+        match self.matrix_clock.resolver().resolve(idx) {
+            Some(id) if self.bootstrap.contains(id) && !self.oracle.governs_principal(id) => {
+                Denominator::Counted
+            }
+            Some(id) if !self.oracle.counts_principal(id) => Denominator::Masked,
+            _ => Denominator::Counted,
+        }
+    }
+
+    /// Whether the gate has an opinion about the principal behind an index
+    /// (ported from `eab1c73`): the half of the demotion rule that keeps a
+    /// stranger's row from being demoted by a refusal alone.
+    fn is_governed(&self, idx: ReplicaIdx) -> bool {
+        self.matrix_clock
+            .resolver()
+            .resolve(idx)
+            .is_some_and(|id| self.oracle.governs_principal(id))
+    }
+
+    /// Set every row's denominator to what the plane says now (note 28
+    /// section 4.1): what a governed log does with rows it inherited from the
+    /// shared member table at construction, at a re-seat and after an
+    /// adoption, instead of the all-counted default.
+    fn seat_denominators(&mut self) {
+        let rows: Vec<(ReplicaIdx, Denominator)> = (0..self.matrix_clock.resolver().len())
+            .map(ReplicaIdx)
+            .filter(|idx| self.matrix_clock.version_by_idx(*idx).is_some())
+            .map(|idx| (idx, self.denominator_for(idx)))
+            .collect();
+        let mut changed = false;
+        for (idx, denominator) in rows {
+            if self.matrix_clock.is_admitted(idx) != denominator.is_counted() {
+                self.matrix_clock.set_denominator(idx, denominator);
+                changed = true;
+            }
+        }
+        if changed {
+            self.rescan_all_columns();
+        }
+    }
+
+    /// Give every principal the plane names a counted row in this log
+    /// (DT.40, rule R1m, C2), reporting whether anything changed.
+    ///
+    /// Growth is checked against this log's clock rather than against the
+    /// member table's "new id" answer, because on a node whose logs share one
+    /// table the identity can already be interned while this log still lacks
+    /// its row. A named principal's row left masked is promoted. Nothing else
+    /// is touched, so an oracle that names nobody, the always-admit default
+    /// included, changes nothing.
+    fn materialize_pending(&mut self) -> bool {
+        let named = self.oracle.pending_principals();
+        if named.is_empty() {
+            return false;
+        }
+        let (indices, len) = {
+            let mut interner = lock_interner(&self.interner);
+            let indices: Vec<ReplicaIdx> = named.iter().map(|id| interner.intern(id).0).collect();
+            (indices, interner.resolver().len())
+        };
+        let mut changed = self.grow_rows(len);
+        for idx in indices {
+            if !self.matrix_clock.is_admitted(idx) {
+                self.matrix_clock.set_denominator(idx, Denominator::Counted);
+                changed = true;
+            }
+        }
+        if changed {
+            self.rescan_all_columns();
+        }
+        changed
+    }
+
+    /// Have the next stability check revisit every column: a denominator
+    /// change alters the answer for all of them. The scan is floored at the
+    /// last stable version, so it can advance a column and never pull one
+    /// back.
+    fn rescan_all_columns(&mut self) {
+        self.last_updated_columns = (0..self.matrix_clock.resolver().len())
+            .map(ReplicaIdx)
+            .filter(|idx| self.matrix_clock.version_by_idx(*idx).is_some())
+            .collect();
+    }
+
+    /// Whether this replica has issued an operation in this log.
+    fn has_issued(&self) -> bool {
+        self.matrix_clock
+            .origin_version()
+            .seq_by_idx(self.replica_idx)
+            > 0
+    }
+
+    /// Record `event` as this log's issue witness if it is one (DT.40, C3).
+    ///
+    /// A marker is an operation delivered here, signed and verified, by a
+    /// writer other than this replica's principal that this replica's plane
+    /// admits and whose row this log counts, and whose declared governance
+    /// cut counts this principal.
+    fn note_issue_witness(&mut self, event: &Event<O>) {
+        if self.issue_witness.is_some()
+            || self.has_issued()
+            || !matches!(event.authorship(), Authorship::Proven)
+        {
+            return;
+        }
+        let origin = event.id().idx();
+        if origin == self.replica_idx || !self.matrix_clock.is_admitted(origin) {
+            return;
+        }
+        let resolver = self.matrix_clock.resolver();
+        let (Some(own), Some(author)) =
+            (resolver.resolve(self.replica_idx), resolver.resolve(origin))
+        else {
+            return;
+        };
+        if !self.oracle.issue_witness_required(own)
+            || !self.oracle.admits_principal(author)
+            || !self.oracle.counts_at(event.gref(), own)
+        {
+            return;
+        }
+        self.issue_witness = Some(IssueWitness::Marker {
+            origin: author.to_owned(),
+            seq: event.id().seq(),
+            digest: event.digest(),
+        });
+    }
+
+    /// What the gate says about one event.
+    fn verdict(&self, event: &Event<O>) -> Admission {
+        self.oracle.verdict(&self.request_for(event))
+    }
+
+    /// Everything the gate is allowed to see about an event, assembled in one
+    /// place, with the bootstrap answer this replica computes for itself.
+    fn request_for<'a>(&self, event: &'a Event<O>) -> AdmissionRequest<'a> {
+        request_of(event, from_bootstrap(event, &self.bootstrap))
+    }
+
+    /// Tell the gate what an event says about other events, on arrival.
+    fn witness(&self, event: &Event<O>) {
+        self.oracle.witness(&self.request_for(event));
+    }
+
+    /// Move this replica's causal frontier over one delivered event (ported
+    /// from `eab1c73`): everything its version covers stops being a head, and
+    /// it becomes one. An event with no digest is not a name and does neither.
+    fn advance_frontier(&mut self, event: &Event<O>) {
+        let Some(digest) = event.digest() else {
+            return;
+        };
+        let version = event.version();
+        self.model_heads
+            .retain(|idx, (seq, _)| version.seq_by_idx(*idx) < *seq);
+        self.model_heads
+            .insert(event.id().idx(), (event.id().seq(), digest));
+    }
+
+    /// Whether `event` sits above something this replica is already holding
+    /// from the same origin: the suffix rule, which overrides the gate.
+    fn is_above_a_hold(&self, event: &Event<O>) -> bool {
+        self.held
+            .get(&event.id().idx())
+            .and_then(BTreeMap::first_key_value)
+            .is_some_and(|(seq, _)| *seq < event.id().seq())
+    }
+
+    /// Put an arriving event where the gate says it belongs (ported from
+    /// `eab1c73`): the inbox and the outbox, or the hold.
+    fn admit_or_hold(&mut self, event: Event<O>) {
+        // Shown before it is judged, whichever way the judgement goes.
+        self.witness(&event);
+        if self.is_above_a_hold(&event) || self.verdict(&event).is_hold() {
+            self.hold(event);
+            return;
+        }
+        self.inbox.insert(event.id().clone(), event.clone());
+        self.outbox
+            .entry(event.id().idx())
+            .or_default()
+            .insert(event.id().seq(), event);
+    }
+
+    /// Move an operation, and everything later from its origin, out of the
+    /// delivery path and into the hold (ported from `eab1c73`), so that a
+    /// replica syncing through this one is never handed a gap.
+    fn hold(&mut self, event: Event<O>) {
+        let idx = event.id().idx();
+        let from_seq = event.id().seq();
+
+        let mut suffix: BTreeMap<usize, Event<O>> = BTreeMap::new();
+        if let Some(by_seq) = self.outbox.get_mut(&idx) {
+            let later: Vec<usize> = by_seq
+                .range((Bound::Excluded(from_seq), Bound::Unbounded))
+                .map(|(seq, _)| *seq)
+                .collect();
+            for seq in later {
+                if let Some(event) = by_seq.remove(&seq) {
+                    suffix.insert(seq, event);
+                }
+            }
+            by_seq.remove(&from_seq);
+        }
+        self.outbox.retain(|_, by_seq| !by_seq.is_empty());
+
+        for pending in self.inbox.values() {
+            if pending.id().idx() == idx && pending.id().seq() > from_seq {
+                suffix
+                    .entry(pending.id().seq())
+                    .or_insert_with(|| pending.clone());
+            }
+        }
+        self.inbox
+            .retain(|id, _| id.idx() != idx || id.seq() < from_seq);
+
+        let held = self.held.entry(idx).or_default();
+        held.insert(from_seq, event);
+        held.extend(suffix);
+        self.trim_hold(idx);
     }
 
     fn is_valid(&self, event: &Event<O>) -> bool {
@@ -866,6 +1593,40 @@ where
         }
     }
 
+    /// Remove held events the stable frontier has passed (ported from
+    /// `eab1c73`).
+    fn prune_held(&mut self, lsv: &Version) {
+        for (idx, by_seq) in self.held.iter_mut() {
+            let lsv_seq = lsv.seq_by_idx(*idx);
+            by_seq.retain(|seq, _| *seq > lsv_seq);
+        }
+        self.held.retain(|_, by_seq| !by_seq.is_empty());
+    }
+
+    /// Trim one origin's hold to what the bound allows, from the top (ported
+    /// from `eab1c73`). See [`MAX_HELD_PER_ORIGIN`].
+    fn trim_hold(&mut self, idx: ReplicaIdx) {
+        let elsewhere: usize = self
+            .held
+            .iter()
+            .filter(|(other, _)| **other != idx)
+            .map(|(_, by_seq)| by_seq.len())
+            .sum();
+        let budget = MAX_HELD_PER_ORIGIN.min(MAX_HELD.saturating_sub(elsewhere));
+        let Some(by_seq) = self.held.get_mut(&idx) else {
+            return;
+        };
+        while by_seq.len() > budget {
+            if by_seq.pop_last().is_none() {
+                break;
+            }
+            self.dropped_holds = self.dropped_holds.saturating_add(1);
+        }
+        if by_seq.is_empty() {
+            self.held.remove(&idx);
+        }
+    }
+
     /// Remove events from the outbox that have been delivered by every replica.
     fn prune_outbox(&mut self, lsv: &Version) {
         // For each replica, retain only events with sequence greater than the replica's last stable seq
@@ -880,6 +1641,11 @@ where
 
     /// Internalize an event by mapping its replica IDs to local indices.
     /// If a replica ID is unknown, it is added to the interner and the matrix clock.
+    ///
+    /// The gref, the predecessors and the signature cross unchanged (as at
+    /// `eab1c73`): they are the writer's declaration, in hashes rather than
+    /// indices, and the signature is over the writer's bytes, so `pull` and
+    /// `snapshot` relay a copy peers can check themselves.
     fn internalize_event(&mut self, message: EventMessage<O>) -> Event<O> {
         let event = message.event();
 
@@ -890,7 +1656,15 @@ where
 
         let event_id = EventId::new(from, event.id().seq(), self.resolver());
 
-        Event::new(event_id, *event.lamport(), op, version)
+        Event::governed(
+            event_id,
+            *event.lamport(),
+            op,
+            version,
+            event.gref().clone(),
+            event.predecessors().to_vec(),
+        )
+        .with_signature(event.signature().copied())
     }
 
     fn internalize_since(&mut self, message: SinceMessage) -> Since {
@@ -932,7 +1706,15 @@ where
             let event_id = EventId::new(event_origin_idx, event.id().seq(), self.resolver());
             let version = self.internalize_version_from(event_origin_idx, from, event.version());
             let op = event.op().clone();
-            let e = Event::new(event_id, *event.lamport(), op, version);
+            let e = Event::governed(
+                event_id,
+                *event.lamport(),
+                op,
+                version,
+                event.gref().clone(),
+                event.predecessors().to_vec(),
+            )
+            .with_signature(event.signature().copied());
             events.push(e);
         }
 
@@ -961,8 +1743,9 @@ where
 
         // Rows for everything the table holds, not only for what the two
         // calls above added: the table is shared, so a member may have been
-        // interned by another log's traffic with this clock never told.
-        self.matrix_clock.grow_to(table_len);
+        // interned by another log's traffic with this clock never told. Each
+        // new row takes the denominator the gate gives it.
+        self.grow_rows(table_len);
 
         let version = self.internalize_version(from, foreign_version);
 

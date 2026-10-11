@@ -28,6 +28,27 @@ impl ReplicaMap {
     }
 }
 
+/// Whether a matrix-clock row is in the stability denominator.
+///
+/// Ported from `eab1c73`. A masked row is kept, so that the clock stays dense
+/// and every index keeps its meaning, but the column-wise minimum does not
+/// wait for it: a principal the governance plane does not count is a row
+/// nobody's frontier stops behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denominator {
+    /// In the denominator: the stable frontier waits for this row.
+    Counted,
+    /// Outside it: the row is kept and not waited for.
+    Masked,
+}
+
+impl Denominator {
+    /// Whether the row is in the denominator.
+    pub const fn is_counted(self) -> bool {
+        matches!(self, Self::Counted)
+    }
+}
+
 /// A matrix clock is a generalization in 2 dimensions of a vector clock. It is a square matrix of positive integers.
 /// Each row represents the last vector clock known by the local replica from each member of the view.
 /// The column-wise maximum is the clock of the local replica. The column-wise minimum is the stable version vector (SVV).
@@ -40,6 +61,13 @@ impl ReplicaMap {
 #[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
 pub struct MatrixClock {
     entries: ReplicaMap,
+    /// Which rows are in the stability denominator, by index (ported from
+    /// `eab1c73`). Sparse: a row this vector does not reach is counted, so a
+    /// clock nobody has masked anything in carries an empty mask, and every
+    /// replica without a governance plane counts every row as before. Local
+    /// bookkeeping, never on the wire.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    admitted: Vec<bool>,
     origin_idx: ReplicaIdx,
     resolver: Resolver,
 }
@@ -53,6 +81,7 @@ impl MatrixClock {
 
         let matrix = Self {
             entries: ReplicaMap(entries),
+            admitted: Vec::new(),
             origin_idx,
             resolver,
         };
@@ -97,6 +126,45 @@ impl MatrixClock {
         debug_assert!(idx.0 == self.entries.0.len());
         let version = Version::new(idx, self.resolver.clone());
         self.entries.0.push(version);
+    }
+
+    /// [`add_replica`](Self::add_replica), with the new row's place in the
+    /// stability denominator decided by the caller (ported from `eab1c73`).
+    pub fn add_replica_with(&mut self, idx: ReplicaIdx, denominator: Denominator) {
+        self.add_replica(idx);
+        self.set_denominator(idx, denominator);
+    }
+
+    /// Whether a row is in the stability denominator. A row the mask does not
+    /// reach is (ported from `eab1c73`).
+    pub fn is_admitted(&self, idx: ReplicaIdx) -> bool {
+        self.admitted.get(idx.0).copied().unwrap_or(true)
+    }
+
+    /// Move an existing row into or out of the stability denominator. An index
+    /// with no row is ignored (ported from `eab1c73`).
+    pub fn set_denominator(&mut self, idx: ReplicaIdx, denominator: Denominator) {
+        if idx.0 >= self.entries.0.len() {
+            return;
+        }
+        if self.admitted.len() <= idx.0 {
+            if denominator.is_counted() {
+                // Already counted: a row the mask does not reach reads so.
+                return;
+            }
+            self.admitted.resize(idx.0 + 1, true);
+        }
+        self.admitted[idx.0] = denominator.is_counted();
+    }
+
+    /// The rows in the stability denominator.
+    fn admitted_rows(&self) -> impl Iterator<Item = &Version> {
+        self.entries
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.is_admitted(ReplicaIdx(*i)))
+            .map(|(_, version)| version)
     }
 
     /// Add zero rows until the clock has `len` of them.
@@ -171,7 +239,7 @@ impl MatrixClock {
         for col_idx in updated_columns {
             let previous = svv.seq_by_idx(*col_idx);
             let mut min_value = Seq::MAX;
-            for ver in self.entries.0.iter() {
+            for ver in self.admitted_rows() {
                 let entry = ver.seq_by_idx(*col_idx);
                 if entry <= previous {
                     // Cannot advance this column's minimum. The comparison used
@@ -186,7 +254,15 @@ impl MatrixClock {
                     min_value = entry;
                 }
             }
-            svv.set_by_idx(*col_idx, min_value);
+            // `Seq::MAX` survives only when every row is masked, which is an
+            // absent denominator rather than a frontier of infinity: hold
+            // where we are (as at `eab1c73`).
+            let advanced = if min_value == Seq::MAX {
+                previous
+            } else {
+                min_value
+            };
+            svv.set_by_idx(*col_idx, advanced);
         }
 
         svv
