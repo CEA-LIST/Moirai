@@ -51,8 +51,15 @@ where
     fn receive_batch(&mut self, message: BatchMessage<Self::Payload>);
     /// Return a `since` message representing a request for all events causally after the given version.
     fn since(&self) -> SinceMessage;
-    /// Send a command to the network. Returns the message to be sent, or the log's rejection.
-    fn send(&mut self, cmd: Self::Command) -> Result<EventMessage<Self::Payload>, L::Rejection>;
+    /// Send a command to the network. Returns the message to be sent, or why
+    /// nothing was issued: the log is not ready for its principal's first
+    /// operation (DT.40, the readiness contract, asked before the command is
+    /// prepared and before any sequence number is allocated), or the log
+    /// rejected the prepared operation.
+    fn send(
+        &mut self,
+        cmd: Self::Command,
+    ) -> Result<EventMessage<Self::Payload>, IssueError<L::Rejection>>;
     /// Return a batch message containing all events causally after the given version.
     fn pull(&mut self, since: SinceMessage) -> BatchMessage<Self::Payload>;
     // TODO: add a method for state transfer
@@ -60,8 +67,9 @@ where
     fn query<Q: QueryOperation>(&self, q: &Q) -> Q::Response
     where
         L: EvalNested<Q>;
-    /// Update the state of the replica with the given operation.
-    fn update(&mut self, cmd: Self::Command) -> Result<(), L::Rejection> {
+    /// Update the state of the replica with the given operation. Refused as
+    /// [`IsReplica::send`] refuses.
+    fn update(&mut self, cmd: Self::Command) -> Result<(), IssueError<L::Rejection>> {
         self.send(cmd)?;
         Ok(())
     }
@@ -99,7 +107,8 @@ where
     ) -> Self;
 }
 
-/// Why [`Replica::send_in_context`] issued nothing.
+/// Why [`IsReplica::send`], [`IsReplica::update`] or
+/// [`Replica::send_in_context`] issued nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IssueError<R> {
     /// The log is not ready for its principal's first operation (DT.40, the
@@ -158,9 +167,19 @@ where
         }
     }
 
-    fn send(&mut self, cmd: Self::Command) -> Result<EventMessage<Self::Payload>, L::Rejection> {
+    fn send(
+        &mut self,
+        cmd: Self::Command,
+    ) -> Result<EventMessage<Self::Payload>, IssueError<L::Rejection>> {
+        // DT.40, the readiness contract: refused before `prepare` and before
+        // the `Tcsb` allocates a sequence number, so a refusal consumes nothing.
+        if let Some(refused) = self.tcsb.issue_refusal() {
+            return Err(IssueError::NotReady(refused));
+        }
         let payload = self.prepare(cmd);
-        self.state.is_enabled(&payload)?;
+        self.state
+            .is_enabled(&payload)
+            .map_err(IssueError::Rejected)?;
         let message = self.tcsb.send(payload);
         self.deliver(message.event().clone());
         Ok(message)

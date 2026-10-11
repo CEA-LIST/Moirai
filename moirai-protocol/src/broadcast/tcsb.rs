@@ -706,6 +706,13 @@ where
     }
 
     fn send_in_context(&mut self, op: O, gref: Gref, predecessors: Vec<Hash>) -> EventMessage<O> {
+        // DT.40: every issue route asks `issue_refusal` before it reaches
+        // here (`Replica::send`, `update` and `send_in_context`); a caller
+        // that bypasses the replica and issues on an unready log is a bug.
+        debug_assert!(
+            self.issue_refusal().is_none(),
+            "an unready log issued an operation"
+        );
         self.follow_shared_interner();
         let seq = self.matrix_clock.origin_version_mut().increment();
         let version = self.matrix_clock.origin_version();

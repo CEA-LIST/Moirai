@@ -27,7 +27,7 @@ use moirai_protocol::broadcast::internalizer::{lock_interner, Interner, SharedIn
 use moirai_protocol::broadcast::message::{BatchMessage, EventMessage};
 use moirai_protocol::broadcast::tcsb::Tcsb;
 use moirai_protocol::log_id::LogId;
-use moirai_protocol::replica::{IsReplica, Replica};
+use moirai_protocol::replica::{IsReplica, IssueError, Replica};
 use moirai_protocol::state::log::IsLog;
 
 use crate::composite::CompositeTransport;
@@ -2380,7 +2380,14 @@ where
         };
         let event_msg = match log.replica.send(op.clone()) {
             Ok(event_msg) => event_msg,
-            Err(rejection) => {
+            // DT.40, the readiness contract: this principal's first operation
+            // in this log waits for a member's operation that counts it.
+            Err(IssueError::NotReady(refused)) => {
+                return Err(format!(
+                    "model {log_id} is not ready for this node's first write: {refused}"
+                ));
+            }
+            Err(IssueError::Rejected(rejection)) => {
                 // A pending binding is the one refusal whose reason this node
                 // knows without reading the log: it joined the model under a
                 // metamodel it holds no descriptor for, and nothing can be
