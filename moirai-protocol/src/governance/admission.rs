@@ -211,7 +211,13 @@ impl<'a> AdmissionRequest<'a> {
 ///
 /// Because `Tcsb` derives it, and a replica whose gate cannot be printed is a
 /// replica that cannot be debugged from a test failure.
-pub trait AdmissionOracle: Debug {
+///
+/// # `Send` and `Sync` are required
+///
+/// Because the v0.7 node runs each hosted log on a thread of its own
+/// (`moirai-network`'s `GenericNode::run`), and a `Tcsb` holding its gate has
+/// to move there with it, and replicas are read from several threads at once.
+pub trait AdmissionOracle: Debug + Send + Sync {
     /// Decide one operation.
     ///
     /// Must be pure with respect to the request: the same request against the

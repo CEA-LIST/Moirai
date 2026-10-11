@@ -181,7 +181,11 @@ pub struct Attestation {
 /// operation's own bytes, because a signature that did not cover the payload
 /// would let any relaying peer rewrite what the writer said. `Tcsb<O>` is
 /// already monomorphised per log type, so the parameter costs nothing here.
-pub trait EventAuthenticator<O>: Debug {
+///
+/// `Send` and `Sync` for the reason
+/// [`crate::governance::admission::AdmissionOracle`] gives: a `Tcsb` moves to
+/// its log's thread with its authenticator.
+pub trait EventAuthenticator<O>: Debug + Send + Sync {
     /// Sign an outgoing event, or answer `None` for a replica that does not
     /// sign.
     ///
