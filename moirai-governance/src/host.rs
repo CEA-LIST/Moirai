@@ -121,6 +121,21 @@ where
         }
     }
 
+    /// A governed host: pin the roster at the cut `roster_heads` names, from
+    /// configuration, then host nothing yet (DT.40, the readiness contract).
+    ///
+    /// The construction of a node from its configuration and persisted
+    /// state, and again at every restart: `plane` is the plane restored from
+    /// the genesis and every governance operation the node had applied, and
+    /// the roster is folded at the configured cut, never at the plane's
+    /// current heads, so a restart after an approval pins the same roster.
+    /// Refused, pinning nothing, when the cut is empty, names an operation the
+    /// plane does not hold, or differs from a cut the plane already pinned.
+    pub fn governed(plane: SharedPlane, roster_heads: &[Hash]) -> Result<Self, GovernanceError> {
+        plane.write().pin_roster(roster_heads)?;
+        Ok(Self::on(plane))
+    }
+
     /// The plane every session here reads.
     pub const fn plane(&self) -> &SharedPlane {
         &self.plane

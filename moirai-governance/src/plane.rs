@@ -203,6 +203,9 @@ pub struct GovPlane {
     /// frontier. Every other principal needs an issue witness per log. `None`
     /// until pinned, which keeps every existing deployment and test as it was.
     roster: Option<BTreeSet<String>>,
+    /// The configured cut [`GovPlane::roster`] was folded at, recorded with it
+    /// so that a second pin can be compared and the cut read back.
+    roster_heads: Option<Vec<Hash>>,
     /// The governance operation that withdrew each principal in
     /// [`GovPlane::decided`] that was withdrawn by one.
     ///
@@ -264,6 +267,7 @@ impl GovPlane {
             withdrawn,
             withdrawals,
             roster: None,
+            roster_heads: None,
             revocations: BTreeMap::new(),
             fences: FenceLedger::default(),
             pending: Pending::default(),
@@ -603,18 +607,43 @@ impl GovPlane {
     ///
     /// Called once by the node after loading its configured roster and before
     /// hosting any log, with the roster's heads from configuration rather than
-    /// whatever the plane holds at a restart. A second call changes nothing.
+    /// whatever the plane holds at a restart. Refused, pinning nothing, when
+    /// the cut is empty or names an operation this plane does not hold. A
+    /// second pin at the same heads changes nothing; at other heads it is
+    /// refused and the first pin stands, whether or not they fold to the same
+    /// writers.
     pub fn pin_roster(&mut self, heads: &[Hash]) -> Result<(), GovernanceError> {
-        if self.roster.is_none() {
-            let view = self.dag.fold(heads)?;
-            self.roster = Some(model_writers(&view));
+        if let Some(pinned) = &self.roster_heads {
+            let same =
+                pinned.iter().collect::<BTreeSet<_>>() == heads.iter().collect::<BTreeSet<_>>();
+            if same {
+                return Ok(());
+            }
+            return Err(GovernanceError::RosterAlreadyPinned {
+                pinned: pinned.clone(),
+                offered: heads.to_vec(),
+            });
         }
+        if heads.is_empty() {
+            return Err(GovernanceError::EmptyRosterCut);
+        }
+        if let Some(head) = heads.iter().find(|head| !self.dag.contains(head)) {
+            return Err(GovernanceError::UnknownHead { head: *head });
+        }
+        let view = self.dag.fold(heads)?;
+        self.roster = Some(model_writers(&view));
+        self.roster_heads = Some(heads.to_vec());
         Ok(())
     }
 
     /// The pinned roster, if the node pinned one.
     pub fn roster(&self) -> Option<&BTreeSet<String>> {
         self.roster.as_ref()
+    }
+
+    /// The configured cut the roster was pinned at, if the node pinned one.
+    pub fn roster_heads(&self) -> Option<&[Hash]> {
+        self.roster_heads.as_deref()
     }
 
     /// Whether `id` needs an issue witness before its first operation in a

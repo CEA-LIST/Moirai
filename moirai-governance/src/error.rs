@@ -77,6 +77,28 @@ pub enum GovernanceError {
         head: Hash,
     },
 
+    /// A roster was to be pinned at a cut that names no governance operation.
+    ///
+    /// The roster a governed node starts from comes from configuration
+    /// (DT.40, the readiness contract): an empty cut is a missing
+    /// configuration, and pinning the plane's current heads in its place would
+    /// make a restart after an approval pin a different roster.
+    #[error("the configured roster cut names no governance operation")]
+    EmptyRosterCut,
+
+    /// A roster was to be pinned at other heads than the plane already pinned.
+    ///
+    /// The first pin stands. Refused whether or not the other heads fold to
+    /// the same writers: the pinned cut is a configured identity, and two
+    /// configurations for one node are a mistake to report, not to merge.
+    #[error("a roster is already pinned at {pinned:?}; refusing to pin {offered:?}")]
+    RosterAlreadyPinned {
+        /// The heads the plane pinned first.
+        pinned: Vec<Hash>,
+        /// The heads offered now.
+        offered: Vec<Hash>,
+    },
+
     /// A genesis operation was offered somewhere a genesis cannot go, or a
     /// non-genesis was offered where one was required.
     #[error("{0}")]
