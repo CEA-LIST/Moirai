@@ -29,6 +29,12 @@
 //!
 //! The memory test is compiled with the `test_utils` feature only, which is
 //! what supplies the deep sizes; the command above names it.
+//!
+//! Amended by DT.20 (vault `spec/items/DT.20.md`, section 5, P-DT20): the
+//! state request is built from its wire text with the nonce note 28 section
+//! 3.3 adds, and the snapshot is read off the response as text (its
+//! `snapshot_bytes`, note 28 section 3.5), so that `transfer` does not depend
+//! on the Rust shape of either variant. No NW.04 check changes.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -39,6 +45,7 @@ use moirai_network::transport::{
     CrdtTransport, PeerId, PeerInfo, TransportMessage, TransportResult,
 };
 use moirai_protocol::broadcast::message::EventMessage;
+use moirai_protocol::broadcast::tcsb::StateSnapshot;
 use moirai_protocol::crdt::query::Read;
 use moirai_protocol::log_id::LogId;
 use moirai_protocol::replica::IsReplica;
@@ -226,6 +233,21 @@ fn events_for(frames: &[TransportMessage<Op>], log_id: &LogId) -> Vec<EventMessa
         .collect()
 }
 
+/// The ids a state response's snapshot names, in the donor's order, read off
+/// the frame as text: its `snapshot_bytes` string, or a `snapshot` object.
+fn snapshot_named(response: &TransportMessage<Op>) -> Vec<String> {
+    let frame = serde_json::to_value(response).expect("a frame encodes");
+    if frame["type"] != "StateResponse" {
+        panic!("the donor did not serve its log: {response:?}");
+    }
+    let snapshot: StateSnapshot<Op> = match &frame["snapshot_bytes"] {
+        serde_json::Value::String(text) => serde_json::from_str(text),
+        _ => serde_json::from_value(frame["snapshot"].clone()),
+    }
+    .expect("the snapshot parses");
+    snapshot.resolver().into_vec()
+}
+
 /// `donor` serves `joiner` its state of `log_id`, and the answer is handed to
 /// `joiner`. Returns the ids the snapshot names, in the donor's order.
 fn transfer(
@@ -235,20 +257,20 @@ fn transfer(
     donor_id: &str,
     log_id: &LogId,
 ) -> Vec<String> {
-    donor.node.handle_transport_message(
-        joiner_id.to_string(),
-        TransportMessage::StateRequest {
-            id: joiner_id.to_string(),
-            log_id: log_id.clone(),
-        },
-    );
+    let request: TransportMessage<Op> = serde_json::from_value(serde_json::json!({
+        "type": "StateRequest",
+        "id": joiner_id,
+        "log_id": log_id,
+        "nonce": "00".repeat(32),
+    }))
+    .expect("a state request decodes");
+    donor
+        .node
+        .handle_transport_message(joiner_id.to_string(), request);
     let mut answers = donor.take_sent();
     let (to, response) = answers.pop().expect("the request was answered");
     assert_eq!(to, joiner_id);
-    let named = match &response {
-        TransportMessage::StateResponse { snapshot, .. } => snapshot.resolver().into_vec(),
-        other => panic!("the donor did not serve its log: {other:?}"),
-    };
+    let named = snapshot_named(&response);
     joiner
         .node
         .handle_transport_message(donor_id.to_string(), response);

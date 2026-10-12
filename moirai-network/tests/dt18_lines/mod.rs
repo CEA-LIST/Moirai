@@ -18,6 +18,19 @@
 //! the node's own id, a `ModelSigner`): `GenericNode` hosts no governed log
 //! until DT.13 ports "one plane gates every hosted log", so the receive and
 //! the adoption through its own handler are DT.13's.
+//!
+//! # Amended by DT.20 (vault `spec/items/DT.20.md`, section 5, P-DT20)
+//!
+//! Note 28 section 3.4 to 3.5 changes the `StateResponse` frame: the snapshot
+//! travels as the exact bytes the donor serialized (`snapshot_bytes`, a JSON
+//! string), the exported log as `LogPayload::Plain` carrying its exact bytes as
+//! a string, beside the donor's statement and signature. This harness adopts
+//! at the `Replica` level and never verifies a statement, so it writes the
+//! frame as text (`transfer_line`, statement and signature `null`) and reads it
+//! back as text (`read_transfer`, `snapshot_of_line`), which keeps it
+//! independent of the Rust shape of the variant. The suffix editors open the
+//! `snapshot_bytes` string, edit the snapshot, and write it back as a string;
+//! a line without it is edited as before. No DT.18 check changes.
 
 #![allow(dead_code)]
 
@@ -25,12 +38,12 @@
 mod dt18_common;
 pub use dt18_common::*;
 
-use moirai_network::{state_transfer::LogPayload, transport::TransportMessage};
+use moirai_network::transport::TransportMessage;
 use moirai_protocol::{
     broadcast::{
         internalizer::lock_interner,
         message::EventMessage,
-        tcsb::{IsTcsb, IsTcsbTest},
+        tcsb::{IsTcsb, IsTcsbTest, StateSnapshot},
     },
     log_id::LogId,
     replica::IsReplica,
@@ -131,6 +144,30 @@ pub fn line_from(value: &Value) -> String {
     line
 }
 
+/// A line as JSON with a state response's `snapshot_bytes` string, if it has
+/// one, replaced by the snapshot it holds, so that the snapshot's entries can
+/// be found and edited like any other object (DT.20).
+pub fn open_line(line: &str) -> Value {
+    let mut value = json_of(line);
+    if let Some(Value::String(text)) = value.get("snapshot_bytes") {
+        let snapshot: Value = serde_json::from_str(text).unwrap_or_else(|e| {
+            harness_error("forge", format!("a snapshot_bytes string holds JSON: {e}"))
+        });
+        value["snapshot_bytes"] = snapshot;
+    }
+    value
+}
+
+/// The inverse of [`open_line`]: an opened snapshot written back as a string.
+pub fn close_line(mut value: Value) -> String {
+    if let Some(snapshot) = value.get("snapshot_bytes").filter(|v| v.is_object()) {
+        let text = serde_json::to_string(snapshot)
+            .unwrap_or_else(|e| harness_error("forge", format!("a snapshot encodes: {e}")));
+        value["snapshot_bytes"] = Value::String(text);
+    }
+    line_from(&value)
+}
+
 /// An encoded event of a model frame: it carries the four fields every event
 /// has.
 fn is_event(object: &Map<String, Value>) -> bool {
@@ -200,7 +237,7 @@ pub fn event_json(line: &str, op: i64) -> Value {
 /// The encoded suffix entry of a state-response line whose operation is `op`.
 pub fn suffix_entry_json(line: &str, op: i64) -> Value {
     exactly_one(
-        find_where(&json_of(line), is_suffix_entry, op),
+        find_where(&open_line(line), is_suffix_entry, op),
         "suffix entry",
     )
 }
@@ -211,7 +248,7 @@ fn edit_one(
     op: i64,
     edit: &mut dyn FnMut(&mut Value),
 ) -> String {
-    let mut value = json_of(line);
+    let mut value = open_line(line);
     let n = edit_where(&mut value, pick, op, edit);
     if n != 1 {
         harness_error(
@@ -219,7 +256,7 @@ fn edit_one(
             format!("exactly one object must be edited, edited {n}"),
         );
     }
-    line_from(&value)
+    close_line(value)
 }
 
 /// The envelope's log id rewritten from `from` to `to`, as a relay could.
@@ -351,7 +388,7 @@ pub fn resolver_json(line: &str) -> Value {
             _ => None,
         }
     }
-    find(&json_of(line)).unwrap_or_else(|| harness_error("forge", "a line without a resolver"))
+    find(&open_line(line)).unwrap_or_else(|| harness_error("forge", "a line without a resolver"))
 }
 
 /// The operations a decoded model frame carries, in frame order.
@@ -385,6 +422,74 @@ pub fn message_in(message: &TransportMessage<Reg>, op: i64) -> EventMessage<Reg>
 // State transfer by lines
 // -----------------------------------------------------------------------------
 
+/// A `StateResponse` line as note 28 section 3.4 to 3.5 writes it, with no
+/// statement and no signature: the snapshot as the exact string `serde_json`
+/// makes of it, the exported log as `LogPayload::Plain` carrying its exact
+/// bytes as a string (DT.20).
+pub fn transfer_line(snapshot: &StateSnapshot<Reg>, log: &Value, log_id: &LogId) -> String {
+    let snapshot_bytes = serde_json::to_string(snapshot)
+        .unwrap_or_else(|e| harness_error("wire", format!("a snapshot serializes: {e}")));
+    let log_bytes = serde_json::to_string(log)
+        .unwrap_or_else(|e| harness_error("wire", format!("a log serializes: {e}")));
+    line_from(&serde_json::json!({
+        "type": "StateResponse",
+        "statement": null,
+        "signature": null,
+        "snapshot_bytes": snapshot_bytes,
+        "log": {"encoding": "Plain", "log": log_bytes},
+        "log_id": log_id,
+    }))
+}
+
+/// The snapshot a `StateResponse` line carries: parsed from its
+/// `snapshot_bytes` string (DT.20), or from a `snapshot` object.
+pub fn snapshot_of_line(line: &str) -> StateSnapshot<Reg> {
+    let value = json_of(line);
+    let parsed = match value.get("snapshot_bytes") {
+        Some(Value::String(text)) => serde_json::from_str(text),
+        _ => serde_json::from_value(value.get("snapshot").cloned().unwrap_or(Value::Null)),
+    };
+    parsed.unwrap_or_else(|e| harness_error("transfer", format!("the snapshot parses: {e}")))
+}
+
+/// What a `StateResponse` line carries, read as text: the snapshot, the
+/// exported log (a `Plain` string, a `Plain` value, or `Deflate`), the log id.
+pub fn read_transfer(line: &str) -> (StateSnapshot<Reg>, Value, LogId) {
+    use std::io::Read as _;
+
+    use base64::Engine as _;
+
+    let value = json_of(line);
+    if value.get("type").and_then(Value::as_str) != Some("StateResponse") {
+        harness_error("transfer", "a state response line");
+    }
+    let snapshot = snapshot_of_line(line);
+    let payload = value.get("log").cloned().unwrap_or(Value::Null);
+    let log = match (
+        payload.get("encoding").and_then(Value::as_str),
+        payload.get("log"),
+    ) {
+        (Some("Plain"), Some(Value::String(text))) => serde_json::from_str(text)
+            .unwrap_or_else(|e| harness_error("transfer", format!("a Plain log parses: {e}"))),
+        (Some("Plain"), Some(other)) => other.clone(),
+        (Some("Deflate"), Some(Value::String(text))) => {
+            let deflated = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .unwrap_or_else(|e| harness_error("transfer", format!("base64: {e}")));
+            let mut raw = Vec::new();
+            flate2::read::ZlibDecoder::new(&deflated[..])
+                .read_to_end(&mut raw)
+                .unwrap_or_else(|e| harness_error("transfer", format!("inflate: {e}")));
+            serde_json::from_slice(&raw)
+                .unwrap_or_else(|e| harness_error("transfer", format!("a Deflate log parses: {e}")))
+        }
+        _ => harness_error("transfer", "a log payload of a known encoding"),
+    };
+    let log_id: LogId = serde_json::from_value(value.get("log_id").cloned().unwrap_or(Value::Null))
+        .unwrap_or_else(|e| harness_error("transfer", format!("the log id parses: {e}")));
+    (snapshot, log, log_id)
+}
+
 /// The donor's answer to a state request for `label`, as a line:
 /// `GenericNode::state_response_for` interns the requester into the node-wide
 /// table, then answers with the snapshot and the exported log.
@@ -393,35 +498,20 @@ pub fn response_line(donor: &Node, label: &str, requester: &str) -> String {
     let log = &donor.r(label).log().inner;
     let value = serde_json::to_value(log)
         .unwrap_or_else(|e| harness_error("wire", format!("a log exports: {e}")));
-    let raw = serde_json::to_vec(&value)
-        .unwrap_or_else(|e| harness_error("wire", format!("a log serializes: {e}")));
-    line_of(&TransportMessage::StateResponse {
-        snapshot: donor.r(label).snapshot(),
-        log: LogPayload::encode(value, &raw),
-        log_id: donor.r(label).log_id().clone(),
-    })
+    transfer_line(&donor.r(label).snapshot(), &value, donor.r(label).log_id())
 }
 
-/// The joiner's half: decode the line and adopt it into the log it names, as
-/// `GenericNode::adopt_state` does. `Err` carries the refusal's debug form.
+/// The joiner's half: read the line and adopt it into the log it names, as
+/// `GenericNode::adopt_state` does after its checks. `Err` carries the
+/// refusal's debug form.
 pub fn adopt_line(joiner: &mut Node, line: &str) -> Result<(), String> {
-    let TransportMessage::StateResponse {
-        snapshot,
-        log,
-        log_id,
-    } = read_line(line)
-    else {
-        harness_error("transfer", "a state response line decodes as one");
-    };
+    let (snapshot, value, log_id) = read_transfer(line);
     let Some(label) = label_of(joiner, &log_id) else {
         harness_error(
             "transfer",
             "a state response for a log the joiner does not host",
         );
     };
-    let value = log
-        .decode()
-        .unwrap_or_else(|| harness_error("transfer", "the log payload decodes"));
     let inner: VecLog<Reg> = serde_json::from_value(value)
         .unwrap_or_else(|e| harness_error("transfer", format!("the log imports: {e}")));
     let mut state = Rec::from_state(inner);

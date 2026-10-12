@@ -9,10 +9,22 @@
 //! ```bash
 //! nice -n 10 cargo test -j 2 -p moirai-network --test dt13_node -- --test-threads=1 --show-output
 //! ```
+//!
+//! Amended by DT.20 (vault `spec/items/DT.20.md`, section 5, P-DT20), in the
+//! DT.18 hand-over only: dt-carol asks for F2 through her own node and adopts
+//! only the answer to that request (note 28 section 3.3); dt-alice opens F1
+//! and F2 with their install operations before the scenario; and the check
+//! H4-fallback ("exactly one SyncRequest to dt-alice" after the refused
+//! transfer) is replaced by H4-waits ("no frame but a governance fetch
+//! written"), because note 28
+//! section 3.6, accepted by Cam (O6), has a refused transfer wait for the
+//! retry timer instead of falling back. H4-genuine is now dt-carol's own
+//! adoption of the genuine answer after the refusal, which also shows that the
+//! refusal left her request outstanding. Clauses 1 to 4 do not change.
 
-mod dt13_common;
+mod dt20_common;
 
-use dt13_common::*;
+use dt20_common::*;
 use moirai_protocol::{
     broadcast::{message::EventMessage, tcsb::IsTcsbTest},
     governance::hash::Hash,
@@ -719,10 +731,14 @@ fn dt13_c4_one_revocation_fences_two_models() {
 fn dt13_h_dt18_paths_through_the_node() {
     let gov = roster(&[ALICE, BOB, CAROL]);
     let mut c = Checks::new("h");
-    let mut alice = Peer::governed(ALICE, &gov, &f1(), &[]);
+    let mut alice = hooked(Peer::governed(ALICE, &gov, &f1(), &[]));
     alice.host(&f2());
     let mut bob = Peer::governed(BOB, &gov, &f1(), &[]);
     bob.host(&f2());
+    open_document(&mut alice, &f1());
+    open_document(&mut alice, &f2());
+    let opening = alice.take();
+    bob.hand(&alice.id, &opening);
 
     // N1 through the node: an F1 event line re-addressed to F2.
     let result = alice.write(&f1(), &[801]);
@@ -773,27 +789,21 @@ fn dt13_h_dt18_paths_through_the_node() {
         }
     }
     alice.take();
-    let mut carol = Peer::governed(CAROL, &gov, &f2(), &[]);
-    let offered = alice.offer(&carol.id, &state_request_line(&carol.id, &f2()));
-    if offered.is_err() {
-        harness_error("h", "a state request line decodes");
-    }
-    let answer_f2 = alice.take();
+    let mut carol = hooked(Peer::governed(CAROL, &gov, &f2(), &[]));
+    carol.connect(&[ALICE]);
+    let r2 = join_line(&mut carol, &mut alice, &f2())
+        .unwrap_or_else(|| harness_error("h", "dt-alice serves F2 to dt-carol"));
     let offered = alice.offer(&carol.id, &state_request_line(&carol.id, &f1()));
     if offered.is_err() {
         harness_error("h", "a state request line decodes");
     }
     let answer_f1 = alice.take();
-    let r2 = frames_of(&answer_f2, "StateResponse")
-        .first()
-        .map(|s| s.line.clone())
-        .unwrap_or_else(|| harness_error("h", "dt-alice serves F2 to dt-carol"));
     let r1 = frames_of(&answer_f1, "StateResponse")
         .first()
         .map(|s| s.line.clone())
         .unwrap_or_else(|| harness_error("h", "dt-alice serves F1 to dt-carol"));
-    // dt-alice's F1 holds 801, 831, 832, 833 and her F2 821, 822, 823: F1's
-    // 831 has F2's 822's sequence and version.
+    // dt-alice's F1 holds its opening, 801, 831, 832, 833 and her F2 its
+    // opening, 821, 822, 823: F1's 831 has F2's 822's sequence and version.
     let foreign = suffix_entry_json(&r1, 831);
     let mine = suffix_entry_json(&r2, 822);
     let same = ["idx", "seq", "origin", "version"];
@@ -810,10 +820,6 @@ fn dt13_h_dt18_paths_through_the_node() {
         harness_error("h", "a forged state response decodes");
     }
     let fallback = carol.take();
-    let syncs: Vec<&Sent> = frames_of(&fallback, "SyncRequest")
-        .into_iter()
-        .filter(|s| s.to.as_deref() == Some(alice.id.as_str()))
-        .collect();
     c.check(
         "H4-refused",
         carol.value(&f2()).is_empty() && carol.log(&f2()).stability().delivered == 0,
@@ -824,21 +830,23 @@ fn dt13_h_dt18_paths_through_the_node() {
         ),
     );
     c.check(
-        "H4-fallback",
-        syncs.len() == 1,
-        format!("{} SyncRequest frame(s) to dt-alice", syncs.len()),
+        "H4-waits",
+        fallback.iter().all(|s| s.kind() == "GovernanceRequest"),
+        format!(
+            "frames dt-carol wrote on the refusal: {:?}",
+            fallback.iter().map(Sent::kind).collect::<Vec<_>>()
+        ),
     );
-    let mut carol2 = Peer::governed(CAROL, &gov, &f2(), &[]);
-    let offered = carol2.offer(&alice.id, &r2);
+    let offered = carol.offer(&alice.id, &r2);
     if offered.is_err() {
         harness_error("h", "the genuine state response decodes");
     }
     c.check(
         "H4-genuine",
-        carol2.value(&f2()) == alice.value(&f2()) && !carol2.value(&f2()).is_empty(),
+        carol.value(&f2()) == alice.value(&f2()) && !carol.value(&f2()).is_empty(),
         format!(
-            "a fresh dt-carol adopts the genuine transfer: {:?} against dt-alice's {:?}",
-            carol2.value(&f2()),
+            "dt-carol then adopts the genuine transfer: {:?} against dt-alice's {:?}",
+            carol.value(&f2()),
             alice.value(&f2())
         ),
     );

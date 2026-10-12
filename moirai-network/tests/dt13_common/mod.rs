@@ -30,6 +30,23 @@
 //!
 //! A setup step that fails is a harness error (`DT.13 HARNESS ERROR`, or the
 //! included harnesses' `DT.18`/`DT.12a HARNESS ERROR`), never a counted check.
+//!
+//! # Amended by DT.20 (vault `spec/items/DT.20.md`, section 5, P-DT20)
+//!
+//! Three additions, none of which changes a DT.13 check:
+//!
+//! - `NRec` carries a document header (`NHeader`: the document id, the rules
+//!   digest, the retained descriptor and its table), installed by the
+//!   document's opening operation (`install_value`), kept in the log's state
+//!   after compaction and exported with the register log as
+//!   `{"header": …, "log": …}`. It stands in for the JSON CRDT's header and
+//!   retained descriptor, which note 28 section 3.6 step 9 checks a transfer
+//!   against. A log nobody opened has no header, as before.
+//! - `LineTransport` reports, as connected, the peers a test links it to
+//!   (`Peer::connect`); unlinked, it reports none, as before.
+//! - `state_request_line` writes the request as text with a 32-byte nonce, the
+//!   field note 28 section 3.3 adds, so that the line does not depend on the
+//!   Rust shape of the variant.
 
 #![allow(dead_code)]
 
@@ -50,7 +67,7 @@ use std::{
 use moirai_governance::{GovOp, SharedPlane, SignedGovOp};
 use moirai_network::{
     generic::{BatchOutcome, BatchResult, GenericNode, LogReplica, ServedDescriptor},
-    transport::{CrdtTransport, PeerId, PeerInfo, TransportMessage, TransportResult},
+    transport::{CrdtTransport, PeerId, PeerInfo, PeerStatus, TransportMessage, TransportResult},
 };
 use moirai_protocol::{
     broadcast::{internalizer::lock_interner, message::EventMessage, tcsb::IsTcsbTest},
@@ -63,6 +80,7 @@ use moirai_protocol::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 // -----------------------------------------------------------------------------
 // Harness errors and checks, with DT.13's prefix
@@ -130,10 +148,11 @@ impl Checks {
 // -----------------------------------------------------------------------------
 
 /// DT.12a's `Rec` behind a node: every delivery recorded at `IsLog::effect`.
-/// It travels as the register log alone (`VecLog<Reg>`), which is what a donor
-/// exports; a joiner's copy starts with an empty recording.
+/// It travels as the register log (`VecLog<Reg>`) beside the document's header
+/// (DT.20), which is what a donor exports; a joiner's copy starts with an empty
+/// recording.
 #[derive(Clone, Debug, Default)]
-pub struct NRec(pub Rec);
+pub struct NRec(pub Rec, pub Option<NHeader>);
 
 impl IsLog for NRec {
     type Command = Reg;
@@ -145,6 +164,13 @@ impl IsLog for NRec {
     }
 
     fn effect(&mut self, event: Event<Reg>, ctx: &mut EffectContext<'_>) {
+        // The opening operation installs the header once, as the JSON CRDT's
+        // `Install` installs its table; a later one changes nothing.
+        if self.1.is_none() {
+            if let Some(document) = document_of(event.op().0) {
+                self.1 = Some(NHeader::for_document(&document));
+            }
+        }
         self.0.effect(event, ctx);
     }
 
@@ -157,22 +183,125 @@ impl IsLog for NRec {
     }
 
     fn is_default(&self) -> bool {
-        self.0.is_default()
+        self.0.is_default() && self.1.is_none()
     }
+}
+
+/// `NRec` on the wire: the header (or `null`) and the register log.
+#[derive(Serialize, Deserialize)]
+struct NRecWire<H, L> {
+    header: H,
+    log: L,
 }
 
 impl Serialize for NRec {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.inner.serialize(serializer)
+        NRecWire {
+            header: &self.1,
+            log: &self.0.inner,
+        }
+        .serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for NRec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(NRec(Rec::from_state(VecLog::<Reg>::deserialize(
-            deserializer,
-        )?)))
+        let wire = NRecWire::<Option<NHeader>, VecLog<Reg>>::deserialize(deserializer)?;
+        Ok(NRec(Rec::from_state(wire.log), wire.header))
     }
+}
+
+// -----------------------------------------------------------------------------
+// The document header (DT.20): what a transfer's step 9 is checked against
+// -----------------------------------------------------------------------------
+
+/// The rules every `NRec` document is written in: a small JSON descriptor
+/// standing in for the JSON CRDT's (note 28 section 3.6 step 9).
+pub const DESCRIPTOR: &str = r#"{"formatVersion":2,"package":"dt20","nsURI":"http://example.org/dt20","rootClasses":["Record"],"classes":{"Record":{"attributes":{"answer":"String","approved":"Boolean"}}}}"#;
+
+/// What a document says it is, in its own state: its id, the rules digest of
+/// the descriptor that opened it, the descriptor verbatim, and the table built
+/// from it. Exported with the log, so a joiner by transfer has it although the
+/// opening operation may have been compacted away.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NHeader {
+    pub document_id: String,
+    pub rules_digest: String,
+    pub descriptor: String,
+    pub table: Vec<String>,
+}
+
+impl NHeader {
+    pub fn for_document(document: &LogId) -> Self {
+        Self {
+            document_id: document.as_str().to_owned(),
+            rules_digest: rules_digest_hex(DESCRIPTOR)
+                .unwrap_or_else(|| harness_error("header", "the fixture descriptor parses")),
+            descriptor: DESCRIPTOR.to_owned(),
+            table: table_of(DESCRIPTOR)
+                .unwrap_or_else(|| harness_error("header", "the fixture descriptor parses")),
+        }
+    }
+}
+
+/// The documents an opening operation can name: F1 to F4.
+pub fn documents() -> [LogId; 4] {
+    [f1(), f2(), f3(), f4()]
+}
+
+/// The value of the operation that opens `document`: -241 for F1 to -244 for
+/// F4. No other operation of any scenario is negative.
+pub fn install_value(document: &LogId) -> i64 {
+    documents()
+        .iter()
+        .position(|d| d == document)
+        .map(|i| -241 - i as i64)
+        .unwrap_or_else(|| harness_error("header", "an install for a document outside F1 to F4"))
+}
+
+/// The document an opening operation names, if `value` is one.
+pub fn document_of(value: i64) -> Option<LogId> {
+    let i = -241 - value;
+    (0..4).contains(&i).then(|| documents()[i as usize].clone())
+}
+
+/// SHA-256, lowercase hex, over the compact `serde_json` serialization of the
+/// parsed descriptor: the rules digest rule of `moirai-semantics/src/digest.rs`.
+pub fn rules_digest_hex(descriptor: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(descriptor).ok()?;
+    Some(hex(&Sha256::digest(parsed.to_string().as_bytes())))
+}
+
+/// The table a descriptor yields: one `Class.attribute:Type` entry per
+/// declared attribute, sorted. `None` for a descriptor that does not parse.
+pub fn table_of(descriptor: &str) -> Option<Vec<String>> {
+    let parsed: Value = serde_json::from_str(descriptor).ok()?;
+    let mut table = Vec::new();
+    for (class, body) in parsed.get("classes")?.as_object()? {
+        if let Some(attributes) = body.get("attributes").and_then(Value::as_object) {
+            for (name, kind) in attributes {
+                table.push(format!("{class}.{name}:{}", kind.as_str().unwrap_or("?")));
+            }
+        }
+    }
+    table.sort();
+    Some(table)
+}
+
+/// Lowercase hex.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The bytes a lowercase or uppercase hex string names, `None` otherwise.
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 // -----------------------------------------------------------------------------
@@ -204,10 +333,15 @@ impl Sent {
 
 pub type Wire = Arc<Mutex<Vec<Sent>>>;
 
+/// The peers a test has linked a node to, which its transport reports as
+/// connected (DT.20). Empty unless a test links them.
+pub type Links = Arc<Mutex<Vec<PeerId>>>;
+
 /// A transport that writes lines and reads none: the test moves them.
 pub struct LineTransport {
     id: PeerId,
     wire: Wire,
+    links: Links,
 }
 
 impl LineTransport {
@@ -217,9 +351,16 @@ impl LineTransport {
             Self {
                 id: id.to_owned(),
                 wire: Arc::clone(&wire),
+                links: Arc::new(Mutex::new(Vec::new())),
             },
             wire,
         )
+    }
+
+    /// The handle a test links peers through, taken before the transport
+    /// moves into its node.
+    pub fn links(&self) -> Links {
+        Arc::clone(&self.links)
     }
 
     fn push(&self, to: Option<PeerId>, message: &TransportMessage<Reg>) {
@@ -253,7 +394,17 @@ impl CrdtTransport for LineTransport {
     }
 
     fn peers(&self) -> Vec<PeerInfo> {
-        Vec::new()
+        self.links
+            .lock()
+            .unwrap_or_else(|e| harness_error("links", format!("poisoned: {e}")))
+            .iter()
+            .map(|id| PeerInfo {
+                id: id.clone(),
+                address: String::new(),
+                status: PeerStatus::Connected,
+                buffered_messages: 0,
+            })
+            .collect()
     }
 
     fn is_connected(&self, _peer: &PeerId) -> bool {
@@ -351,12 +502,22 @@ pub fn ops_json(ops: &[SignedGovOp]) -> Value {
     serde_json::to_value(ops).unwrap_or_else(|e| harness_error("wire", e))
 }
 
-/// A state request from `requester` for `log`, as a joiner's node writes it.
+/// A state request from `requester` for `log`, as a joiner's node writes it,
+/// with the all-zero nonce: a request no node of the scenario issued.
 pub fn state_request_line(requester: &str, log: &LogId) -> String {
-    line_of(&TransportMessage::StateRequest {
-        id: requester.to_owned(),
-        log_id: log.clone(),
-    })
+    nonce_request_line(requester, log, &[0u8; 32])
+}
+
+/// A state request from `requester` for `log` carrying `nonce`, as text in the
+/// wire form note 28 section 3.3 gives it (DT.20): the nonce is 64 lowercase
+/// hex characters.
+pub fn nonce_request_line(requester: &str, log: &LogId, nonce: &[u8; 32]) -> String {
+    line_from(&json!({
+        "type": "StateRequest",
+        "id": requester,
+        "log_id": log,
+        "nonce": hex(nonce),
+    }))
 }
 
 /// Sorted heads, for comparing a declared cut with a plane's.
@@ -384,6 +545,8 @@ pub struct Peer {
     /// The plane handed to the node, when it is governed. The test keeps a
     /// clone: cloning a `SharedPlane` shares it.
     pub plane: Option<SharedPlane>,
+    /// The peers this node's transport reports as connected (DT.20).
+    pub links: Links,
 }
 
 impl Peer {
@@ -393,6 +556,7 @@ impl Peer {
     pub fn ungoverned(phrase: &'static str, default_log: &LogId, members: &[&str]) -> Self {
         let id = pid(phrase);
         let (transport, wire) = LineTransport::new(&id);
+        let links = transport.links();
         let mut list: Vec<String> = vec![id.clone()];
         list.extend(members.iter().map(|p| pid(p)));
         let refs: Vec<&str> = list.iter().map(String::as_str).collect();
@@ -405,7 +569,17 @@ impl Peer {
             node,
             wire,
             plane: None,
+            links,
         }
+    }
+
+    /// Report `phrases` as this node's connected peers, in this order (DT.20).
+    pub fn connect(&self, phrases: &[&str]) {
+        *self
+            .links
+            .lock()
+            .unwrap_or_else(|e| harness_error("links", format!("poisoned: {e}"))) =
+            phrases.iter().map(|p| pid(p)).collect();
     }
 
     /// A governed member node: the genesis, the roster applied and pinned

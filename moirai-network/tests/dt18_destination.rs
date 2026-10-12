@@ -10,6 +10,11 @@
 //! this target compiles before the counter exists and its behavioural checks
 //! run on the tree as it stands.
 //!
+//! Amended by DT.20 (vault `spec/items/DT.20.md`, section 5, P-DT20): a
+//! `StateResponse` line is written and read as text (`transfer_line`,
+//! `read_transfer`, `snapshot_of_line` in `dt18_lines`), in the frame form
+//! note 28 section 3.4 to 3.5 gives it. No check changes.
+//!
 //! ```bash
 //! nice -n 10 cargo test -j 2 -p moirai-network --test dt18_destination -- --test-threads=1 --show-output
 //! ```
@@ -417,9 +422,7 @@ fn dt18_n4_transfer_with_another_logs_event_in_its_suffix() {
         );
     }
     for (name, line) in [("F1", &genuine_a), ("F2", &genuine_b)] {
-        let TransportMessage::StateResponse { snapshot, .. } = read_line(line) else {
-            harness_error("n4", "a state response line");
-        };
+        let snapshot = snapshot_of_line(line);
         if snapshot.suffix().len() != 5 {
             harness_error(
                 "n4",
@@ -431,9 +434,7 @@ fn dt18_n4_transfer_with_another_logs_event_in_its_suffix() {
     // N4: F2's transfer with F1's operation 3 in its suffix, in place of F2's.
     let forged_n4 = swap_suffix_entry(&genuine_b, 153, &a3);
     {
-        let TransportMessage::StateResponse { snapshot, .. } = read_line(&forged_n4) else {
-            harness_error("n4", "the forged line is a state response");
-        };
+        let snapshot = snapshot_of_line(&forged_n4);
         let mut ops: Vec<i64> = snapshot.suffix().iter().map(|e| e.op().0).collect();
         ops.sort_unstable();
         let a3_event = snapshot.suffix().iter().find(|e| e.op().0 == 103);
@@ -551,21 +552,9 @@ fn dt18_u_ungoverned_transfer_unchanged() {
     }
     let value_json = serde_json::to_value(&donor.log().inner)
         .unwrap_or_else(|e| harness_error("u-transfer", format!("{e}")));
-    let raw = serde_json::to_vec(&value_json).unwrap_or_default();
-    let line = line_of(&TransportMessage::StateResponse {
-        snapshot: donor.snapshot(),
-        log: moirai_network::state_transfer::LogPayload::encode(value_json, &raw),
-        log_id: log.clone(),
-    });
-    let TransportMessage::StateResponse {
-        snapshot,
-        log: payload,
-        ..
-    } = read_line(&line)
-    else {
-        harness_error("u-transfer", "a state response line");
-    };
-    let inner = serde_json::from_value(payload.decode().unwrap_or(Value::Null))
+    let line = transfer_line(&donor.snapshot(), &value_json, &log);
+    let (snapshot, payload, _) = read_transfer(&line);
+    let inner = serde_json::from_value(payload)
         .unwrap_or_else(|e| harness_error("u-transfer", format!("the log imports: {e}")));
     let mut joiner = <Replica<Rec, Tcsb<Reg>> as IsReplica<Rec>>::bootstrap_with_log_id(
         "u-joiner".to_owned(),

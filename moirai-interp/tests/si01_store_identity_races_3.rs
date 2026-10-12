@@ -32,6 +32,13 @@
 //! nice -n 10 cargo test -j 2 -p moirai-interp --features network \
 //!     --test si01_store_identity_races_3 -- --test-threads=1
 //! ```
+//!
+//! Amended by DT.20 (vault `spec/items/DT.20.md`, section 5, P-DT20): the
+//! transfer's `StateResponse` line is written as text in the frame form note
+//! 28 section 3.4 to 3.5 gives it (the snapshot as its exact bytes in
+//! `snapshot_bytes`, statement and signature `null`, as an ungoverned donor
+//! sends it) and read back as text, after a check that it decodes as a frame
+//! of this tree's wire. No SI.01 check changes.
 #![cfg(feature = "network")]
 
 #[macro_use]
@@ -44,6 +51,7 @@ use moirai_network::query::QueryableLog;
 use moirai_network::state_transfer::{LogPayload, TransferableLog};
 use moirai_network::transport::TransportMessage;
 use moirai_protocol::broadcast::message::EventMessage;
+use moirai_protocol::broadcast::tcsb::StateSnapshot;
 use moirai_protocol::replica::{IsReplica, Replica};
 use serde_json::{Value, json};
 
@@ -309,23 +317,34 @@ fn transfer(donor: &mut Rep, joiner: &mut Rep) {
     let exported = <ModelLog as TransferableLog>::export_log(donor.log());
     let raw = serde_json::to_vec(&exported).expect("set-up: the donor's log serializes");
     lock_interner(donor.tcsb().interner()).intern(joiner.id());
-    let frame = TransportMessage::<ModelOp>::StateResponse {
-        snapshot: donor.snapshot(),
-        log: LogPayload::encode(exported, &raw),
-        log_id: donor.log_id().clone(),
-    };
-    let line = serde_json::to_string(&frame).expect("set-up: the state response serializes");
-    let TransportMessage::StateResponse {
-        snapshot,
-        log,
-        log_id,
-    } = serde_json::from_str::<TransportMessage<ModelOp>>(&line)
-        .expect("set-up: the state response is read back")
-    else {
-        panic!("set-up: the frame read back is not a state response");
-    };
+    let snapshot_bytes =
+        serde_json::to_string(&donor.snapshot()).expect("set-up: the snapshot serializes");
+    let payload = serde_json::to_value(LogPayload::encode(exported, &raw))
+        .expect("set-up: the log payload serializes");
+    let line = serde_json::to_string(&json!({
+        "type": "StateResponse",
+        "statement": null,
+        "signature": null,
+        "snapshot_bytes": snapshot_bytes,
+        "log": payload,
+        "log_id": donor.log_id(),
+    }))
+    .expect("set-up: the state response serializes");
+    if let Err(e) = serde_json::from_str::<TransportMessage<ModelOp>>(&line) {
+        panic!("set-up: the state response line does not decode as a frame of this wire: {e}");
+    }
+    let frame: Value =
+        serde_json::from_str(&line).expect("set-up: the state response is read back");
+    let snapshot: StateSnapshot<ModelOp> = serde_json::from_str(
+        frame["snapshot_bytes"]
+            .as_str()
+            .expect("set-up: the frame carries its snapshot as a string"),
+    )
+    .expect("set-up: the snapshot is read back");
+    let log: LogPayload =
+        serde_json::from_value(frame["log"].clone()).expect("set-up: the log payload is read back");
     assert!(
-        &log_id == donor.log_id(),
+        frame["log_id"] == json!(donor.log_id()),
         "set-up: the state response is for another log"
     );
     assert!(

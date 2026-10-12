@@ -9,11 +9,21 @@
 //! ```bash
 //! nice -n 10 cargo test -j 2 -p moirai-network --test dt13_transfer -- --test-threads=1 --show-output
 //! ```
+//!
+//! Amended by DT.20 (vault `spec/items/DT.20.md`, section 5, P-DT20). A
+//! governed joiner adopts only an answer to a request its own node issued,
+//! signed by an admitted donor and checked against the document's header
+//! (note 28 section 3, accepted by Cam, O6). So every joiner here asks
+//! through its own node (`join_line`, which hands the joiner's request line
+//! to the donor and returns the donor's answer), every node carries the header
+//! hook (`hooked`), and every document a joiner adopts is opened by its
+//! writer's install operation first. The snapshot is read from the frame's
+//! `snapshot_bytes` (`snapshot_of_line`). dt-xavier's request in clause 5 is
+//! still a line the harness writes. No check of this file changes.
 
-mod dt13_common;
+mod dt20_common;
 
-use dt13_common::*;
-use moirai_network::transport::TransportMessage;
+use dt20_common::*;
 use moirai_protocol::broadcast::internalizer::lock_interner;
 use moirai_protocol::broadcast::tcsb::IsTcsbTest;
 use moirai_protocol::log_id::LogId;
@@ -71,9 +81,7 @@ fn serve(donor: &mut Peer, requester: &str, log: &LogId) -> Option<String> {
 /// Whether `joiner`'s member table agrees with the resolver a state response
 /// line carries, on every index both know.
 fn agrees(joiner: &Peer, log: &LogId, line: &str) -> bool {
-    let TransportMessage::StateResponse { snapshot, .. } = read_line(line) else {
-        harness_error("transfer", "a state response line decodes as one");
-    };
+    let snapshot = snapshot_of_line(line);
     let tcsb = joiner.log(log).tcsb();
     let ours = lock_interner(tcsb.interner()).resolver().clone();
     ours.agrees_with(snapshot.resolver())
@@ -101,10 +109,11 @@ fn syncs_for(sent: &[Sent], to: &str, log: &LogId) -> usize {
 fn dt13_c5_a_state_request_puts_a_stranger_into_no_denominator() {
     let gov = roster(&[ALICE, BOB]);
     let mut c = Checks::new("c5");
-    let mut alice = Peer::governed(ALICE, &gov, &f1(), &[]);
+    let mut alice = hooked(Peer::governed(ALICE, &gov, &f1(), &[]));
     alice.host(&f2());
-    let mut bob = Peer::governed(BOB, &gov, &f1(), &[]);
+    let mut bob = hooked(Peer::governed(BOB, &gov, &f1(), &[]));
     bob.host(&f2());
+    open_document(&mut alice, &f1());
     exchange(&mut alice, &mut bob, &[f1(), f2()], 500, 1);
 
     // dt-xavier, never invited, asks dt-alice for F1.
@@ -169,9 +178,10 @@ fn dt13_c5_a_state_request_puts_a_stranger_into_no_denominator() {
     for peer in [&mut alice, &mut bob] {
         peer.apply(&[&gov.invite_jo, &gov.approve_jo]);
     }
-    let mut jo = Peer::governed(JO, &gov, &f1(), &[]);
+    let mut jo = hooked(Peer::governed(JO, &gov, &f1(), &[]));
+    jo.connect(&[ALICE]);
     jo.apply(&[&gov.invite_jo, &gov.approve_jo]);
-    let line = serve(&mut alice, &jo.id, &f1())
+    let line = join_line(&mut jo, &mut alice, &f1())
         .unwrap_or_else(|| harness_error("c5", "dt-alice serves F1 to dt-jo"));
     if jo.offer(&alice.id, &line).is_err() {
         harness_error("c5", "the state response decodes");
@@ -211,8 +221,10 @@ fn dt13_c5_a_state_request_puts_a_stranger_into_no_denominator() {
 fn dt13_c6a_orders_agree_adoption_proceeds() {
     let gov = roster(&[ALICE, BOB, CAROL]);
     let mut c = Checks::new("c6a");
-    let mut alice = Peer::governed(ALICE, &gov, &f1(), &[]);
+    let mut alice = hooked(Peer::governed(ALICE, &gov, &f1(), &[]));
     alice.host(&f2());
+    open_document(&mut alice, &f1());
+    open_document(&mut alice, &f2());
     for (log, v) in [(f1(), 601), (f2(), 651), (f2(), 652)] {
         let result = alice.write(&log, &[v]);
         if !applied(&result) {
@@ -220,11 +232,12 @@ fn dt13_c6a_orders_agree_adoption_proceeds() {
         }
     }
     alice.take();
-    let mut carol = Peer::governed(CAROL, &gov, &f1(), &[]);
+    let mut carol = hooked(Peer::governed(CAROL, &gov, &f1(), &[]));
     carol.host(&f2());
+    carol.connect(&[ALICE]);
 
     // dt-carol adopts F1 first, with no sibling holding anything.
-    let line = serve(&mut alice, &carol.id, &f1())
+    let line = join_line(&mut carol, &mut alice, &f1())
         .unwrap_or_else(|| harness_error("c6a", "dt-alice serves F1"));
     if carol.offer(&alice.id, &line).is_err() {
         harness_error("c6a", "the F1 response decodes");
@@ -255,7 +268,7 @@ fn dt13_c6a_orders_agree_adoption_proceeds() {
     );
     let f1_before = (carol.delivered_values(&f1()), carol.value(&f1()));
 
-    let line = serve(&mut alice, &carol.id, &f2())
+    let line = join_line(&mut carol, &mut alice, &f2())
         .unwrap_or_else(|| harness_error("c6a", "dt-alice serves F2"));
     if !agrees(&carol, &f1(), &line) {
         harness_error(
@@ -294,10 +307,12 @@ fn dt13_c6a_orders_agree_adoption_proceeds() {
 fn dt13_c6b_orders_disagree_delta_sync() {
     let gov = roster(&[ALICE, BOB, CAROL]);
     let mut c = Checks::new("c6b");
-    let mut alice = Peer::governed(ALICE, &gov, &f1(), &[]);
+    let mut alice = hooked(Peer::governed(ALICE, &gov, &f1(), &[]));
     alice.host(&f2());
-    let mut carol = Peer::governed(CAROL, &gov, &f1(), &[]);
+    let mut carol = hooked(Peer::governed(CAROL, &gov, &f1(), &[]));
     carol.host(&f2());
+    carol.connect(&[ALICE]);
+    open_document(&mut alice, &f2());
     for (log, v) in [(f1(), 601), (f2(), 651)] {
         let result = alice.write(&log, &[v]);
         if !applied(&result) {
@@ -325,7 +340,7 @@ fn dt13_c6b_orders_disagree_delta_sync() {
         carol.table(&f1()),
     );
 
-    let line = serve(&mut alice, &carol.id, &f2())
+    let line = join_line(&mut carol, &mut alice, &f2())
         .unwrap_or_else(|| harness_error("c6b", "dt-alice serves F2"));
     if agrees(&carol, &f1(), &line) {
         harness_error(
@@ -382,11 +397,12 @@ fn dt13_c6b_orders_disagree_delta_sync() {
 fn dt13_c6c_a_sibling_holding_only_held_work_counts() {
     let gov = roster(&[ALICE, BOB, CAROL]);
     let mut c = Checks::new("c6c");
-    let mut alice = Peer::governed(ALICE, &gov, &f1(), &[]);
+    let mut alice = hooked(Peer::governed(ALICE, &gov, &f1(), &[]));
     alice.host(&f2());
     let mut bob = Peer::governed(BOB, &gov, &f1(), &[]);
-    let mut carol = Peer::governed(CAROL, &gov, &f1(), &[]);
+    let mut carol = hooked(Peer::governed(CAROL, &gov, &f1(), &[]));
     carol.host(&f2());
+    carol.connect(&[ALICE]);
 
     // dt-bob writes on F1 under a cut dt-carol lacks: held there, and asked of
     // dt-bob.
@@ -408,12 +424,13 @@ fn dt13_c6c_a_sibling_holding_only_held_work_counts() {
         ),
     );
 
+    open_document(&mut alice, &f2());
     let result = alice.write(&f2(), &[651]);
     if !applied(&result) {
         harness_error("c6c", describe(&result));
     }
     alice.take();
-    let line = serve(&mut alice, &carol.id, &f2())
+    let line = join_line(&mut carol, &mut alice, &f2())
         .unwrap_or_else(|| harness_error("c6c", "dt-alice serves F2"));
     if agrees(&carol, &f1(), &line) {
         harness_error(
