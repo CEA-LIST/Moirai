@@ -19,10 +19,15 @@ use serde::Deserialize;
 use serde_json::json;
 use tiny_http::{Header, Method, Request, Response, Server};
 
+use moirai_governance::wire::decode_submitted;
+use moirai_protocol::governance::hash::Hash;
+
 use crate::generic::{
     BatchEnvelope, BatchOutcome, BatchResult, BoundDescriptor, Claim, ControlCmd, Intake,
     NetworkOp, OpEnvelope, OpResult, RegisterRefused, ServeRefused, ServedDescriptor, StateRead,
 };
+use crate::governance_api::Submitted;
+use crate::state_transfer::key_bytes_of;
 
 /// How long a request waits for the node's event loop to take it before it
 /// gives up with a 504.
@@ -100,6 +105,14 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `POST /api/resume-all`      resume all peers
 /// - `GET  /api/peers`           list peers and status
 /// - `POST /api/leave`           deregister from the bootnode session
+///
+/// Governance endpoints (DT.21; note 28 sections 4.3 and 4.4), answered 501 by
+/// a node without a plane; every hash and principal is 64 lowercase hex:
+/// - `POST /api/governance`      `{"ops": [...]}`, at most 32 signed
+///   operations: 200 with one result per operation, `receipt`, `authority`
+///   and `effect` apart; 400 when the body is not JSON or `ops` not an array
+/// - `GET  /api/governance`      the read-only governance view
+/// - `GET  /api/governance/ops/{hash}` `present`, `parked` or `unknown`
 ///
 /// Every request passes the [`OriginPolicy`] before any route reads its body
 /// or sends anything to the event loop (NW.11): a request whose `Origin` the
@@ -285,7 +298,16 @@ enum Route<'a> {
     Register,
     Metamodels,
     AddMetamodel,
-    Model { id: &'a str, leaf: ModelLeaf },
+    Model {
+        id: &'a str,
+        leaf: ModelLeaf,
+    },
+    /// `GET /api/governance`.
+    GovernanceView,
+    /// `POST /api/governance`.
+    GovernanceSubmit,
+    /// `GET /api/governance/ops/{hash}`.
+    GovernanceOp(&'a str),
     Unknown,
 }
 
@@ -319,6 +341,9 @@ fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
         (&Method::Post, ["api", "models"]) => Route::Register,
         (&Method::Get, ["api", "metamodels"]) => Route::Metamodels,
         (&Method::Post, ["api", "metamodels"]) => Route::AddMetamodel,
+        (&Method::Get, ["api", "governance"]) => Route::GovernanceView,
+        (&Method::Post, ["api", "governance"]) => Route::GovernanceSubmit,
+        (&Method::Get, ["api", "governance", "ops", hash]) => Route::GovernanceOp(hash),
         (&Method::Get, ["api", "model", id, "state"]) => Route::Model {
             id,
             leaf: ModelLeaf::State,
@@ -369,6 +394,15 @@ fn error(status: u16, message: impl Display) -> Reply {
 fn not_found() -> Reply {
     error(404, "not found")
 }
+
+/// The governance routes on a node without a plane.
+fn not_governed() -> Reply {
+    error(501, "this node runs without a governance plane")
+}
+
+/// The most operations one `POST /api/governance` answers (note 28 section
+/// 4.3): bigger bodies are refused whole with 413.
+const MAX_GOVERNANCE_SUBMISSION: usize = 32;
 
 fn timeout() -> Reply {
     error(504, "timeout")
@@ -713,6 +747,20 @@ impl<O: NetworkOp> Api<O> {
                 Route::Ops => self.submit_batch(&mut request, None),
                 Route::Register => self.register(&mut request),
                 Route::Model { id, leaf } => self.model(&mut request, id, leaf),
+                Route::GovernanceView => {
+                    self.governed(self.ask(|reply| ControlCmd::GovernanceView { reply }))
+                }
+                Route::GovernanceSubmit => self.submit_governance(&mut request),
+                Route::GovernanceOp(hash) => match key_bytes_of(hash) {
+                    Some(bytes) => self.governed(self.ask(|reply| ControlCmd::GovernanceOp {
+                        hash: Hash::from_bytes(bytes),
+                        reply,
+                    })),
+                    None => error(
+                        400,
+                        "a governance hash is 64 lowercase hexadecimal characters",
+                    ),
+                },
                 Route::Pause(peer) => self.control(|reply| ControlCmd::Pause {
                     peer_id: peer.to_string(),
                     reply,
@@ -925,6 +973,74 @@ impl<O: NetworkOp> Api<O> {
         match self.settle(&claim, &reply_rx) {
             Settled::Answered(result) => batch_reply(&result),
             Settled::Expired => expired_batch(of),
+            Settled::Gone => error(500, "the node's event loop stopped before it answered"),
+        }
+    }
+
+    /// A governance answer: 200 with the value, 501 from a node without a
+    /// plane, 504 when the event loop did not answer in time.
+    fn governed(&self, answer: Option<Option<serde_json::Value>>) -> Reply {
+        match answer {
+            Some(Some(value)) => json_value(200, &value),
+            Some(None) => not_governed(),
+            None => timeout(),
+        }
+    }
+
+    /// `POST /api/governance` (DT.21; note 28 section 4.3): the body is
+    /// `{"ops": [...]}`, at most [`MAX_GOVERNANCE_SUBMISSION`] signed
+    /// operations, each decoded here through the governance crate's checked
+    /// door, so a bad signature and a malformed value reach the event loop as
+    /// refusals and never as operations. 400 when the body is not JSON or its
+    /// `ops` is not an array; 501 on a node without a plane; 504 `expired`
+    /// when the event loop did not take the submission in time, which it then
+    /// never applies.
+    fn submit_governance(&self, request: &mut Request) -> Reply {
+        let body = match read_body(request) {
+            Ok(body) => body,
+            Err(reply) => return reply,
+        };
+        let body: serde_json::Value = match serde_json::from_str(&body) {
+            Ok(body) => body,
+            Err(e) => return error(400, format!("Invalid JSON: {e}")),
+        };
+        let Some(items) = body.get("ops").and_then(serde_json::Value::as_array) else {
+            return error(
+                400,
+                "`ops` must be an array of signed governance operations",
+            );
+        };
+        if items.len() > MAX_GOVERNANCE_SUBMISSION {
+            return error(
+                413,
+                format!(
+                    "one submission answers at most {MAX_GOVERNANCE_SUBMISSION} operations, got {}",
+                    items.len()
+                ),
+            );
+        }
+        let ops: Vec<Submitted> = items.iter().cloned().map(decode_submitted).collect();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let claim = Claim::default();
+        let command = ControlCmd::GovernanceSubmit {
+            ops,
+            claim: claim.clone(),
+            reply: reply_tx,
+        };
+        if self.ctrl.send(command).is_err() {
+            return error(500, "channel closed");
+        }
+        match self.settle(&claim, &reply_rx) {
+            Settled::Answered(Some(results)) => json_value(200, &results),
+            Settled::Answered(None) => not_governed(),
+            Settled::Expired => json_value(
+                504,
+                &json!({
+                    "outcome": "expired",
+                    "message": "the node did not take this submission in time; none of it was \
+                                applied, and none of it ever will be",
+                }),
+            ),
             Settled::Gone => error(500, "the node's event loop stopped before it answered"),
         }
     }

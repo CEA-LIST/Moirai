@@ -44,6 +44,7 @@ use crate::dashboard::{now_ms, DashboardConfig, DashboardSink, EventRecord, Snap
 #[cfg(feature = "crypto")]
 use crate::discovery::MembershipIdentity;
 use crate::discovery::{Discovery, DiscoveryConfig};
+use crate::governance_api::{self, Submitted};
 use crate::query::QueryableLog;
 use crate::state_transfer::{
     digest_of, fresh_nonce, key_bytes_of, LogPayload, TransferHeaderFn, TransferRefusal,
@@ -1138,6 +1139,24 @@ pub(crate) enum ControlCmd {
     Hosts {
         log_id: LogId,
         reply: Sender<bool>,
+    },
+    /// `POST /api/governance`: the decoded operations, in input order. `None`
+    /// back from a node without a plane. See
+    /// [`GenericNode::submit_governance`].
+    GovernanceSubmit {
+        ops: Vec<Submitted>,
+        /// See [`Claim`]: an abandoned submission is never applied.
+        claim: Claim,
+        reply: Sender<Option<serde_json::Value>>,
+    },
+    /// `GET /api/governance`; `None` without a plane.
+    GovernanceView {
+        reply: Sender<Option<serde_json::Value>>,
+    },
+    /// `GET /api/governance/ops/{hash}`; `None` without a plane.
+    GovernanceOp {
+        hash: GovHash,
+        reply: Sender<Option<serde_json::Value>>,
     },
 }
 
@@ -3347,6 +3366,81 @@ where
         }
     }
 
+    /// `POST /api/governance` (DT.21; note 28 section 4.3): one result per
+    /// operation, in input order, each from [`governance_api::submit`]. An
+    /// operation this submission inserted drains every hosted log and is
+    /// broadcast once, as `Governance { op }`, to every connected peer; the
+    /// hashes parked operations wait for are asked of every connected peer,
+    /// once per submission. `None` on a node without a plane.
+    pub(crate) fn submit_governance(&mut self, ops: Vec<Submitted>) -> Option<serde_json::Value> {
+        let plane = self.plane.clone()?;
+        let mut results = Vec::with_capacity(ops.len());
+        let mut wanted: BTreeSet<GovHash> = BTreeSet::new();
+        for submitted in ops {
+            let door = governance_api::submit(&plane, submitted);
+            if let Some(op) = door.inserted {
+                self.follow_governance();
+                if let Err(e) = self
+                    .transport
+                    .broadcast(TransportMessage::Governance { op: Box::new(op) })
+                {
+                    eprintln!(
+                        "[{}] Failed to broadcast a governance operation: {}",
+                        self.replica_id, e
+                    );
+                }
+            }
+            wanted.extend(door.missing);
+            results.push(door.result);
+        }
+        if !wanted.is_empty() {
+            let wanted: Vec<GovHash> = wanted.into_iter().collect();
+            let connected: Vec<PeerId> = self
+                .transport
+                .peers()
+                .into_iter()
+                .filter(|peer| peer.status == crate::transport::PeerStatus::Connected)
+                .map(|peer| peer.id)
+                .collect();
+            for peer in &connected {
+                for chunk in wanted.chunks(MAX_GOVERNANCE_BATCH) {
+                    self.ask_for_governance(peer, chunk.to_vec());
+                }
+            }
+        }
+        Some(json!({ "results": results }))
+    }
+
+    /// `GET /api/governance` (DT.21; note 28 section 4.4), from one pass of
+    /// the event loop: the plane's view, and per hosted log what its gate
+    /// holds and how many operations it refused as refuted. `None` on a node
+    /// without a plane.
+    fn governance_view(&self) -> Option<serde_json::Value> {
+        let plane = self.plane.as_ref()?;
+        let mut held = serde_json::Map::new();
+        let mut refuted = serde_json::Map::new();
+        for (log_id, log) in &self.logs {
+            let counts: Vec<serde_json::Value> = log
+                .replica
+                .tcsb()
+                .held_by_origin()
+                .into_iter()
+                .map(|(principal, count)| json!({ "principal": principal, "count": count }))
+                .collect();
+            held.insert(log_id.as_str().to_owned(), json!(counts));
+            refuted.insert(
+                log_id.as_str().to_owned(),
+                json!(log.replica.refuted_refusals()),
+            );
+        }
+        Some(governance_api::view(
+            &plane.read(),
+            &self.replica_id,
+            serde_json::Value::Object(held),
+            serde_json::Value::Object(refuted),
+        ))
+    }
+
     /// What a declared governance cut names that `plane` lacks: empty for an
     /// ungoverned node and for a cut that resolves.
     fn missing_governance_for(plane: Option<&SharedPlane>, gref: &Gref) -> Vec<GovHash> {
@@ -3916,6 +4010,21 @@ where
             }
             ControlCmd::Hosts { log_id, reply } => {
                 let _ = reply.send(self.logs.contains_key(&log_id));
+            }
+            ControlCmd::GovernanceSubmit { ops, claim, reply } => {
+                if claim.take() {
+                    let _ = reply.send(self.submit_governance(ops));
+                }
+            }
+            ControlCmd::GovernanceView { reply } => {
+                let _ = reply.send(self.governance_view());
+            }
+            ControlCmd::GovernanceOp { hash, reply } => {
+                let answer = self
+                    .plane
+                    .as_ref()
+                    .map(|plane| governance_api::lookup(&plane.read(), &hash));
+                let _ = reply.send(answer);
             }
             ControlCmd::Leave { reply } => {
                 // A replica has no shutdown path — `run()` never returns and

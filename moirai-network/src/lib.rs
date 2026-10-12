@@ -29,6 +29,7 @@ pub mod dashboard;
 pub mod direct_transport;
 pub mod discovery;
 pub mod generic;
+mod governance_api;
 pub mod http_api;
 pub mod query;
 pub mod relay_transport;
@@ -36,6 +37,11 @@ pub mod state_transfer;
 pub mod tcp_transport;
 pub mod transport;
 pub mod workload;
+
+/// The governance crate a governed node is configured with (`model_node`'s
+/// `GOV_GENESIS`, `GOV_OPS` and `MOIRAI_GOV_SEED`), re-exported so that a node
+/// binary names the plane, the keys and the operations through this crate.
+pub use moirai_governance as governance;
 
 pub type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
 pub type HashSet<V> = rustc_hash::FxHashSet<V>;
