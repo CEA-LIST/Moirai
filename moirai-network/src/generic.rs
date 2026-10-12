@@ -3597,11 +3597,16 @@ where
                 continue;
             };
             if !log.has_no_history() {
-                // This log no longer needs a transfer. Its round is over; the
-                // nonces stay as they are, since only adoption consumes a
-                // request and the last consumed nonce is kept for as long as
-                // the log is hosted.
-                log.transfer.donors_tried.clear();
+                // This log no longer needs a transfer. On an ungoverned node
+                // its state is dropped, as before DT.20. On a governed one the
+                // round is over but the nonces stay as they are: only adoption
+                // consumes a request, only the timer retires one, and the last
+                // consumed nonce is kept for as long as the log is hosted.
+                if self.plane.is_none() {
+                    log.transfer = TransferState::default();
+                } else {
+                    log.transfer.donors_tried.clear();
+                }
                 continue;
             }
             let peers = peers
