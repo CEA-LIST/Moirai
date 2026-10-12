@@ -22,10 +22,19 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
 
+#[cfg(not(feature = "crypto"))]
+use moirai_governance::Namer;
+use moirai_governance::{GovernanceError, SharedPlane, SignedGovOp};
+#[cfg(feature = "crypto")]
+use moirai_governance::{ModelSigner, ReplicaKeypair};
 use moirai_protocol::broadcast::batch::Batch;
 use moirai_protocol::broadcast::internalizer::{lock_interner, Interner, SharedInterner};
 use moirai_protocol::broadcast::message::{BatchMessage, EventMessage};
 use moirai_protocol::broadcast::tcsb::Tcsb;
+use moirai_protocol::governance::admission::AdmissionOracle;
+use moirai_protocol::governance::gref::Gref;
+use moirai_protocol::governance::hash::Hash as GovHash;
+use moirai_protocol::governance::signature::EventAuthenticator;
 use moirai_protocol::log_id::LogId;
 use moirai_protocol::replica::{IsReplica, IssueError, Replica};
 use moirai_protocol::state::log::IsLog;
@@ -35,7 +44,7 @@ use crate::dashboard::{now_ms, DashboardConfig, DashboardSink, EventRecord, Snap
 use crate::discovery::{Discovery, DiscoveryConfig};
 use crate::query::QueryableLog;
 use crate::state_transfer::{LogPayload, TransferableLog};
-use crate::transport::{CrdtTransport, PeerId, TransportMessage};
+use crate::transport::{CrdtTransport, PeerId, TransportMessage, MAX_GOVERNANCE_BATCH};
 use crate::HashMap;
 
 /// A replica over the transport that routes per peer. The alias to build a node
@@ -53,6 +62,11 @@ pub type TcpNode<L> = Node<L>;
 /// node keeps, which is not a peer, a process or a connection. See
 /// [`GenericNode`].
 pub type LogReplica<L> = Replica<L, Tcsb<<L as IsLog>::Op>>;
+
+/// What a governed log runs with: the node's one plane's admission gate, and
+/// the authenticator that signs as the node's identity and verifies every
+/// peer. See [`GenericNode::subscribe_to_plane`].
+type LogGovernance<O> = (Box<dyn AdmissionOracle>, Box<dyn EventAuthenticator<O>>);
 
 /// The application's registration hook: the operations that open a newly
 /// created model's log, given its id and the descriptor it was registered
@@ -322,6 +336,24 @@ where
     last_report: Option<Instant>,
     last_state_render: Option<Instant>,
     started_at: Instant,
+    /// The governance plane every hosted log is judged against, once
+    /// [`subscribe_to_plane`] handed one over; `None` is the ungoverned node,
+    /// whose logs run the always-admit default exactly as before.
+    ///
+    /// One plane per node, never one per log: every hosted log's gate reads
+    /// this plane's oracle, whenever the log was hosted, so one governance
+    /// operation is applied once and moves every log's gate.
+    ///
+    /// [`subscribe_to_plane`]: GenericNode::subscribe_to_plane
+    plane: Option<SharedPlane>,
+    /// The key every hosted log signs its own operations with, when the node
+    /// has one; `None` on a governed node is an observer that signs nothing
+    /// and still verifies every peer.
+    #[cfg(feature = "crypto")]
+    identity: Option<ReplicaKeypair>,
+    /// The plane's apply count as of this node's last drain of its logs. See
+    /// [`GenericNode::follow_governance`].
+    governance_seen: u64,
 }
 
 /// One hosted log and the bookkeeping that belongs to it rather than to the
@@ -473,7 +505,8 @@ where
     }
 
     /// `true` while this log holds nothing at all: nothing delivered, nothing
-    /// waiting in its inbox, nothing retained in its outbox.
+    /// waiting in its inbox, nothing retained in its outbox, nothing held by
+    /// its admission gate.
     ///
     /// Stricter than [`has_no_history`], and the condition a *sibling* must
     /// meet before another log may adopt a donor's ordering: `Tcsb` re-seats
@@ -484,10 +517,18 @@ where
     /// that assertion, each holding one such frame in a sibling log while a
     /// donor's snapshot for another log arrived.
     ///
+    /// A log whose gate holds an operation it has not delivered holds work
+    /// indexed by the member table too: a governance-held operation is in
+    /// neither the inbox nor the outbox, and its clock would be re-seated
+    /// under it like any other's (DT.13, rule R5).
+    ///
     /// [`has_no_history`]: HostedLog::has_no_history
     fn holds_nothing(&self) -> bool {
         let stability = self.replica.stability();
-        stability.delivered == 0 && stability.pending == 0 && stability.retained == 0
+        stability.delivered == 0
+            && stability.pending == 0
+            && stability.retained == 0
+            && stability.held == 0
     }
 }
 
@@ -1174,6 +1215,10 @@ where
             last_report: None,
             last_state_render: None,
             started_at: Instant::now(),
+            plane: None,
+            #[cfg(feature = "crypto")]
+            identity: None,
+            governance_seen: 0,
         }
     }
 
@@ -1183,19 +1228,147 @@ where
     /// transfer is enabled the event loop asks the connected peers for its
     /// state exactly as it does for the default log. A node hosts a log only
     /// through this call — never because a frame for the id arrived.
+    ///
+    /// On a governed node the log reads the node's plane and signs with its
+    /// identity before it is hosted, so it never processes a frame ungoverned.
     pub fn host_log(&mut self, log_id: LogId) -> Result<(), HostError> {
         if self.logs.contains_key(&log_id) {
             return Err(HostError::AlreadyHosted(log_id));
         }
-        let replica: LogReplica<L> = IsReplica::bootstrap_with_log_id_and_interner(
+        let mut replica: LogReplica<L> = IsReplica::bootstrap_with_log_id_and_interner(
             self.replica_id.clone(),
             &[self.replica_id.as_str()],
             log_id.clone(),
             self.interner.clone(),
         );
+        Self::govern(&mut replica, self.log_governance());
         self.seen_not_hosted.remove(&log_id);
         self.logs.insert(log_id, HostedLog::new(replica));
         Ok(())
+    }
+
+    /// Put every log this node hosts, now and later, under one governance
+    /// plane (ported from `eab1c73`, where the node hosted one log).
+    ///
+    /// Purely additive, like [`enable_discovery`]: not calling it leaves every
+    /// log with the always-admit default. Call it once, before any frame, with
+    /// the plane the roster has been applied to and pinned on: each hosted log
+    /// gets the plane's oracle as its admission gate, which seats its
+    /// denominators from the plane, and an authenticator that signs as
+    /// `identity` and verifies every peer. A log hosted afterwards, by any
+    /// path, gets the same before it is hosted.
+    ///
+    /// The identity is a parameter of this call rather than a second method,
+    /// because installing one half of the pair is a deployment mistake nobody
+    /// would notice: a node that verifies and does not sign is refused by every
+    /// governed peer it writes to, and a node that signs and does not verify
+    /// admits forgeries. `None` is the honest answer for an observer; it still
+    /// checks its peers.
+    ///
+    /// [`enable_discovery`]: GenericNode::enable_discovery
+    #[cfg(feature = "crypto")]
+    pub fn subscribe_to_plane(&mut self, plane: SharedPlane, identity: Option<ReplicaKeypair>) {
+        eprintln!(
+            "[{}] governance on: session {}, signing {}",
+            self.replica_id,
+            plane.read().session_id().short(),
+            identity
+                .as_ref()
+                .map_or_else(|| "off".to_owned(), |key| key.public().short())
+        );
+        self.identity = identity;
+        self.adopt_plane(plane);
+    }
+
+    /// Put every log this node hosts, now and later, under one governance
+    /// plane — the lite form, ported from `eab1c73`.
+    ///
+    /// The lite kernel holds no keys, so there is no identity to install: the
+    /// authenticator is the [`Namer`], which names operations without
+    /// attributing them.
+    #[cfg(not(feature = "crypto"))]
+    pub fn subscribe_to_plane(&mut self, plane: SharedPlane) {
+        eprintln!(
+            "[{}] governance on (lite): session {}, unsigned",
+            self.replica_id,
+            plane.read().session_id().short(),
+        );
+        self.adopt_plane(plane);
+    }
+
+    /// Hold `plane` and govern every log hosted so far with it.
+    fn adopt_plane(&mut self, plane: SharedPlane) {
+        self.governance_seen = plane.applied();
+        self.plane = Some(plane);
+        let hosted: Vec<LogId> = self.logs.keys().cloned().collect();
+        for log_id in hosted {
+            let governance = self.log_governance();
+            if let Some(log) = self.logs.get_mut(&log_id) {
+                Self::govern(&mut log.replica, governance);
+            }
+        }
+    }
+
+    /// The gate and the authenticator one hosted log runs with: the node's
+    /// plane's oracle, which shares the plane rather than copying it, and the
+    /// node's identity. `None` on an ungoverned node.
+    fn log_governance(&self) -> Option<LogGovernance<L::Op>> {
+        let plane = self.plane.as_ref()?;
+        #[cfg(feature = "crypto")]
+        let authenticator: Box<dyn EventAuthenticator<L::Op>> = Box::new(
+            self.identity
+                .clone()
+                .map_or_else(ModelSigner::verifier, ModelSigner::new),
+        );
+        #[cfg(not(feature = "crypto"))]
+        let authenticator: Box<dyn EventAuthenticator<L::Op>> = Box::new(Namer);
+        Some((plane.oracle(), authenticator))
+    }
+
+    /// Install `governance` on `replica`; nothing on an ungoverned node.
+    fn govern(replica: &mut LogReplica<L>, governance: Option<LogGovernance<L::Op>>) {
+        if let Some((oracle, authenticator)) = governance {
+            replica.set_oracle(oracle);
+            replica.set_authenticator(authenticator);
+        }
+    }
+
+    /// Apply one governance operation for every log this node hosts (ported
+    /// from `eab1c73`): one apply on the node's plane, then one drain of every
+    /// hosted log, since an admission may count a principal and release work
+    /// a gate was holding.
+    ///
+    /// Answers `Ok(false)` when this node has no plane, rather than failing: a
+    /// governance operation reaching an ungoverned node is a deployment being
+    /// rolled out, not an error.
+    pub fn apply_governance(&mut self, op: SignedGovOp) -> Result<bool, GovernanceError> {
+        let Some(plane) = &self.plane else {
+            return Ok(false);
+        };
+        plane.apply(op)?;
+        self.follow_governance();
+        Ok(true)
+    }
+
+    /// Drain every hosted log if governance has moved since the node last
+    /// looked (ported from `eab1c73`).
+    ///
+    /// One integer comparison on the common path, which is what makes it
+    /// affordable once per loop iteration. The drain re-asks each gate about
+    /// the operations its log is holding and the principals it is masking; it
+    /// is `O(held)` and zero on a quiet log.
+    fn follow_governance(&mut self) {
+        let Some(plane) = &self.plane else {
+            return;
+        };
+        let applied = plane.applied();
+        if applied == self.governance_seen {
+            return;
+        }
+        self.governance_seen = applied;
+        for log in self.logs.values_mut() {
+            log.replica.drain_ready();
+        }
     }
 
     /// Note that an id was seen on a frame for a log this node does not host.
@@ -2382,11 +2555,28 @@ where
     /// Apply an operation to the log named `log_id` and record it, and hand
     /// back the event it became for the caller to broadcast; or the reason it
     /// was refused, in which case nothing was applied.
+    ///
+    /// On a governed node the operation declares both contexts it is issued
+    /// under, as `eab1c73`'s `apply_op` did: the plane's current heads and the
+    /// log's causal frontier. [`IsReplica::send`] stamps an empty governance
+    /// cut, which a governed receiver can neither resolve nor fetch, and which
+    /// reads as concurrent with every revocation. An ungoverned node keeps that
+    /// path exactly.
     fn apply_local(&mut self, log_id: &LogId, op: L::Op) -> Result<EventMessage<L::Op>, String> {
+        // Taken, and owned, before the log is borrowed, so the plane's read
+        // lock is released before the gate this operation passes takes it.
+        let cut = self.plane.as_ref().map(SharedPlane::gref);
         let Some(log) = self.logs.get_mut(log_id) else {
             return Err(format!("log {log_id} is not hosted here"));
         };
-        let event_msg = match log.replica.send(op.clone()) {
+        let sent = match cut {
+            Some(gref) => {
+                let predecessors = log.replica.causal_frontier();
+                log.replica.send_in_context(op.clone(), gref, predecessors)
+            }
+            None => log.replica.send(op.clone()),
+        };
+        let event_msg = match sent {
             Ok(event_msg) => event_msg,
             // DT.40, the readiness contract: this principal's first operation
             // in this log waits for a member's operation that counts it.
@@ -2493,10 +2683,17 @@ where
     /// [`apply_op_to`]: GenericNode::apply_op_to
     pub fn handle_transport_message(&mut self, from: PeerId, msg: TransportMessage<L::Op>) {
         match msg {
+            // A model frame's missing governance is asked before the frame is
+            // handed over, because the log takes the message by value, and
+            // asked of `from` because it is the one peer known to hold it: it
+            // applied the declared cut before it could issue under it.
             TransportMessage::Event { event } => match self.logs.get_mut(event.log_id()) {
                 Some(log) => {
+                    let missing =
+                        Self::missing_governance_for(self.plane.as_ref(), event.event().gref());
                     log.operation_log.push(event.event().op().clone());
                     log.replica.receive(event);
+                    self.ask_for_governance(&from, missing);
                 }
                 None => {
                     self.frames_not_hosted += 1;
@@ -2506,10 +2703,12 @@ where
             },
             TransportMessage::Batch { batch } => match self.logs.get_mut(batch.log_id()) {
                 Some(log) => {
+                    let missing = Self::missing_governance_in(self.plane.as_ref(), &batch);
                     for event in batch.batch().events() {
                         log.operation_log.push(event.op().clone());
                     }
                     log.replica.receive_batch(batch);
+                    self.ask_for_governance(&from, missing);
                 }
                 None => {
                     self.frames_not_hosted += 1;
@@ -2602,8 +2801,139 @@ where
             TransportMessage::Goodbye { id } => {
                 eprintln!("[{}] Peer disconnected: {}", self.replica_id, id);
             }
+            // The three governance arms, written out rather than left to the
+            // catch-all below: a variant that falls to it compiles clean and
+            // does nothing.
+            TransportMessage::Governance { op } => {
+                self.absorb_governance(&from, vec![*op]);
+            }
+            TransportMessage::GovernanceResponse { ops } => {
+                self.absorb_governance(&from, ops);
+            }
+            TransportMessage::GovernanceRequest { missing } => {
+                self.serve_governance(&from, &missing);
+            }
             _ => {}
         }
+    }
+
+    /// Take a peer's governance operations, once, for every hosted log
+    /// (ported from `eab1c73`).
+    ///
+    /// One merge rather than one apply per operation: a peer's suffix arrives
+    /// in whatever order it was gossiped in, and the merge parks what cannot
+    /// be placed yet instead of refusing it. Then one drain of every hosted
+    /// log, since applying is what lifts a hold. Whatever the merge still names
+    /// as missing goes back to the peer that sent the frame, the only peer
+    /// known to hold it.
+    ///
+    /// A frame above [`MAX_GOVERNANCE_BATCH`] is refused whole before anything
+    /// is merged. Nothing at all on an ungoverned node.
+    fn absorb_governance(&mut self, from: &PeerId, ops: Vec<SignedGovOp>) {
+        let Some(plane) = self.plane.clone() else {
+            return;
+        };
+        if ops.len() > MAX_GOVERNANCE_BATCH {
+            eprintln!(
+                "[{}] {} sent {} governance operations in one frame; the bound is {}",
+                self.replica_id,
+                from,
+                ops.len(),
+                MAX_GOVERNANCE_BATCH
+            );
+            return;
+        }
+        let merged = plane.merge(ops);
+        if !merged.refused().is_empty() {
+            eprintln!(
+                "[{}] {} sent {} governance operations that can never be placed",
+                self.replica_id,
+                from,
+                merged.refused().len()
+            );
+        }
+        self.follow_governance();
+        self.ask_for_governance(from, merged.missing().to_vec());
+    }
+
+    /// Answer a peer's governance fetch with the operations this node's plane
+    /// holds (ported from `eab1c73`).
+    ///
+    /// Silence for the ones it does not: a node cannot serve what it has not
+    /// applied, and the requester asks the next peer rather than being told a
+    /// hash does not exist, which would be a claim about the whole cluster made
+    /// from one node's cut.
+    fn serve_governance(&mut self, from: &PeerId, wanted: &[GovHash]) {
+        let Some(plane) = &self.plane else {
+            return;
+        };
+        if wanted.len() > MAX_GOVERNANCE_BATCH {
+            eprintln!(
+                "[{}] {} asked for {} governance operations; the bound is {}",
+                self.replica_id,
+                from,
+                wanted.len(),
+                MAX_GOVERNANCE_BATCH
+            );
+            return;
+        }
+        let ops = plane.hold_of(wanted);
+        if ops.is_empty() {
+            return;
+        }
+        if let Err(e) = self
+            .transport
+            .send(from, TransportMessage::GovernanceResponse { ops })
+        {
+            eprintln!(
+                "[{}] Failed to answer the governance request from {}: {}",
+                self.replica_id, from, e
+            );
+        }
+    }
+
+    /// Ask one peer for governance operations this node is missing. A no-op on
+    /// the empty list, which is the common path.
+    fn ask_for_governance(&mut self, from: &PeerId, missing: Vec<GovHash>) {
+        if missing.is_empty() {
+            return;
+        }
+        if let Err(e) = self
+            .transport
+            .send(from, TransportMessage::GovernanceRequest { missing })
+        {
+            eprintln!(
+                "[{}] Failed to ask {} for the governance a held operation names: {}",
+                self.replica_id, from, e
+            );
+        }
+    }
+
+    /// What a declared governance cut names that `plane` lacks: empty for an
+    /// ungoverned node and for a cut that resolves.
+    fn missing_governance_for(plane: Option<&SharedPlane>, gref: &Gref) -> Vec<GovHash> {
+        plane.map_or_else(Vec::new, |plane| plane.missing(gref))
+    }
+
+    /// The same question over a batch, answered once for the whole frame and
+    /// deduplicated: a batch is usually one writer's suffix, every operation in
+    /// it declaring the same cut, and a peer is asked for each hash once.
+    fn missing_governance_in(
+        plane: Option<&SharedPlane>,
+        batch: &BatchMessage<L::Op>,
+    ) -> Vec<GovHash> {
+        let Some(plane) = plane else {
+            return Vec::new();
+        };
+        let mut missing: Vec<GovHash> = batch
+            .batch()
+            .events()
+            .iter()
+            .flat_map(|event| plane.missing(event.gref()))
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        missing
     }
 
     /// Keep the operation behind `event`, so a delivery record can be joined
@@ -2765,6 +3095,9 @@ where
             while let Ok(cmd) = self.ctrl_rx.try_recv() {
                 self.handle_control_cmd(cmd);
             }
+
+            // --- Governance moved by a hand other than this loop's ---
+            self.follow_governance();
 
             // --- Peers the bootnode has told us about since the last pass ---
             self.reconcile_discovered_peers();

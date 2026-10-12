@@ -29,11 +29,28 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Write};
 use std::net::TcpStream;
 
+use moirai_governance::SignedGovOp;
 use moirai_protocol::broadcast::message::{BatchMessage, EventMessage, SinceMessage};
 use moirai_protocol::broadcast::tcsb::StateSnapshot;
+use moirai_protocol::governance::hash::Hash;
 use moirai_protocol::log_id::LogId;
 
 use crate::state_transfer::LogPayload;
+
+/// The most governance operations one frame may carry, in either direction
+/// (ported from `eab1c73`).
+///
+/// A bound rather than a budget, and on the *count* rather than the bytes
+/// because of what the count costs: every operation in a governance frame goes
+/// through [`SignedGovOp`]'s codec and the plane's merge, which verify
+/// signatures. A peer naming a hundred thousand operations would otherwise buy
+/// seconds of a replica's event loop for one frame.
+///
+/// Sized so that a heal after a long partition still moves in a handful of
+/// rounds: a receiver that is behind asks again with whatever
+/// [`moirai_governance::Merged::missing`] still names, so a truncated answer
+/// costs a round trip and never a lost operation.
+pub const MAX_GOVERNANCE_BATCH: usize = 256;
 
 /// Peer identifier type
 pub type PeerId = String;
@@ -118,6 +135,36 @@ where
     /// Raw payload
     Raw {
         payload: O,
+    },
+
+    /// One governance operation, for the plane every hosted log of the
+    /// receiving node reads (ported from `eab1c73`).
+    ///
+    /// The governance operation type is fixed by design, which is what lets one
+    /// membership log govern logs of any operation type, so the three
+    /// governance variants name [`SignedGovOp`] outright while the enum stays
+    /// generic in `O`.
+    Governance {
+        /// Boxed because a `SignedGovOp` is several times larger than every
+        /// other variant, and an unboxed field would make every model frame
+        /// that size. `serde` sees through the box, so the wire is unchanged.
+        op: Box<SignedGovOp>,
+    },
+    /// "I am missing these governance operations; send me what you hold."
+    ///
+    /// A receiver that cannot resolve a declared governance cut names the exact
+    /// hashes it lacks and asks the peer that sent the frame, which applied
+    /// that cut before it could issue under it.
+    GovernanceRequest {
+        missing: Vec<Hash>,
+    },
+    /// The operations a peer asked for, as many of them as the holder has.
+    ///
+    /// An operation whose own predecessors the requester also lacks is parked
+    /// rather than applied, and the requester asks again for what is still
+    /// missing, so the exchange converges in as many rounds as the gap is deep.
+    GovernanceResponse {
+        ops: Vec<SignedGovOp>,
     },
 }
 

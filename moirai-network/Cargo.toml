@@ -15,6 +15,16 @@ path = "src/lib.rs"
 [dependencies]
 moirai-crdt = { path = "../moirai-crdt", features = ["serde"] }
 moirai-protocol = { path = "../moirai-protocol", features = ["serde"] }
+# The governance plane every hosted log is judged against (DT.13, ported from
+# `eab1c73`): `GenericNode` holds one `SharedPlane` and hands its oracle to
+# every log it hosts, so a governance operation is applied once per node and
+# not once per log. The arrow runs one way: nothing in `moirai-governance`
+# knows this crate exists.
+#
+# Default features off, with `crypto` routed through this crate's own `crypto`
+# feature (on by default), so the network library still builds against the
+# D2-lite kernel: `cargo check -p moirai-network --no-default-features`.
+moirai-governance = { path = "../moirai-governance", default-features = false }
 rustc-hash = "2.1.1"
 serde = { version = "1.0", features = ["derive"] }
 # `unbounded_depth` for one call, the op ingest. An interpreted `ModelOp`
@@ -52,7 +62,12 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 
 [features]
-default = []
+default = ["crypto"]
+# The signed build: Ed25519 model signatures on every governed log, the
+# signing identity `GenericNode::subscribe_to_plane` takes, and the membership
+# head discovery presents (`DiscoveryConfig::membership`). Off is the lite
+# build, which carries none of the curve crates.
+crypto = ["moirai-governance/crypto"]
 # The measurement surface: deep sizes of the hosted logs and the check that
 # they hold one member table. Named like the sibling crates' feature, and off
 # by default for the same reason.
@@ -80,6 +95,7 @@ testcontainers = { version = "0.27", features = ["blocking"] }
 tokio = { version = "1", features = ["rt"] }
 # DT.12b's node-boundary oracle (`tests/dt12b_node_boundary.rs`): a real
 # governance plane, with its signed build, behind a log that receives frames as
-# this crate's transports write and read them. Dev-only: the library takes no
-# dependency on the governance crate here (that wiring is DT.13's).
+# this crate's transports write and read them. Named again here, with its
+# default (signed) features, because the oracles hold the signed build whatever
+# features the library is built with; the library's own dependency is above.
 moirai-governance = { path = "../moirai-governance" }
