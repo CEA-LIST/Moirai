@@ -89,11 +89,19 @@ where
 /// keeps whichever is smaller. That makes the encoded size never exceed the
 /// plain size, which is what lets `MAX_STATE_TRANSFER_BYTES` stay a bound on
 /// the frame as well as on memory.
+///
+/// # Why `Plain` carries text (DT.20)
+///
+/// The donor's statement covers the SHA-256 of the exact uncompressed bytes it
+/// serialized (note 28 section 3.5), and a re-serialized value is not what the
+/// donor hashed. So `Plain` carries those bytes as a string, and a joiner
+/// hashes the string it was handed and parses from that same string.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "encoding", content = "log")]
 pub enum LogPayload {
-    /// The JSON [`TransferableLog::export_log`] produced, verbatim.
-    Plain(serde_json::Value),
+    /// The JSON [`TransferableLog::export_log`] produced, as the exact text
+    /// the donor serialized.
+    Plain(String),
     /// The same JSON, zlib-deflated and base64-encoded.
     Deflate(String),
 }
@@ -123,6 +131,13 @@ impl LogPayload {
 
         use base64::Engine as _;
 
+        // `serde_json` writes UTF-8, so the first arm is the one taken; the
+        // value is the fallback for bytes that are not text.
+        let plain = || {
+            LogPayload::Plain(
+                String::from_utf8(serialized.to_vec()).unwrap_or_else(|_| log.to_string()),
+            )
+        };
         let mut encoder =
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         let deflated = encoder
@@ -131,13 +146,13 @@ impl LogPayload {
         let Ok(deflated) = deflated else {
             // Writing to a `Vec` does not fail for any reason worth a distinct
             // wire form; send it uncompressed and let the ceiling do its job.
-            return LogPayload::Plain(log);
+            return plain();
         };
         let encoded = base64::engine::general_purpose::STANDARD.encode(deflated);
         if encoded.len() < serialized.len() {
             LogPayload::Deflate(encoded)
         } else {
-            LogPayload::Plain(log)
+            plain()
         }
     }
 
@@ -148,12 +163,23 @@ impl LogPayload {
     /// and a peer built from a different model is the likeliest cause either
     /// way.
     pub fn decode(self) -> Option<serde_json::Value> {
+        serde_json::from_slice(&self.uncompressed()?).ok()
+    }
+
+    /// The exact uncompressed bytes this payload carries: the `Plain` text as
+    /// it travelled, or the `Deflate` form inflated under
+    /// [`MAX_INFLATED_BYTES`]. `None` for a payload that does not inflate, or
+    /// inflates past the bound.
+    ///
+    /// What a donor's statement hashes (note 28 section 3.5), and what a joiner
+    /// parses after the hash matched: never a re-serialization.
+    pub fn uncompressed(&self) -> Option<Vec<u8>> {
         use std::io::Read;
 
         use base64::Engine as _;
 
         match self {
-            LogPayload::Plain(value) => Some(value),
+            LogPayload::Plain(text) => Some(text.as_bytes().to_vec()),
             LogPayload::Deflate(text) => {
                 let deflated = base64::engine::general_purpose::STANDARD
                     .decode(text)
@@ -170,8 +196,374 @@ impl LogPayload {
                 if raw.len() as u64 > MAX_INFLATED_BYTES {
                     return None;
                 }
-                serde_json::from_slice(&raw).ok()
+                Some(raw)
             }
+        }
+    }
+}
+
+/// Field 0 of a transfer statement (note 28 section 3.4): the 25 raw bytes of
+/// the signing domain, so that a statement's signature can never be read as a
+/// signature over anything else.
+pub const TRANSFER_DOMAIN: &[u8] = b"moirai/state-transfer/v1\0";
+
+/// Field 1 of a transfer statement: the encoding version.
+const TRANSFER_ENCODING_VERSION: u8 = 1;
+
+/// What a donor signs about one state transfer (note 28 section 3.4): that it,
+/// admitted at the joiner's heads, holds this log as the bytes beside the
+/// statement say, in answer to this request.
+///
+/// [`TransferStatement::to_bytes`] lays the fields out with the governance
+/// writer's conventions: big-endian integers, `u32` length prefixes and
+/// counts, fixed 32-byte keys and hashes. The heads are written ascending
+/// without duplicates and the frontier ascending by key with zero entries
+/// omitted, whatever order the fields hold, so two equal statements are equal
+/// bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferStatement {
+    /// The joiner's principal (field 2).
+    pub requester: [u8; 32],
+    /// The donor's principal, equal to the signing key (field 3).
+    pub donor: [u8; 32],
+    /// The request's nonce (field 4).
+    pub nonce: [u8; 32],
+    /// The whole `LogId` text (field 5).
+    pub log_id: String,
+    /// The rules digest of the descriptor the donor's log retains (field 6).
+    pub rules_digest: [u8; 32],
+    /// The governance session, the genesis hash (field 7).
+    pub session: [u8; 32],
+    /// The donor's governance heads at capture (field 8).
+    pub donor_heads: Vec<[u8; 32]>,
+    /// The donor's delivered frontier, by principal key (field 9).
+    pub frontier: Vec<([u8; 32], u64)>,
+    /// SHA-256 of the exact snapshot bytes carried (field 10).
+    pub snapshot_sha256: [u8; 32],
+    /// Their length (field 10).
+    pub snapshot_len: u64,
+    /// SHA-256 of the exact uncompressed log bytes (field 11).
+    pub log_sha256: [u8; 32],
+    /// Their length (field 11).
+    pub log_len: u64,
+}
+
+impl TransferStatement {
+    /// The heads, ascending, without duplicates.
+    fn canonical_heads(&self) -> Vec<[u8; 32]> {
+        let mut heads = self.donor_heads.clone();
+        heads.sort_unstable();
+        heads.dedup();
+        heads
+    }
+
+    /// The frontier, ascending by key, zero entries omitted.
+    pub fn canonical_frontier(&self) -> Vec<([u8; 32], u64)> {
+        let mut frontier: Vec<([u8; 32], u64)> = self
+            .frontier
+            .iter()
+            .copied()
+            .filter(|(_, count)| *count != 0)
+            .collect();
+        frontier.sort_unstable();
+        frontier
+    }
+
+    /// The bytes a donor signs, as note 28 section 3.4 lays them out.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let heads = self.canonical_heads();
+        let frontier = self.canonical_frontier();
+        let mut out = Vec::with_capacity(
+            TRANSFER_DOMAIN.len()
+                + 1
+                + 3 * 32
+                + 4
+                + self.log_id.len()
+                + 2 * 32
+                + 4
+                + 32 * heads.len()
+                + 4
+                + 40 * frontier.len()
+                + 2 * 40,
+        );
+        out.extend_from_slice(TRANSFER_DOMAIN);
+        out.push(TRANSFER_ENCODING_VERSION);
+        out.extend_from_slice(&self.requester);
+        out.extend_from_slice(&self.donor);
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&length_prefix(self.log_id.len()));
+        out.extend_from_slice(self.log_id.as_bytes());
+        out.extend_from_slice(&self.rules_digest);
+        out.extend_from_slice(&self.session);
+        out.extend_from_slice(&length_prefix(heads.len()));
+        for head in &heads {
+            out.extend_from_slice(head);
+        }
+        out.extend_from_slice(&length_prefix(frontier.len()));
+        for (key, count) in &frontier {
+            out.extend_from_slice(key);
+            out.extend_from_slice(&count.to_be_bytes());
+        }
+        out.extend_from_slice(&self.snapshot_sha256);
+        out.extend_from_slice(&self.snapshot_len.to_be_bytes());
+        out.extend_from_slice(&self.log_sha256);
+        out.extend_from_slice(&self.log_len.to_be_bytes());
+        out
+    }
+
+    /// Read a statement back from its bytes, or `None` when they are not one:
+    /// another domain or version, a field cut short, or bytes left over.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut reader = Reader { bytes, at: 0 };
+        if reader.take(TRANSFER_DOMAIN.len())? != TRANSFER_DOMAIN
+            || reader.take(1)? != [TRANSFER_ENCODING_VERSION]
+        {
+            return None;
+        }
+        let requester = reader.b32()?;
+        let donor = reader.b32()?;
+        let nonce = reader.b32()?;
+        let log_id_len = reader.u32()? as usize;
+        let log_id = String::from_utf8(reader.take(log_id_len)?.to_vec()).ok()?;
+        let rules_digest = reader.b32()?;
+        let session = reader.b32()?;
+        let head_count = reader.u32()? as usize;
+        let mut donor_heads = Vec::with_capacity(head_count.min(bytes.len() / 32));
+        for _ in 0..head_count {
+            donor_heads.push(reader.b32()?);
+        }
+        let frontier_count = reader.u32()? as usize;
+        let mut frontier = Vec::with_capacity(frontier_count.min(bytes.len() / 40));
+        for _ in 0..frontier_count {
+            let key = reader.b32()?;
+            frontier.push((key, reader.u64()?));
+        }
+        let snapshot_sha256 = reader.b32()?;
+        let snapshot_len = reader.u64()?;
+        let log_sha256 = reader.b32()?;
+        let log_len = reader.u64()?;
+        if reader.at != bytes.len() {
+            return None;
+        }
+        Some(Self {
+            requester,
+            donor,
+            nonce,
+            log_id,
+            rules_digest,
+            session,
+            donor_heads,
+            frontier,
+            snapshot_sha256,
+            snapshot_len,
+            log_sha256,
+            log_len,
+        })
+    }
+}
+
+/// A `u32` length prefix or count, big-endian. A count past `u32::MAX` cannot
+/// occur here: every list is bounded by a frame of at most a few megabytes.
+fn length_prefix(n: usize) -> [u8; 4] {
+    u32::try_from(n).unwrap_or(u32::MAX).to_be_bytes()
+}
+
+/// A cursor over statement bytes.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.at.checked_add(n)?;
+        let out = self.bytes.get(self.at..end)?;
+        self.at = end;
+        Some(out)
+    }
+
+    fn b32(&mut self) -> Option<[u8; 32]> {
+        self.take(32)?.try_into().ok()
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+}
+
+/// What an imported log says about itself, as the application reads it out of
+/// its own log type (note 28 section 3.6, step 9): the document id and rules
+/// digest its header names, the rules digest recomputed from the descriptor
+/// it retains, and whether the table rebuilt from that descriptor is the one
+/// it carries. The node compares these with the request and the statement;
+/// the hook only reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferHeader {
+    pub document_id: Option<String>,
+    pub header_rules_digest: Option<[u8; 32]>,
+    pub retained_rules_digest: Option<[u8; 32]>,
+    pub table_matches: bool,
+}
+
+/// The application's header hook, installed beside its import function by
+/// [`GenericNode::enable_transfer_header`]. Handed a log, never the node's own
+/// copy of it on the joiner's side: the detached log a transfer imported.
+///
+/// [`GenericNode::enable_transfer_header`]: crate::generic::GenericNode::enable_transfer_header
+pub type TransferHeaderFn<L> = fn(&L) -> TransferHeader;
+
+/// Why a governed joiner refused a state transfer, spelled as note 28 section
+/// 3.6 spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferRefusal {
+    Unsolicited,
+    StaleNonce,
+    WrongDonor,
+    WrongRequester,
+    WrongLog,
+    WrongSession,
+    DonorNotAdmitted,
+    BadSignature,
+    SnapshotMismatch,
+    LogMismatch,
+    Unreadable,
+    WrongHeaderId,
+    RulesMismatch,
+    TableMismatch,
+    FrontierMismatch,
+    MaskDisagrees,
+    SuffixSignature,
+}
+
+impl TransferRefusal {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsolicited => "unsolicited",
+            Self::StaleNonce => "stale_nonce",
+            Self::WrongDonor => "wrong_donor",
+            Self::WrongRequester => "wrong_requester",
+            Self::WrongLog => "wrong_log",
+            Self::WrongSession => "wrong_session",
+            Self::DonorNotAdmitted => "donor_not_admitted",
+            Self::BadSignature => "bad_signature",
+            Self::SnapshotMismatch => "snapshot_mismatch",
+            Self::LogMismatch => "log_mismatch",
+            Self::Unreadable => "unreadable",
+            Self::WrongHeaderId => "wrong_header_id",
+            Self::RulesMismatch => "rules_mismatch",
+            Self::TableMismatch => "table_mismatch",
+            Self::FrontierMismatch => "frontier_mismatch",
+            Self::MaskDisagrees => "mask_disagrees",
+            Self::SuffixSignature => "suffix_signature",
+        }
+    }
+}
+
+/// SHA-256 and byte length: what fields 10 and 11 of a statement bind.
+pub(crate) fn digest_of(bytes: &[u8]) -> ([u8; 32], u64) {
+    use sha2::Digest as _;
+
+    (sha2::Sha256::digest(bytes).into(), bytes.len() as u64)
+}
+
+/// The 32 key bytes a principal's display id names (64 hexadecimal
+/// characters), or `None` for an id that is not a key.
+pub(crate) fn key_bytes_of(id: &str) -> Option<[u8; 32]> {
+    let text = id.as_bytes();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// A fresh request nonce: 32 bytes from the operating system's random source
+/// (note 28 section 3.3). `None` when the source fails, and the request is not
+/// sent: a nonce that is not fresh is not a nonce.
+pub(crate) fn fresh_nonce() -> Option<[u8; 32]> {
+    let mut nonce = [0u8; 32];
+    getrandom::fill(&mut nonce).ok()?;
+    Some(nonce)
+}
+
+/// Lowercase hexadecimal on the wire for the transfer frames' byte fields:
+/// a request's nonce, a response's statement and signature (note 28 sections
+/// 3.3 and 3.4).
+pub(crate) mod hex_wire {
+    use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
+
+    fn encode(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+
+        bytes
+            .iter()
+            .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+                let _ = write!(out, "{byte:02x}");
+                out
+            })
+    }
+
+    fn decode(text: &str) -> Option<Vec<u8>> {
+        if !text.len().is_multiple_of(2) {
+            return None;
+        }
+        text.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect()
+    }
+
+    /// Exactly 32 bytes, as 64 hexadecimal characters.
+    pub(crate) mod bytes32 {
+        use super::*;
+
+        pub(crate) fn serialize<S: Serializer>(
+            bytes: &[u8; 32],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(&encode(bytes))
+        }
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<[u8; 32], D::Error> {
+            let text = String::deserialize(deserializer)?;
+            decode(&text)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| D::Error::custom("expected 64 hexadecimal characters"))
+        }
+    }
+
+    /// Any number of bytes, or `null`.
+    pub(crate) mod optional {
+        use super::*;
+
+        pub(crate) fn serialize<S: Serializer>(
+            bytes: &Option<Vec<u8>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match bytes {
+                Some(bytes) => serializer.serialize_some(&encode(bytes)),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Vec<u8>>, D::Error> {
+            Option::<String>::deserialize(deserializer)?
+                .map(|text| {
+                    decode(&text).ok_or_else(|| D::Error::custom("expected hexadecimal bytes"))
+                })
+                .transpose()
         }
     }
 }

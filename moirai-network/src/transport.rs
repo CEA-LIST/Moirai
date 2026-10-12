@@ -31,7 +31,6 @@ use std::net::TcpStream;
 
 use moirai_governance::SignedGovOp;
 use moirai_protocol::broadcast::message::{BatchMessage, EventMessage, SinceMessage};
-use moirai_protocol::broadcast::tcsb::StateSnapshot;
 use moirai_protocol::governance::hash::Hash;
 use moirai_protocol::log_id::LogId;
 
@@ -94,14 +93,37 @@ where
         /// `Message` they wrap already does; these three variants are the ones
         /// that travel without a `Message` inside.
         log_id: LogId,
+        /// Fresh for every request, 32 bytes from the operating system's
+        /// random source, as 64 lowercase hexadecimal characters on the wire
+        /// (DT.20, note 28 section 3.3). A governed joiner adopts only the
+        /// answer whose signed statement names the nonce of the request
+        /// outstanding for the log.
+        #[serde(with = "crate::state_transfer::hex_wire::bytes32")]
+        nonce: [u8; 32],
     },
     /// The compacted state, and the causal bookkeeping that makes sense of it.
     ///
     /// The two travel together on purpose: a matrix clock claiming operations
     /// the log does not contain would make the joiner reject them as duplicates
     /// forever.
+    ///
+    /// Both travel as the exact bytes the donor hashed (DT.20, note 28 section
+    /// 3.5), beside the donor's signed statement over those hashes; an
+    /// ungoverned donor, or one with no key, sends `null` for both.
     StateResponse {
-        snapshot: StateSnapshot<O>,
+        /// The bytes of a [`TransferStatement`], lowercase hexadecimal, or
+        /// `null`.
+        ///
+        /// [`TransferStatement`]: crate::state_transfer::TransferStatement
+        #[serde(default, with = "crate::state_transfer::hex_wire::optional")]
+        statement: Option<Vec<u8>>,
+        /// The donor's Ed25519 signature over `statement`, lowercase
+        /// hexadecimal, or `null`.
+        #[serde(default, with = "crate::state_transfer::hex_wire::optional")]
+        signature: Option<Vec<u8>>,
+        /// The donor's serialized snapshot, the exact text it hashed. A joiner
+        /// hashes this string and parses the snapshot from it.
+        snapshot_bytes: String,
         /// The donor's log, via `TransferableLog::export_log`, compressed
         /// unless compressing it does not help. See [`LogPayload`].
         log: LogPayload,

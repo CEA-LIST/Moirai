@@ -26,17 +26,17 @@ use serde_json::json;
 use moirai_governance::Namer;
 use moirai_governance::{GovernanceError, SharedPlane, SignedGovOp};
 #[cfg(feature = "crypto")]
-use moirai_governance::{ModelSigner, ReplicaKeypair};
+use moirai_governance::{ModelSigner, PublicKey, ReplicaKeypair, Signature};
 use moirai_protocol::broadcast::batch::Batch;
 use moirai_protocol::broadcast::internalizer::{lock_interner, Interner, SharedInterner};
 use moirai_protocol::broadcast::message::{BatchMessage, EventMessage};
-use moirai_protocol::broadcast::tcsb::Tcsb;
+use moirai_protocol::broadcast::tcsb::{IsTcsb, StateSnapshot, Tcsb};
 use moirai_protocol::governance::admission::AdmissionOracle;
 use moirai_protocol::governance::gref::Gref;
 use moirai_protocol::governance::hash::Hash as GovHash;
 use moirai_protocol::governance::signature::EventAuthenticator;
 use moirai_protocol::log_id::LogId;
-use moirai_protocol::replica::{IsReplica, IssueError, Replica};
+use moirai_protocol::replica::{IsReplica, IssueError, Replica, ReplicaIdx};
 use moirai_protocol::state::log::IsLog;
 
 use crate::composite::CompositeTransport;
@@ -45,7 +45,10 @@ use crate::dashboard::{now_ms, DashboardConfig, DashboardSink, EventRecord, Snap
 use crate::discovery::MembershipIdentity;
 use crate::discovery::{Discovery, DiscoveryConfig};
 use crate::query::QueryableLog;
-use crate::state_transfer::{LogPayload, TransferableLog};
+use crate::state_transfer::{
+    digest_of, fresh_nonce, key_bytes_of, LogPayload, TransferHeaderFn, TransferRefusal,
+    TransferStatement, TransferableLog,
+};
 use crate::transport::{CrdtTransport, PeerId, TransportMessage, MAX_GOVERNANCE_BATCH};
 use crate::HashMap;
 
@@ -292,6 +295,11 @@ where
     /// keep working.
     export_log: Option<fn(&L) -> serde_json::Value>,
     import_log: Option<fn(serde_json::Value) -> Option<L>>,
+    /// The application's header hook, installed beside its import function by
+    /// [`Self::enable_transfer_header`] (DT.20, note 28 section 3.6 step 9).
+    /// A governed joiner without one refuses every transfer rather than skip
+    /// the header check; a governed donor names the rules digest it reads.
+    transfer_header_fn: Option<TransferHeaderFn<L>>,
     /// The metamodel descriptors this node serves, in the order the
     /// application gave them; see [`Self::serve_metamodels`]. Empty is the
     /// pre-existing behaviour in full: `GET /api/metamodel` answers 404
@@ -375,6 +383,9 @@ struct HostedLog<L: IsLog> {
     /// Where this log stands with state transfer. Per log rather than per
     /// node, or a joiner of four models would ask one donor for one of them.
     transfer: TransferState,
+    /// State transfers this log refused, by reason (DT.20, note 28 section
+    /// 3.6). The one thing a refusal changes.
+    transfer_refused: BTreeMap<&'static str, u64>,
     /// What the log was registered under, when it was registered at all: the
     /// default log has none.
     binding: Option<Binding>,
@@ -484,6 +495,7 @@ where
             operation_log: Vec::new(),
             local_ops: 0,
             transfer: TransferState::default(),
+            transfer_refused: BTreeMap::new(),
             binding: None,
         }
     }
@@ -577,6 +589,7 @@ mod cost {
         fn deep_size_of_children(&self, context: &mut Context) -> usize {
             self.donor.deep_size_of_children(context)
                 + self.donors_tried.deep_size_of_children(context)
+                + self.retired.capacity() * std::mem::size_of::<[u8; 32]>()
         }
     }
 
@@ -689,6 +702,79 @@ struct TransferState {
     /// Peers already asked in the current round. A `Vec` because it is bounded
     /// by the member count and only ever scanned linearly.
     donors_tried: Vec<PeerId>,
+    /// The nonce of the outstanding request, beside `donor` (DT.20, note 28
+    /// section 3.3): one active request per log.
+    nonce: Option<[u8; 32]>,
+    /// The nonces this log's retry timer retired since its last adoption (or
+    /// since it was hosted), so that a late answer to one is `stale_nonce`
+    /// rather than `unsolicited`. Dropped at adoption.
+    retired: Vec<[u8; 32]>,
+    /// The nonce the last adoption consumed, kept for as long as the log is
+    /// hosted: a replay of the adopted answer is `stale_nonce` (note 28
+    /// revision 3, note 33 finding 4).
+    last_consumed: Option<[u8; 32]>,
+}
+
+impl TransferState {
+    /// The asked donor and the nonce of the outstanding request, if any.
+    fn outstanding(&self) -> Option<(PeerId, [u8; 32])> {
+        Some((self.donor.clone()?, self.nonce?))
+    }
+
+    /// Retire the outstanding request, keeping its nonce until the next
+    /// adoption. Only the retry timer, and `request_state_from` standing in
+    /// for it, call this (note 28 section 3.3).
+    fn retire(&mut self) {
+        self.donor = None;
+        if let Some(nonce) = self.nonce.take() {
+            self.retired.push(nonce);
+        }
+    }
+
+    /// Make `donor` the asked donor of a fresh request carrying `nonce`.
+    fn ask(&mut self, donor: PeerId, nonce: [u8; 32], now: Instant) {
+        self.donor = Some(donor);
+        self.nonce = Some(nonce);
+        self.last_request = Some(now);
+    }
+
+    /// Adoption consumed the outstanding request: keep its nonce as the last
+    /// consumed one, and drop the retired ones and the round.
+    fn consume(&mut self) {
+        if let Some(nonce) = self.nonce.take() {
+            self.last_consumed = Some(nonce);
+        }
+        self.donor = None;
+        self.retired.clear();
+        self.donors_tried.clear();
+        self.last_request = None;
+    }
+}
+
+/// What a state response carries, as it arrived: nothing in it has been
+/// parsed into anything a hosted log holds (DT.20).
+struct TransferFrame {
+    statement: Option<Vec<u8>>,
+    signature: Option<Vec<u8>>,
+    snapshot_bytes: String,
+    payload: LogPayload,
+}
+
+/// The donor's delivered frontier as a snapshot states it: its own row, by
+/// principal key, ascending, zero entries omitted (note 28 section 3.4 field 9
+/// and section 3.6 step 10). `None` when a member with a non-zero count is not
+/// named by a key.
+fn frontier_of<O>(snapshot: &StateSnapshot<O>) -> Option<Vec<([u8; 32], u64)>> {
+    let resolver = snapshot.resolver();
+    let mut frontier = snapshot
+        .matrix_clock()
+        .origin_version()
+        .iter()
+        .filter(|(_, seq)| *seq != 0)
+        .map(|(idx, seq)| Some((key_bytes_of(resolver.resolve(idx)?)?, seq as u64)))
+        .collect::<Option<Vec<_>>>()?;
+    frontier.sort_unstable();
+    Some(frontier)
 }
 
 /// Why [`GenericNode::host_log`] declined.
@@ -1206,6 +1292,7 @@ where
             discovery: None,
             export_log: None,
             import_log: None,
+            transfer_header_fn: None,
             descriptors: Arc::new(RwLock::new(Vec::new())),
             describe_fn: None,
             descriptor_key_fn: None,
@@ -2003,7 +2090,7 @@ where
         // from a healthy peer, because everything it needs has already been
         // pruned.
         //
-        // It does not ask *here*, though. `retry_state_transfer` owns the
+        // It does not ask *here*, though. `poll_state_transfer` owns the
         // choice of donor and runs on every pass of the loop, so a new link
         // only has to exist; asking from both places is what used to make a
         // joiner receive one full transfer per peer and then a second round of
@@ -2040,11 +2127,13 @@ where
         }
     }
 
-    /// Ask `peer` for everything of `log_id`, compacted state included.
-    fn request_state_transfer(&mut self, log_id: &LogId, peer: &PeerId) {
+    /// Ask `peer` for everything of `log_id`, compacted state included, under
+    /// `nonce`, which the caller has made the log's outstanding request.
+    fn request_state_transfer(&mut self, log_id: &LogId, peer: &PeerId, nonce: [u8; 32]) {
         let msg = TransportMessage::StateRequest {
             id: self.replica_id.clone(),
             log_id: log_id.clone(),
+            nonce,
         };
         if let Err(e) = self.transport.send(peer, msg) {
             eprintln!(
@@ -2063,7 +2152,12 @@ where
     /// Adopting a snapshot is a replace, not a merge, so serving one would
     /// discard them silently. Refusing costs the requester one round trip and
     /// gives phase 3 a defined starting point.
-    fn state_response_for(&self, requester: &str, log_id: &LogId) -> TransportMessage<L::Op> {
+    fn state_response_for(
+        &self,
+        requester: &str,
+        log_id: &LogId,
+        nonce: [u8; 32],
+    ) -> TransportMessage<L::Op> {
         let Some(log) = self.logs.get(log_id) else {
             // Not a joiner of anything held here. Stamped with the default
             // log — the transport's contract is "the log the donor hosts" —
@@ -2157,21 +2251,101 @@ where
         // next touch. A requester that never adopts this answer stays a silent
         // member and holds stability for good, as any silent member does.
         lock_interner(&self.interner).intern(requester);
+        let snapshot = log.replica.snapshot();
+        // The snapshot travels as the exact text this node hashes (DT.20, note
+        // 28 section 3.5), so it is serialized once, here, and never again.
+        let snapshot_bytes = match serde_json::to_string(&snapshot) {
+            Ok(text) => text,
+            Err(e) => {
+                return TransportMessage::StateUnavailable {
+                    reason: format!("this replica's snapshot could not be serialised: {e}"),
+                    log_id: ours,
+                };
+            }
+        };
+        let (statement, signature) = self
+            .sign_transfer(requester, nonce, log, &snapshot, &snapshot_bytes, &raw)
+            .unzip();
         TransportMessage::StateResponse {
-            snapshot: log.replica.snapshot(),
+            statement,
+            signature,
+            snapshot_bytes,
             log: LogPayload::encode(exported, &raw),
             log_id: ours,
         }
     }
 
-    /// Install a donor's state for `log_id`, or explain why not.
-    fn adopt_state(
-        &mut self,
-        log_id: &LogId,
-        from: &PeerId,
-        snapshot: moirai_protocol::broadcast::tcsb::StateSnapshot<L::Op>,
-        payload: LogPayload,
-    ) {
+    /// The statement a governed donor with a key signs about one transfer, and
+    /// its signature (DT.20, note 28 section 3.4): every field taken here, in
+    /// the pass that took the snapshot, after the requester was interned.
+    ///
+    /// `None`, and the answer travels unsigned, on an ungoverned node, on a
+    /// governed node with no key, and for a requester or a member whose id is
+    /// not a principal key: there is no statement to make about those, and a
+    /// governed joiner refuses an unsigned answer.
+    #[cfg(feature = "crypto")]
+    fn sign_transfer(
+        &self,
+        requester: &str,
+        nonce: [u8; 32],
+        log: &HostedLog<L>,
+        snapshot: &StateSnapshot<L::Op>,
+        snapshot_bytes: &str,
+        log_bytes: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let plane = self.plane.as_ref()?;
+        let identity = self.identity.as_ref()?;
+        let (snapshot_sha256, snapshot_len) = digest_of(snapshot_bytes.as_bytes());
+        let (log_sha256, log_len) = digest_of(log_bytes);
+        let gref = plane.gref();
+        let statement = TransferStatement {
+            requester: key_bytes_of(requester)?,
+            donor: *identity.public().as_bytes(),
+            nonce,
+            log_id: log.replica.log_id().as_str().to_owned(),
+            // What the donor's own log retains, read through the
+            // application's hook; zeros when it has none, which no joiner's
+            // header check accepts.
+            rules_digest: self
+                .transfer_header_fn
+                .and_then(|hook| hook(log.replica.log()).retained_rules_digest)
+                .unwrap_or([0; 32]),
+            session: *plane.read().session_id().as_hash().as_bytes(),
+            donor_heads: gref.heads().iter().map(|head| *head.as_bytes()).collect(),
+            frontier: frontier_of(snapshot)?,
+            snapshot_sha256,
+            snapshot_len,
+            log_sha256,
+            log_len,
+        };
+        let bytes = statement.to_bytes();
+        let signature = identity.sign(&bytes).to_bytes().to_vec();
+        Some((bytes, signature))
+    }
+
+    /// The lite build holds no keys, so its answers travel unsigned.
+    #[cfg(not(feature = "crypto"))]
+    fn sign_transfer(
+        &self,
+        _requester: &str,
+        _nonce: [u8; 32],
+        _log: &HostedLog<L>,
+        _snapshot: &StateSnapshot<L::Op>,
+        _snapshot_bytes: &str,
+        _log_bytes: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        None
+    }
+
+    /// A state response for a hosted log, as it arrived from `from`.
+    ///
+    /// An ungoverned node adopts as before DT.20: whatever answer arrives for
+    /// a log with no history, subject to the guards of [`Self::adopt_state`].
+    /// A governed node first runs steps 1 to 12 of note 28 section 3.6
+    /// ([`Self::verify_transfer`]) and refuses on the first that fails,
+    /// changing nothing but the refusal count and writing nothing: the retry
+    /// timer, not the refusal, sends the next request.
+    fn receive_state(&mut self, log_id: &LogId, from: &PeerId, frame: TransferFrame) {
         let Some(import) = self.import_log else {
             eprintln!(
                 "[{}] {} sent a state transfer but this replica cannot accept one",
@@ -2179,6 +2353,236 @@ where
             );
             return;
         };
+        if self.plane.is_some() {
+            match self.verify_transfer(log_id, from, &frame, import) {
+                Ok((snapshot, state)) => self.adopt_state(log_id, from, snapshot, state),
+                Err(reason) => self.refuse_transfer(log_id, from, reason),
+            }
+            return;
+        }
+        let snapshot = match serde_json::from_str(&frame.snapshot_bytes) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                eprintln!(
+                    "[{}] could not read the snapshot {} sent ({e}); falling back to a delta sync",
+                    self.replica_id, from
+                );
+                self.request_delta_sync(log_id, from);
+                return;
+            }
+        };
+        match frame.payload.decode().and_then(import) {
+            Some(state) => self.adopt_state(log_id, from, snapshot, state),
+            None => {
+                eprintln!(
+                    "[{}] could not decode the log {} sent; falling back to a delta sync",
+                    self.replica_id, from
+                );
+                self.request_delta_sync(log_id, from);
+            }
+        }
+    }
+
+    /// Steps 1 to 12 of note 28 section 3.6, in that order, on a governed
+    /// node: the answer to this node's own request, from the asked donor,
+    /// signed by it over these exact bytes, for this log and this session,
+    /// whose content agrees with the statement, the document's header and
+    /// this node's plane. Nothing is installed or interned: the snapshot and
+    /// the log come back detached, for [`Self::adopt_state`] to install.
+    fn verify_transfer(
+        &self,
+        log_id: &LogId,
+        from: &PeerId,
+        frame: &TransferFrame,
+        import: fn(serde_json::Value) -> Option<L>,
+    ) -> Result<(StateSnapshot<L::Op>, L), TransferRefusal> {
+        let (Some(plane), Some(log)) = (self.plane.as_ref(), self.logs.get(log_id)) else {
+            return Err(TransferRefusal::Unsolicited);
+        };
+        let transfer = &log.transfer;
+        let statement = frame
+            .statement
+            .as_deref()
+            .and_then(TransferStatement::from_bytes);
+
+        // 1. The nonce, with revision 3's precedence. (a), a log this node
+        //    does not host, never reaches here: it is counted in
+        //    `frames_not_hosted`. An answer with no statement names no nonce.
+        let nonce = statement.as_ref().map(|statement| statement.nonce);
+        if nonce.is_some() && nonce == transfer.last_consumed {
+            return Err(TransferRefusal::StaleNonce);
+        }
+        let Some((asked, outstanding)) = transfer.outstanding() else {
+            return Err(TransferRefusal::Unsolicited);
+        };
+        let Some(statement) = statement else {
+            return Err(TransferRefusal::Unsolicited);
+        };
+        if statement.nonce != outstanding {
+            return Err(if transfer.retired.contains(&statement.nonce) {
+                TransferRefusal::StaleNonce
+            } else {
+                TransferRefusal::Unsolicited
+            });
+        }
+
+        // 2. The asked donor, the requester, the log.
+        if *from != asked || key_bytes_of(&asked) != Some(statement.donor) {
+            return Err(TransferRefusal::WrongDonor);
+        }
+        if key_bytes_of(&self.replica_id) != Some(statement.requester) {
+            return Err(TransferRefusal::WrongRequester);
+        }
+        if statement.log_id != log_id.as_str() {
+            return Err(TransferRefusal::WrongLog);
+        }
+
+        // 3. The session this node's plane was built from.
+        if statement.session != *plane.read().session_id().as_hash().as_bytes() {
+            return Err(TransferRefusal::WrongSession);
+        }
+
+        // 4. The donor is a writer at this node's current heads.
+        if !plane.read().admits_principal(&asked) {
+            return Err(TransferRefusal::DonorNotAdmitted);
+        }
+
+        // 5. The donor's signature over the statement bytes as carried.
+        Self::verify_statement_signature(
+            &statement.donor,
+            frame.statement.as_deref().unwrap_or_default(),
+            frame.signature.as_deref(),
+        )?;
+
+        // 6. The exact snapshot bytes.
+        if digest_of(frame.snapshot_bytes.as_bytes())
+            != (statement.snapshot_sha256, statement.snapshot_len)
+        {
+            return Err(TransferRefusal::SnapshotMismatch);
+        }
+
+        // 7. The exact uncompressed log bytes, inflated under the bound.
+        let log_bytes = frame
+            .payload
+            .uncompressed()
+            .ok_or(TransferRefusal::LogMismatch)?;
+        if digest_of(&log_bytes) != (statement.log_sha256, statement.log_len) {
+            return Err(TransferRefusal::LogMismatch);
+        }
+
+        // 8. Both parse, from those same bytes, into detached values.
+        let snapshot: StateSnapshot<L::Op> =
+            serde_json::from_str(&frame.snapshot_bytes).map_err(|_| TransferRefusal::Unreadable)?;
+        let state = serde_json::from_slice(&log_bytes)
+            .ok()
+            .and_then(import)
+            .ok_or(TransferRefusal::Unreadable)?;
+
+        // 9. The header, the rules and the table, through the application's
+        //    hook on the detached log. No hook, no transfer.
+        let header = self
+            .transfer_header_fn
+            .map(|hook| hook(&state))
+            .ok_or(TransferRefusal::WrongHeaderId)?;
+        if header.document_id.as_deref() != Some(log_id.as_str()) {
+            return Err(TransferRefusal::WrongHeaderId);
+        }
+        match (header.retained_rules_digest, header.header_rules_digest) {
+            (Some(retained), Some(named))
+                if retained == named && retained == statement.rules_digest => {}
+            _ => return Err(TransferRefusal::RulesMismatch),
+        }
+        if !header.table_matches {
+            return Err(TransferRefusal::TableMismatch);
+        }
+
+        // 10. The frontier, from the snapshot's donor row.
+        if frontier_of(&snapshot) != Some(statement.canonical_frontier()) {
+            return Err(TransferRefusal::FrontierMismatch);
+        }
+
+        // 11. The effective mask, read as adoption reads it (an entry the
+        //     list does not reach is counted), counts no row but this node's
+        //     own and those this node's plane counts at its heads: its
+        //     writers and, under DT.40's R1m-f-p, its pending invitees.
+        {
+            let governance = plane.read();
+            let resolver = snapshot.resolver();
+            let admitted = snapshot.admitted();
+            for i in 0..resolver.len() {
+                let counted = admitted.get(i).copied().unwrap_or(true);
+                let Some(id) = resolver.resolve(ReplicaIdx(i)) else {
+                    return Err(TransferRefusal::Unreadable);
+                };
+                if counted && id != self.replica_id && !governance.counts_principal(id) {
+                    return Err(TransferRefusal::MaskDisagrees);
+                }
+            }
+        }
+
+        // 12. Every suffix event under DT.18's v2 domain, with this log's id.
+        if log.replica.tcsb().refuted_in_suffix(&snapshot) > 0 {
+            return Err(TransferRefusal::SuffixSignature);
+        }
+        Ok((snapshot, state))
+    }
+
+    /// Step 5: Ed25519 (pure) under `donor`'s key over `statement`.
+    #[cfg(feature = "crypto")]
+    fn verify_statement_signature(
+        donor: &[u8; 32],
+        statement: &[u8],
+        signature: Option<&[u8]>,
+    ) -> Result<(), TransferRefusal> {
+        let key = PublicKey::from_bytes(donor, "a transfer statement's donor")
+            .map_err(|_| TransferRefusal::BadSignature)?;
+        let signature: [u8; 64] = signature
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(TransferRefusal::BadSignature)?;
+        if key.verify(statement, &Signature::from_bytes(&signature)) {
+            Ok(())
+        } else {
+            Err(TransferRefusal::BadSignature)
+        }
+    }
+
+    /// The lite build verifies no signature, so a governed lite joiner
+    /// adopts no transfer (note 28 section 3.6; DT.20 R8).
+    #[cfg(not(feature = "crypto"))]
+    fn verify_statement_signature(
+        _donor: &[u8; 32],
+        _statement: &[u8],
+        _signature: Option<&[u8]>,
+    ) -> Result<(), TransferRefusal> {
+        Err(TransferRefusal::BadSignature)
+    }
+
+    /// Count a refused transfer and wait: nothing is installed, interned,
+    /// consumed or retired, and nothing is sent (note 28 section 3.6).
+    fn refuse_transfer(&mut self, log_id: &LogId, from: &PeerId, reason: TransferRefusal) {
+        let Some(log) = self.logs.get_mut(log_id) else {
+            return;
+        };
+        *log.transfer_refused.entry(reason.as_str()).or_insert(0) += 1;
+        eprintln!(
+            "[{}] refused {}'s state transfer for log {}: {}",
+            self.replica_id,
+            from,
+            log_id,
+            reason.as_str()
+        );
+    }
+
+    /// Install a donor's state for `log_id`, or explain why not: step 13's
+    /// guards, each with its fallback to a delta sync, then step 14 (note 28
+    /// section 3.6), which consumes the outstanding request.
+    fn adopt_state(
+        &mut self,
+        log_id: &LogId,
+        from: &PeerId,
+        snapshot: StateSnapshot<L::Op>,
+        state: L,
+    ) {
         let Some(log) = self.logs.get(log_id) else {
             return;
         };
@@ -2215,44 +2619,37 @@ where
             self.request_delta_sync(log_id, from);
             return;
         }
-        match payload.decode().and_then(import) {
-            Some(state) => {
-                let members = snapshot.resolver().len();
-                let Some(log) = self.logs.get_mut(log_id) else {
-                    return;
-                };
-                if let Err(refused) = log.replica.adopt(snapshot, state) {
-                    eprintln!(
-                        "[{}] did not adopt {}'s state for log {}: {}; falling back to a \
-                         delta sync",
-                        self.replica_id, from, log_id, refused
-                    );
-                    self.request_delta_sync(log_id, from);
-                    return;
-                }
-                let stability = log.replica.stability();
-                eprintln!(
-                    "[{}] adopted state from {} for log {}: {} members, stable prefix {}, {} events above it",
-                    self.replica_id,
-                    from,
-                    log_id,
-                    members,
-                    stability.stable_prefix,
-                    stability.retained,
-                );
-                // The snapshot is a point in time, and `adopt` discards
-                // whatever this log had buffered before it. A delta sync
-                // closes both gaps in one round trip.
-                self.request_delta_sync(log_id, from);
-            }
-            None => {
-                eprintln!(
-                    "[{}] could not decode the log {} sent; falling back to a delta sync",
-                    self.replica_id, from
-                );
-                self.request_delta_sync(log_id, from);
-            }
+        let members = snapshot.resolver().len();
+        let Some(log) = self.logs.get_mut(log_id) else {
+            return;
+        };
+        if let Err(refused) = log.replica.adopt(snapshot, state) {
+            eprintln!(
+                "[{}] did not adopt {}'s state for log {}: {}; falling back to a \
+                 delta sync",
+                self.replica_id, from, log_id, refused
+            );
+            self.request_delta_sync(log_id, from);
+            return;
         }
+        // Installed with its bookkeeping in this one step, every row seated
+        // from this node's own plane by `adopt`; the request is consumed and
+        // its nonce kept as the last consumed one (note 28 section 3.3).
+        log.transfer.consume();
+        let stability = log.replica.stability();
+        eprintln!(
+            "[{}] adopted state from {} for log {}: {} members, stable prefix {}, {} events above it",
+            self.replica_id,
+            from,
+            log_id,
+            members,
+            stability.stable_prefix,
+            stability.retained,
+        );
+        // The snapshot is a point in time, and `adopt` discards whatever this
+        // log had buffered before it. A delta sync closes both gaps in one
+        // round trip.
+        self.request_delta_sync(log_id, from);
     }
 
     /// Connect to known peers, then pull history from each new link.
@@ -2745,12 +3142,12 @@ where
                     );
                 }
             }
-            TransportMessage::StateRequest { id, log_id } => {
+            TransportMessage::StateRequest { id, log_id, nonce } => {
                 if !self.logs.contains_key(&log_id) {
                     self.frames_not_hosted += 1;
                     self.note_not_hosted(&log_id);
                 }
-                let response = self.state_response_for(&id, &log_id);
+                let response = self.state_response_for(&id, &log_id, nonce);
                 if let Err(e) = self.transport.send(&from, response) {
                     eprintln!(
                         "[{}] Failed to answer the state request from {}: {}",
@@ -2759,7 +3156,9 @@ where
                 }
             }
             TransportMessage::StateResponse {
-                snapshot,
+                statement,
+                signature,
+                snapshot_bytes,
                 log,
                 log_id,
             } => {
@@ -2768,7 +3167,13 @@ where
                 // that predates the check, or a misrouted frame, must not make
                 // this node adopt a log it does not host.
                 if self.logs.contains_key(&log_id) {
-                    self.adopt_state(&log_id, &from, snapshot, log);
+                    let frame = TransferFrame {
+                        statement,
+                        signature,
+                        snapshot_bytes,
+                        payload: log,
+                    };
+                    self.receive_state(&log_id, &from, frame);
                 } else {
                     self.frames_not_hosted += 1;
                     self.note_not_hosted(&log_id);
@@ -2798,10 +3203,16 @@ where
                         .map(|(id, _)| id.clone())
                         .collect()
                 };
+                //
+                // Not on a governed node, whose request ends only by adoption
+                // or by its retry timer (DT.20, note 28 section 3.3): this
+                // frame is unauthenticated, and any forwarder could send it to
+                // cancel a join.
+                let governed = self.plane.is_some();
                 for log_id in &waiting {
                     if let Some(log) = self.logs.get_mut(log_id) {
-                        if log.transfer.donor.as_deref() == Some(from.as_str()) {
-                            log.transfer.donor = None;
+                        if !governed && log.transfer.donor.as_deref() == Some(from.as_str()) {
+                            log.transfer.retire();
                         }
                     }
                     self.request_delta_sync(log_id, &from);
@@ -3116,7 +3527,7 @@ where
             self.reconcile_discovered_peers();
 
             // --- Still nothing? Ask again. ---
-            self.retry_state_transfer();
+            self.poll_state_transfer();
 
             // --- A model may have brought its own metamodel by now, and
             //     either it is the one the log was bound under or the
@@ -3160,7 +3571,16 @@ where
     /// Stops by itself for each log: the moment anything is delivered —
     /// adopted, replayed or locally applied — `has_no_history` goes false and
     /// this becomes one comparison per loop iteration for that log.
-    fn retry_state_transfer(&mut self) {
+    ///
+    /// On a governed node (DT.20, note 28 section 3.3) rotation passes over
+    /// every peer that is not a writer at this node's current heads, each
+    /// request carries a fresh nonce, and the timer is the only thing that
+    /// retires one: its nonce is kept, so that a late answer to it is named
+    /// `stale_nonce`, until the next adoption.
+    ///
+    /// One pass of the state-transfer step the event loop runs, public so that
+    /// a harness can drive the lifecycle by hand.
+    pub fn poll_state_transfer(&mut self) {
         if self.import_log.is_none() {
             // This node cannot adopt. Nothing below is meaningful in that
             // state and it must not be carried into a later one.
@@ -3177,18 +3597,15 @@ where
                 continue;
             };
             if !log.has_no_history() {
-                // This log no longer needs a transfer.
-                log.transfer = TransferState::default();
+                // This log no longer needs a transfer. Its round is over; the
+                // nonces stay as they are, since only adoption consumes a
+                // request and the last consumed nonce is kept for as long as
+                // the log is hosted.
+                log.transfer.donors_tried.clear();
                 continue;
             }
-            let peers = peers.get_or_insert_with(|| {
-                self.transport
-                    .peers()
-                    .into_iter()
-                    .filter(|p| p.status == crate::transport::PeerStatus::Connected)
-                    .map(|p| p.id)
-                    .collect()
-            });
+            let peers = peers
+                .get_or_insert_with(|| Self::transfer_donors(&self.transport, self.plane.as_ref()));
             if peers.is_empty() {
                 return;
             }
@@ -3205,7 +3622,7 @@ where
                 }
                 // It is not coming. `donors_tried` already holds this peer,
                 // so the next choice below is somebody else.
-                transfer.donor = None;
+                transfer.retire();
             }
 
             let next = match peers
@@ -3226,11 +3643,77 @@ where
                 }
             };
 
+            let Some(nonce) = fresh_nonce() else {
+                eprintln!(
+                    "[{}] no fresh nonce for a state request for log {}; not asking",
+                    self.replica_id, log_id
+                );
+                continue;
+            };
             transfer.donors_tried.push(next.clone());
-            transfer.donor = Some(next.clone());
-            transfer.last_request = Some(now);
-            self.request_state_transfer(&log_id, &next);
+            transfer.ask(next.clone(), nonce, now);
+            self.request_state_transfer(&log_id, &next, nonce);
         }
+    }
+
+    /// The connected peers a log with no history may ask, in the transport's
+    /// order: every one on an ungoverned node, and on a governed node only the
+    /// writers at its current heads (note 28 section 3.2), so a stranger is
+    /// never asked.
+    fn transfer_donors(transport: &T, plane: Option<&SharedPlane>) -> Vec<PeerId> {
+        transport
+            .peers()
+            .into_iter()
+            .filter(|p| p.status == crate::transport::PeerStatus::Connected)
+            .map(|p| p.id)
+            .filter(|id| plane.is_none_or(|plane| plane.read().admits_principal(id)))
+            .collect()
+    }
+
+    /// Ask `peer` for `log_id` now, with a fresh nonce, making it the asked
+    /// donor; a request outstanding for the log is retired as the retry timer
+    /// would retire it. The harness's stand-in for the timer (DT.20), which
+    /// asks whomever it is told to.
+    pub fn request_state_from(&mut self, log_id: &LogId, peer: &PeerId) {
+        let Some(nonce) = fresh_nonce() else {
+            eprintln!(
+                "[{}] no fresh nonce for a state request for log {}; not asking",
+                self.replica_id, log_id
+            );
+            return;
+        };
+        let Some(log) = self.logs.get_mut(log_id) else {
+            return;
+        };
+        let transfer = &mut log.transfer;
+        if transfer.donor.is_some() {
+            transfer.retire();
+        }
+        if !transfer.donors_tried.contains(peer) {
+            transfer.donors_tried.push(peer.clone());
+        }
+        transfer.ask(peer.clone(), nonce, Instant::now());
+        self.request_state_transfer(log_id, peer, nonce);
+    }
+
+    /// The asked donor and the nonce of the state request outstanding for
+    /// `log_id`; `None` when there is none or the log is not hosted.
+    pub fn outstanding_state_request(&self, log_id: &LogId) -> Option<(PeerId, [u8; 32])> {
+        self.logs.get(log_id)?.transfer.outstanding()
+    }
+
+    /// The state transfers `log_id` refused, by reason, spelled as note 28
+    /// section 3.6 spells them; empty for a log this node does not host.
+    pub fn transfer_refusals(&self, log_id: &LogId) -> BTreeMap<String, u64> {
+        self.logs
+            .get(log_id)
+            .map(|log| {
+                log.transfer_refused
+                    .iter()
+                    .map(|(reason, count)| ((*reason).to_owned(), *count))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Fold the newest bootnode roster into the transport's address book and
@@ -3622,6 +4105,16 @@ where
         self.export_log = Some(L::export_log);
         self.import_log = Some(L::import_log);
     }
+
+    /// Install the application's header hook beside its import function
+    /// (DT.20, note 28 section 3.6 step 9). A governed joiner hands it the
+    /// detached log a transfer imported and compares what it reads with the
+    /// request and the donor's statement; a governed donor names the rules
+    /// digest it reads from its own log. Without it a governed joiner refuses
+    /// every transfer rather than skip the check.
+    pub fn enable_transfer_header(&mut self, hook: TransferHeaderFn<L>) {
+        self.transfer_header_fn = Some(hook);
+    }
 }
 
 #[cfg(test)]
@@ -3974,6 +4467,7 @@ mod tests {
             TransportMessage::StateRequest {
                 id: "b".to_string(),
                 log_id: theirs.clone(),
+                nonce: [0; 32],
             },
         );
 
@@ -4165,6 +4659,7 @@ mod tests {
             TransportMessage::StateRequest {
                 id: "joiner".to_string(),
                 log_id: third.clone(),
+                nonce: [0; 32],
             },
         );
 
@@ -4359,6 +4854,7 @@ mod tests {
             TransportMessage::StateRequest {
                 id: "joiner".to_string(),
                 log_id: model_id.clone(),
+                nonce: [0; 32],
             },
         );
         let (to, response) = creator
@@ -4556,10 +5052,13 @@ mod tests {
             TransportMessage::StateRequest {
                 id: "reader".to_string(),
                 log_id: uml(),
+                nonce: [0; 32],
             },
             TransportMessage::StateResponse {
-                snapshot: writer.snapshot(),
-                log: LogPayload::Plain(serde_json::Value::Null),
+                statement: None,
+                signature: None,
+                snapshot_bytes: serde_json::to_string(&writer.snapshot()).expect("a snapshot"),
+                log: LogPayload::Plain("null".to_string()),
                 log_id: uml(),
             },
         ]
@@ -4602,6 +5101,7 @@ mod tests {
             TransportMessage::StateRequest {
                 id: "n".to_string(),
                 log_id: bt(),
+                nonce: [0; 32],
             },
         );
         let (_, response) = donor

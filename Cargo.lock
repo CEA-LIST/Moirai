@@ -1707,6 +1707,7 @@ dependencies = [
  "bollard",
  "deepsize",
  "flate2",
+ "getrandom 0.3.4",
  "moirai-crdt",
  "moirai-governance",
  "moirai-protocol",

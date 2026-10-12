@@ -43,6 +43,16 @@ flate2 = { version = "1.0", default-features = false, features = ["rust_backend"
 # Already in the tree via `reqwest`; named here because this crate now uses it
 # directly. Deflate output is binary and a `TransportMessage` is a line of JSON.
 base64 = "0.22"
+# DT.20, a state transfer's statement (note 28 section 3.4): the donor binds
+# the SHA-256 of the exact snapshot and log bytes it sends, and a joiner checks
+# them before parsing either. Already in the tree through `moirai-governance`,
+# at the same version, for the same hash.
+sha2 = "0.10"
+# DT.20, a state request's nonce: 32 bytes from the operating system's random
+# source (note 28 section 3.3). Already in the tree at this version through
+# `moirai-governance`'s crypto build; named here because the lite build needs
+# fresh nonces too, and a nonce seeded from a clock is not one.
+getrandom = "0.3"
 # The size of what a node holds per hosted log, for the model plane's M-E2
 # measurement (`experiments/mp2-dispatch-cost/` in the vault) and nothing else:
 # optional, so
