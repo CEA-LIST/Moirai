@@ -479,10 +479,26 @@ pub(crate) fn key_bytes_of(id: &str) -> Option<[u8; 32]> {
     }
     let mut out = [0u8; 32];
     for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
-        let pair = std::str::from_utf8(pair).ok()?;
-        *byte = u8::from_str_radix(pair, 16).ok()?;
+        *byte = hex_pair(pair)?;
     }
     Some(out)
+}
+
+/// One byte from two lowercase hexadecimal digits, the one spelling a display
+/// id and the transfer frames use. Spelled out rather than left to
+/// `u8::from_str_radix`, which also takes uppercase and a leading `+`, as
+/// `PublicKey::from_display_id` does (that one is crypto-only and checks the
+/// key, so it is not reused here).
+fn hex_pair(pair: &[u8]) -> Option<u8> {
+    const fn nibble(digit: u8) -> Option<u8> {
+        match digit {
+            b'0'..=b'9' => Some(digit - b'0'),
+            b'a'..=b'f' => Some(digit - b'a' + 10),
+            _ => None,
+        }
+    }
+    let [high, low] = pair else { return None };
+    Some((nibble(*high)? << 4) | nibble(*low)?)
 }
 
 /// A fresh request nonce: 32 bytes from the operating system's random source
@@ -517,7 +533,7 @@ pub(crate) mod hex_wire {
         }
         text.as_bytes()
             .chunks_exact(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .map(super::hex_pair)
             .collect()
     }
 
