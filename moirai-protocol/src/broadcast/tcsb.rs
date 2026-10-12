@@ -261,6 +261,15 @@ pub struct StateSnapshot<O> {
     /// Without them a joiner would be caught up to the last stable point rather
     /// than to now.
     suffix: Vec<Event<O>>,
+    /// Which of the donor's rows are in its stability denominator,
+    /// positionally against `resolver`, as at `eab1c73` (DT.20).
+    ///
+    /// It travels so that a joiner can check it before installing anything
+    /// (note 28 section 3.6, step 11): an entry the list does not reach reads
+    /// as counted, exactly as [`MatrixClock::is_admitted`] reads a short mask.
+    /// [`IsTcsb::adopt`] does not install it: every adopted row takes its
+    /// denominator from the joiner's own plane (DT.12b, P-JOINER).
+    admitted: Vec<bool>,
 }
 
 /// [`StateSnapshot`] on the wire. Generic in the suffix element so that one
@@ -278,6 +287,10 @@ struct SnapshotWire<E> {
     matrix_clock: Vec<Vec<Seq>>,
     last_stable_version: Vec<Seq>,
     suffix: Vec<E>,
+    /// One flag per member, in the same index order as `matrix_clock`. See
+    /// [`StateSnapshot::admitted`]. Absent reads as empty, every row counted.
+    #[serde(default)]
+    admitted: Vec<bool>,
 }
 
 /// One suffix [`Event`] with its two resolvers taken out. `Op` is `&O` on the
@@ -375,6 +388,7 @@ where
             matrix_clock,
             last_stable_version: flatten_version(&self.last_stable_version),
             suffix,
+            admitted: self.admitted.clone(),
         }
         .serialize(serializer)
     }
@@ -391,6 +405,14 @@ where
     {
         let wire = SnapshotWire::<EventWire<O>>::deserialize(deserializer)?;
         let resolver = wire.resolver;
+        // Every field below is read against the snapshot's own origin row, so
+        // an origin the resolver does not reach is not a snapshot (DT.20: a
+        // transfer is parsed before anything else is checked against it).
+        if wire.origin_idx.0 >= resolver.len() {
+            return Err(serde::de::Error::custom(
+                "the snapshot's origin is outside its member list",
+            ));
+        }
 
         let mut matrix_clock = MatrixClock::new(wire.origin_idx, resolver.clone());
         // `set_by_idx` indexes a row vector sized from the resolver, so a
@@ -428,6 +450,7 @@ where
             matrix_clock,
             last_stable_version,
             suffix,
+            admitted: wire.admitted,
         })
     }
 }
@@ -448,6 +471,13 @@ impl<O> StateSnapshot<O> {
 
     pub fn suffix(&self) -> &[Event<O>] {
         &self.suffix
+    }
+
+    /// The donor's admitted mask, positionally against
+    /// [`StateSnapshot::resolver`]; an entry it does not reach reads as
+    /// counted.
+    pub fn admitted(&self) -> &[bool] {
+        &self.admitted
     }
 
     /// Id of the replica this snapshot was taken on.
@@ -1113,22 +1143,34 @@ where
             .cloned()
             .collect();
 
+        let resolver = self.matrix_clock.resolver().clone();
+        // The donor's own mask, read through `is_admitted` for every member
+        // the snapshot names, so a row the mask does not reach travels as the
+        // counted row it is read as here (DT.20, as at `eab1c73`).
+        let admitted = (0..resolver.len())
+            .map(|i| self.matrix_clock.is_admitted(ReplicaIdx(i)))
+            .collect();
         StateSnapshot {
-            resolver: self.matrix_clock.resolver().clone(),
+            resolver,
             matrix_clock: self.matrix_clock.clone(),
             last_stable_version: self.last_stable_version.clone(),
             suffix,
+            admitted,
         }
     }
 
     #[cfg(feature = "serde")]
     fn adopt(&mut self, snapshot: StateSnapshot<O>) {
         self.follow_shared_interner();
+        // The donor's mask is not installed: every row is seated from this
+        // replica's own plane below (DT.12b, P-JOINER; note 28 section 3.6,
+        // step 14). The node checked it against that plane before adopting.
         let StateSnapshot {
             resolver,
             matrix_clock,
             last_stable_version,
             suffix,
+            admitted: _,
         } = snapshot;
 
         let local_id = self
