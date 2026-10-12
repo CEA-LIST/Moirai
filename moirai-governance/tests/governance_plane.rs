@@ -47,6 +47,18 @@
 //!   accessors `held()` and `held_len()`, `MatrixClock::min_over`, and
 //!   `Replica::adopt` returning `Result<(), AdoptRefused>`.
 //!
+//! # Amended by DT.18 (vault `spec/items/DT.18.md`, section "Amendment")
+//!
+//! - P-O8, two assertions Cam's decision O8 supersedes (vault `6eb91a3`; note
+//!   28 section 2.5; note 30 section 7): a permanently refuted model signature
+//!   is refused before it occupies a hold slot. `a_gref_rewritten_in_flight_is_refused`
+//!   asserted `held == 1` ("and it was kept, not dropped") and
+//!   `a_signature_under_another_principals_id_is_refused` asserted `held == 1`
+//!   for a frame whose signature is refuted; both now assert `held == 0`. The
+//!   non-delivery assertions and the controls are unchanged; keeping a correctly
+//!   signed operation the gate cannot admit yet is still asserted elsewhere in
+//!   this file (gm1, gm2, the refused-transfer test) and by DT.12a and DT.12b.
+//!
 //! # What the gate is, restated so a reader can check the tests against it
 //!
 //! A model operation carries a *gref*: the list of governance heads its writer
@@ -2668,7 +2680,14 @@ fn a_gref_rewritten_in_flight_is_refused() {
         "a frame whose gref a relay rewrote was delivered, so the gate's own \
          input is chosen by whoever passes the frame on"
     );
-    assert_eq!(receiver.stability().held, 1, "and it was kept, not dropped");
+    // P-O8 (DT.18): `eab1c73` asserted `held == 1`, "and it was kept, not
+    // dropped". The rewritten frame's signature is refuted, and a refuted copy
+    // is refused before it occupies a hold slot (Cam's O8).
+    assert_eq!(
+        receiver.stability().held,
+        0,
+        "a frame whose signature is refuted was kept in the hold"
+    );
 
     // The control: the same operation, untouched, is delivered. Without this the
     // refusal above could be a session that never worked.
@@ -2739,7 +2758,14 @@ fn a_signature_under_another_principals_id_is_refused() {
         "a replica signing with its own key under an approved member's id was \
          delivered"
     );
-    assert_eq!(receiver.stability().held, 1);
+    // P-O8 (DT.18): `eab1c73` asserted `held == 1`. The impostor's signature
+    // is refuted, and a refuted copy is refused before it occupies a hold
+    // slot (Cam's O8).
+    assert_eq!(
+        receiver.stability().held,
+        0,
+        "an impostor's refuted frame was kept in the hold"
+    );
 }
 
 /// The same frame with one field replaced, as a peer on the path would produce

@@ -1,0 +1,9 @@
+tests/dt18_destination.rs::dt18_n1_event_path_then_n7 ok
+tests/dt18_destination.rs::dt18_n2_batch_frame_with_one_readdressed_member ok
+tests/dt18_destination.rs::dt18_n3_sync_answer_with_another_logs_events ok
+tests/dt18_destination.rs::dt18_n4_transfer_with_another_logs_event_in_its_suffix ok
+tests/dt18_destination.rs::dt18_n5_n6_old_and_foreign_domain_signatures ok
+tests/dt18_destination.rs::dt18_n7b_inverse_arrival_order ok
+tests/dt18_destination.rs::dt18_n7c_batch_variant ok
+tests/dt18_destination.rs::dt18_u_ungoverned_transfer_unchanged ok
+tests/dt18_refuted_counter.rs::dt18_refuted_counter_by_path ok
