@@ -1380,6 +1380,18 @@ impl<O> Tcsb<O>
 where
     O: Debug + Clone,
 {
+    /// How many operations the admission gate is holding in this log, per
+    /// origin, by the origin's id in ascending order; origins holding none
+    /// are left out. What a governed node's governance view reports as
+    /// `held` (DT.21; note 28 section 4.4).
+    pub fn held_by_origin(&self) -> Vec<(ReplicaIdOwned, usize)> {
+        let mut counts: BTreeMap<ReplicaIdOwned, usize> = BTreeMap::new();
+        for event in self.held.values().flat_map(BTreeMap::values) {
+            *counts.entry(event.id().origin_id().to_owned()).or_default() += 1;
+        }
+        counts.into_iter().collect()
+    }
+
     /// Bring this log's clock in line with the shared member table before
     /// touching either.
     ///

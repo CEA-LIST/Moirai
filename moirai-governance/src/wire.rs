@@ -100,46 +100,91 @@ impl Serialize for SignedGovOp {
 
 impl<'de> Deserialize<'de> for SignedGovOp {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = SignedGovOpWire::deserialize(deserializer)?;
-        if wire.predecessors.len() > MAX_PREDECESSORS {
-            return Err(D::Error::custom(format!(
+        SignedGovOpWire::deserialize(deserializer)?
+            .check()
+            .map_err(D::Error::custom)
+    }
+}
+
+/// Why a value offered as a signed governance operation is not one: the
+/// first step of the governance door (note 28 section 4.3), which answers a
+/// signature that does not check apart from a value of the wrong shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unreadable {
+    /// The shape is right and the signature is not the author's over these
+    /// contents, or is not a signature at all.
+    BadSignature,
+    /// Not the shape of a signed governance operation, with the reason.
+    Malformed(String),
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadSignature => f.write_str(
+                "the signature does not verify under the key the operation names as its author",
+            ),
+            Self::Malformed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// Decode one submitted value through the same checked door a frame takes,
+/// keeping a bad signature apart from a malformed value.
+pub fn decode_submitted(value: serde_json::Value) -> Result<SignedGovOp, Unreadable> {
+    serde_json::from_value::<SignedGovOpWire>(value)
+        .map_err(|e| Unreadable::Malformed(e.to_string()))?
+        .check()
+}
+
+impl SignedGovOpWire {
+    /// The checked value: the bound on predecessors, then the signature
+    /// through [`SignedGovOp::from_parts`] (the lite build: the shape alone).
+    fn check(self) -> Result<SignedGovOp, Unreadable> {
+        if self.predecessors.len() > MAX_PREDECESSORS {
+            return Err(Unreadable::Malformed(format!(
                 "a governance operation names at most {MAX_PREDECESSORS} predecessors, got {}",
-                wire.predecessors.len()
+                self.predecessors.len()
             )));
         }
         #[cfg(feature = "crypto")]
         {
-            let signature = STANDARD.decode(&wire.signature).map_err(D::Error::custom)?;
-            let signature: [u8; SIGNATURE_LEN] = signature.try_into().map_err(|v: Vec<u8>| {
-                D::Error::custom(format!(
-                    "expected {SIGNATURE_LEN} signature bytes, got {}",
-                    v.len()
-                ))
-            })?;
+            let signature = STANDARD
+                .decode(&self.signature)
+                .map_err(|_| Unreadable::BadSignature)?;
+            let signature: [u8; SIGNATURE_LEN] =
+                signature.try_into().map_err(|_| Unreadable::BadSignature)?;
             // The one door. `from_parts` rebuilds the preimage, recomputes the
             // hash and checks the signature, so a value of this type still means
             // what its own documentation says it means.
-            Self::from_parts(
-                wire.op,
-                wire.predecessors,
-                wire.author,
+            SignedGovOp::from_parts(
+                self.op,
+                self.predecessors,
+                self.author,
                 Signature::from_bytes(&signature),
             )
-            .map_err(D::Error::custom)
+            .map_err(|e| match e {
+                crate::error::GovernanceError::InvalidSignature { .. } => Unreadable::BadSignature,
+                other => Unreadable::Malformed(other.to_string()),
+            })
         }
         #[cfg(not(feature = "crypto"))]
         {
-            if wire.refused_signature.is_some() {
-                return Err(D::Error::custom(
-                    "a signed governance frame reached a lite node, which cannot                      check it; the two builds do not share a session",
+            if self.refused_signature.is_some() {
+                return Err(Unreadable::Malformed(
+                    "a signed governance frame reached a lite node, which cannot \
+                     check it; the two builds do not share a session"
+                        .to_owned(),
                 ));
             }
             // The lite door: shape checks only. The hash is recomputed, the
             // authorship is a claim — the design's stated first limit.
-            Ok(Self::from_parts_unsigned(
-                wire.op,
-                wire.predecessors,
-                wire.author,
+            Ok(SignedGovOp::from_parts_unsigned(
+                self.op,
+                self.predecessors,
+                self.author,
             ))
         }
     }

@@ -212,6 +212,34 @@ impl Pending {
     /// predecessor is commonly named by several parked operations, and a fetch
     /// request that asked for it once per namer would be a request whose size is
     /// a function of the buffer rather than of the boundary.
+    /// What one parked operation waits for, or `None` when it is not parked:
+    /// every hash reachable from it through its predecessors, directly or
+    /// through other parked operations, that neither `dag` nor this buffer
+    /// holds (DT.21, the door's `missing`).
+    pub(crate) fn missing_of(&self, hash: &Hash, dag: &GovDag) -> Option<Vec<Hash>> {
+        self.0.get(hash)?;
+        let mut seen: BTreeSet<Hash> = BTreeSet::new();
+        let mut missing: BTreeSet<Hash> = BTreeSet::new();
+        let mut stack = vec![*hash];
+        while let Some(next) = stack.pop() {
+            if !seen.insert(next) {
+                continue;
+            }
+            match self.0.get(&next) {
+                Some(op) => stack.extend(
+                    op.predecessors()
+                        .iter()
+                        .filter(|pred| !dag.contains(pred))
+                        .copied(),
+                ),
+                None => {
+                    missing.insert(next);
+                }
+            }
+        }
+        Some(missing.into_iter().collect())
+    }
+
     pub(crate) fn missing(&self, dag: &GovDag) -> Vec<Hash> {
         let boundary: BTreeSet<Hash> = self
             .0

@@ -340,12 +340,27 @@ impl GovPlane {
     /// nobody will send twice.
     pub fn apply(&mut self, op: SignedGovOp) -> Result<Hash, GovernanceError> {
         let hash = *op.hash();
+        self.place(op)?;
+        Ok(hash)
+    }
+
+    /// [`GovPlane::apply`], answering with every hash the call placed: the
+    /// operation itself when it was new, then each parked operation it
+    /// unblocked, in the order the buffer released them (DT.21, the door's
+    /// `also_placed`). Empty for a redelivery that unblocked nothing.
+    pub fn place(&mut self, op: SignedGovOp) -> Result<Vec<Hash>, GovernanceError> {
+        let hash = *op.hash();
         let moved = self.absorb(op)?;
-        let settled = !self.settle_pending().is_empty();
-        if moved || settled {
+        let settled = self.settle_pending();
+        if moved || !settled.is_empty() {
             self.refold();
         }
-        Ok(hash)
+        let mut placed = Vec::with_capacity(settled.len() + 1);
+        if moved {
+            placed.push(hash);
+        }
+        placed.extend(settled);
+        Ok(placed)
     }
 
     /// Take a peer's governance operations in whatever order they arrived.
@@ -415,6 +430,46 @@ impl GovPlane {
     /// answered, which is a transport question rather than a governance one.
     pub fn pending(&self) -> usize {
         self.pending.len()
+    }
+
+    /// What a parked operation waits for, or `None` when `hash` is not parked
+    /// here: the hashes reachable from it, through its predecessors and any
+    /// parked ones between, that this replica holds nowhere.
+    pub fn parked_missing(&self, hash: &Hash) -> Option<Vec<Hash>> {
+        self.pending.missing_of(hash, &self.dag)
+    }
+
+    /// Everything the parked operations wait for, as a whole: the boundary
+    /// [`Merged::missing`] names after a merge.
+    pub fn pending_missing(&self) -> Vec<Hash> {
+        self.pending.missing(&self.dag)
+    }
+
+    /// Whether a `Revoke` or a `Succeed` naming `id` as the principal it
+    /// withdraws has been applied here, whatever its authority (note 28
+    /// section 4.3, the `withdrawn` state of a principal).
+    pub fn was_withdrawn(&self, id: &str) -> bool {
+        self.revocations.contains_key(id)
+    }
+
+    /// The display form of every principal a `Revoke` or a `Succeed` applied
+    /// here names as withdrawn, in display order.
+    pub fn withdrawals_applied(&self) -> impl Iterator<Item = &str> {
+        self.revocations.keys().map(String::as_str)
+    }
+
+    /// Whether `op`'s author held the role its kind needs at the operation's
+    /// own predecessors, by the rule the fold counts votes with: an Admin for
+    /// `Approve`, `Revoke`, `Succeed` and `PolicyChange`, an Admin or a Member
+    /// for `Invite` (note 28 section 4.3). A genesis needs no authority and
+    /// answers `false`; the caller names it the root. An error when a
+    /// predecessor is not in this replica's log.
+    pub fn authorizes(&self, op: &SignedGovOp) -> Result<bool, GovernanceError> {
+        let at_issue = self.dag.fold(op.predecessors())?;
+        Ok(crate::fold::may_issue(
+            op.op(),
+            at_issue.role_of(op.author()),
+        ))
     }
 
     /// Insert one operation and account for it, reporting whether it was new.
