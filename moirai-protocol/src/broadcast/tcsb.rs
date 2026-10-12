@@ -113,7 +113,12 @@ pub enum IssueWitness {
 /// hold silently and install, from the donor, exactly the operations the local
 /// gate had refused.
 ///
-/// A struct rather than a bare `()` because the two numbers are what a caller
+/// A transfer is also refused, whoever the joiner is, when its suffix carries
+/// an operation whose signature is refuted as an operation of the joiner's log
+/// (DT.18, note 28 section 2.3): one such event refuses the whole transfer,
+/// because installing the rest would serve a suffix with a gap.
+///
+/// A struct rather than a bare `()` because the numbers are what a caller
 /// puts in the line explaining why a joiner fell back to a delta sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdoptRefused {
@@ -121,10 +126,20 @@ pub struct AdoptRefused {
     pub delivered: usize,
     /// Operations this replica's admission gate is holding.
     pub held: usize,
+    /// Suffix operations whose signature is refuted under this log's id.
+    pub refuted: usize,
 }
 
 impl std::fmt::Display for AdoptRefused {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        if self.refuted > 0 {
+            return write!(
+                f,
+                "the transfer's suffix carries {} operations whose signatures are \
+                 refuted for this log; nothing was installed",
+                self.refuted
+            );
+        }
         write!(
             f,
             "a replica with {} delivered and {} held operations is not a fresh \
@@ -456,6 +471,15 @@ pub trait IsTcsb<O> {
     /// logs were pointed at each other, which is a configuration mistake that
     /// otherwise shows up only as state that never converges.
     fn foreign_log_refusals(&self) -> u64;
+    /// How many operations this log refused because their model signature is
+    /// refuted under its own log id, on the event and batch paths (a sync
+    /// answer arrives as a batch). Never incremented by a genuine operation.
+    ///
+    /// A refuted operation is refused on arrival, before the inbox, the hold,
+    /// the outbox and the gate (DT.18, Cam's O8): no governance arrival makes
+    /// its signature verify, so holding it would only stall the operations
+    /// behind it.
+    fn refuted_refusals(&self) -> u64;
     /// Receive a message containing a single event from another replica.
     fn receive(&mut self, message: EventMessage<O>);
     /// Receive a message containing a batch of events from another replica.
@@ -542,6 +566,12 @@ pub trait IsTcsb<O> {
     /// [`Replica::adopt`]: crate::replica::Replica::adopt
     #[cfg(feature = "serde")]
     fn adopt(&mut self, snapshot: StateSnapshot<O>);
+    /// How many of `snapshot`'s suffix events carry a signature refuted as an
+    /// operation of this log, checked against this log's own id and before
+    /// anything is installed (DT.18, note 28 section 2.3). An unsigned event is
+    /// not refuted, so an ungoverned transfer answers zero.
+    #[cfg(feature = "serde")]
+    fn refuted_in_suffix(&self, snapshot: &StateSnapshot<O>) -> usize;
     /// Return the replica IDs of all members in the system
     fn members(&self) -> Vec<ReplicaIdOwned>;
     /// Return the number of members in the system.
@@ -587,6 +617,9 @@ pub struct Tcsb<O> {
     /// Messages refused because they belong to another log. See
     /// [`IsTcsb::foreign_log_refusals`].
     foreign_log_refusals: u64,
+    /// Operations refused because their signature is refuted under this log's
+    /// id. See [`IsTcsb::refuted_refusals`].
+    refuted_refusals: u64,
     /// The governance plane's answer about one operation, or the default that
     /// has no governance plane behind it and admits everything (ported from
     /// `eab1c73`).
@@ -684,6 +717,7 @@ where
             replica_idx,
             log_id,
             foreign_log_refusals: 0,
+            refuted_refusals: 0,
             // Always-admit and sign-nothing until a plane and a key are
             // installed: the delivery path then takes the branch it took
             // before the gate existed.
@@ -707,6 +741,10 @@ where
         self.foreign_log_refusals
     }
 
+    fn refuted_refusals(&self) -> u64 {
+        self.refuted_refusals
+    }
+
     fn receive(&mut self, message: EventMessage<O>) {
         // Before anything is internalized. Internalizing an event is not
         // read-only — it interns the sender's id and widens the matrix clock —
@@ -716,12 +754,16 @@ where
         if self.refuse_foreign(&message) {
             return;
         }
-        self.follow_shared_interner();
         // Attested before internalizing (as at `eab1c73`): the signature covers
         // the writer's bytes, not this replica's translation of them. Against
         // this log's own id, never the envelope's (note 28 section 2.2), so an
-        // operation re-addressed to a sibling log is refuted here.
+        // operation re-addressed to a sibling log is refuted here, and refused
+        // before it touches anything (DT.18, O8).
         let attestation = self.authenticator.attest_for(&self.log_id, message.event());
+        if self.refuse_refuted(attestation.authorship) {
+            return;
+        }
+        self.follow_shared_interner();
         let event = self
             .internalize_event(message)
             .with_authorship(attestation.authorship)
@@ -748,6 +790,11 @@ where
             .attest_batch_for(&self.log_id, message.batch().events());
         let batch = self.internalize_batch(message);
         for (event, attestation) in batch.into_events().into_iter().zip(attested) {
+            // One refuted member refuses that member alone (note 28 section
+            // 2.3); the genuine ones beside it go on.
+            if self.refuse_refuted(attestation.authorship) {
+                continue;
+            }
             let event = event
                 .with_authorship(attestation.authorship)
                 .with_digest(attestation.digest);
@@ -1230,6 +1277,18 @@ where
         self.materialize_pending();
     }
 
+    #[cfg(feature = "serde")]
+    fn refuted_in_suffix(&self, snapshot: &StateSnapshot<O>) -> usize {
+        // Every event, in the donor's index space and with the writer's own
+        // bytes, against this log's id: a suffix entry signed for a sibling log
+        // is refuted here wherever it sits in the suffix.
+        self.authenticator
+            .attest_batch_for(&self.log_id, snapshot.suffix())
+            .iter()
+            .filter(|attestation| attestation.authorship.is_refuted())
+            .count()
+    }
+
     fn members(&self) -> Vec<ReplicaIdOwned> {
         self.matrix_clock.resolver().into_vec()
     }
@@ -1342,6 +1401,23 @@ where
             self.log_id,
             message.log_id()
         );
+        true
+    }
+
+    /// `true` when an arriving operation's signature is refuted under this
+    /// log's id, in which case it has been counted and the caller must drop
+    /// it (DT.18, Cam's O8; note 30 section 7).
+    ///
+    /// A function of the operation and its signature alone, asked before the
+    /// inbox, the hold, the outbox and the gate's `witness`: a refuted
+    /// signature is not lag, so it takes no hold slot and stalls nothing
+    /// behind it. Only `Refuted` is refused here; an unsigned operation, and a
+    /// correctly signed one the gate cannot admit yet, take the gate's path.
+    fn refuse_refuted(&mut self, authorship: Authorship) -> bool {
+        if !authorship.is_refuted() {
+            return false;
+        }
+        self.refuted_refusals = self.refuted_refusals.saturating_add(1);
         true
     }
 

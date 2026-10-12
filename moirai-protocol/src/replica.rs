@@ -333,6 +333,12 @@ where
         self.tcsb.foreign_log_refusals()
     }
 
+    /// Operations refused because their model signature is refuted under this
+    /// log's id. See [`IsTcsb::refuted_refusals`].
+    pub fn refuted_refusals(&self) -> u64 {
+        self.tcsb.refuted_refusals()
+    }
+
     /// The CRDT log itself, so that a donor can serialize it for a joiner.
     ///
     /// Not the *value*: `query` renders the state for reading, which cannot be
@@ -365,13 +371,19 @@ where
     /// refused with nothing changed. Read "no history" as "nothing delivered"
     /// alone and a replica holding a whole partition's work would discard its
     /// hold and install, from the donor, exactly what its gate refused.
+    ///
+    /// A transfer whose suffix carries an operation refuted under this log's
+    /// id is refused too, with nothing changed (DT.18, note 28 section 2.3):
+    /// every suffix event is checked before anything is installed.
     #[cfg(feature = "serde")]
     pub fn adopt(&mut self, snapshot: StateSnapshot<L::Op>, state: L) -> Result<(), AdoptRefused> {
         let stability = self.tcsb.stability();
-        if stability.delivered > 0 || stability.held > 0 {
+        let refuted = self.tcsb.refuted_in_suffix(&snapshot);
+        if stability.delivered > 0 || stability.held > 0 || refuted > 0 {
             return Err(AdoptRefused {
                 delivered: stability.delivered,
                 held: stability.held,
+                refuted,
             });
         }
         self.tcsb.adopt(snapshot);
