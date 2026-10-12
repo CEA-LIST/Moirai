@@ -140,6 +140,34 @@
 //! applied, or counted in `unresolved`, which is the log's business and not
 //! this file's.
 //!
+//! # Governance
+//!
+//! Set `GOV_GENESIS` to run this replica under a governance plane (ported from
+//! the generated `network_node` at Arachne `97b841a`). Unset or empty, the
+//! replica is ungoverned exactly as before, and the governance routes answer
+//! 501.
+//!
+//! - `GOV_GENESIS`     — the session's genesis, one signed operation in the
+//!   governance wire shape; its presence is the whole of the switch
+//! - `GOV_OPS`         — a JSON array of signed operations, applied at start in
+//!   any order (merged, so one that names a later one's predecessor is parked
+//!   until it arrives); the roster is pinned at the heads they leave
+//! - `MOIRAI_GOV_SEED` — the phrase this replica's key is derived from
+//!   (`ReplicaKeypair::from_phrase`); unset, a fresh key is drawn. For rigs and
+//!   tests, which must name a principal before it exists; the phrase decides
+//!   the private key outright, so it is never a deployment's secret
+//!
+//! A governed replica's id is its key's principal (64 lowercase hex), and
+//! `REPLICA_ID` is then only a display name: peers name it by its principal in
+//! `PEERS`, and its ports report carries the principal. Its default log starts
+//! with itself alone as a bootstrap member: every remote writer signs (note 28
+//! section 4.1). A configured governance that cannot be opened stops the
+//! process rather than leaving it ungoverned.
+//!
+//! - `POST /api/governance`           — submit signed governance operations
+//! - `GET  /api/governance`           — the read-only governance view
+//! - `GET  /api/governance/ops/<hash>` — one operation: present, parked or unknown
+//!
 //! # Log identity
 //!
 //! Every replica of a session must host the same default log, and `LOG_ID`
@@ -187,6 +215,7 @@ use moirai_network::HashMap;
 use moirai_network::dashboard::DashboardConfig;
 use moirai_network::discovery::DiscoveryConfig;
 use moirai_network::generic::{LogReplica, Node, ServedDescriptor};
+use moirai_network::governance::{GenesisCertificate, ReplicaKeypair, SharedPlane, SignedGovOp};
 use moirai_network::transport::TransportError;
 use moirai_protocol::log_id::LogId;
 use moirai_semantics::{from_descriptor, metamodel_digest};
@@ -305,6 +334,61 @@ fn install_ops(model_id: &LogId, descriptor: &ServedDescriptor) -> Vec<ModelOp> 
     }]
 }
 
+/// This process's governance: the one plane every hosted log reads, and the
+/// key this replica is.
+struct Governance {
+    plane: SharedPlane,
+    identity: ReplicaKeypair,
+}
+
+/// An environment variable set to something other than blanks: Compose passes
+/// an unset variable through as `FOO=""`, which must mean ungoverned.
+fn non_empty(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
+/// Open this process's governance from `GOV_GENESIS`, `GOV_OPS` and
+/// `MOIRAI_GOV_SEED`, or answer that it has none. `Err` is a configured
+/// governance that could not be opened: the caller stops rather than run
+/// ungoverned while its operator believes a gate is standing.
+fn governance_from_env() -> Result<Option<Governance>, String> {
+    let Some(certificate) = non_empty("GOV_GENESIS") else {
+        return Ok(None);
+    };
+    let genesis: SignedGovOp = serde_json::from_str(&certificate)
+        .map_err(|e| format!("GOV_GENESIS is not a signed governance operation: {e}"))?;
+    let genesis = GenesisCertificate::from_signed(genesis)
+        .map_err(|e| format!("GOV_GENESIS is not a genesis certificate: {e}"))?;
+    let plane = SharedPlane::from_genesis(genesis);
+    if let Some(ops) = non_empty("GOV_OPS") {
+        let ops: Vec<SignedGovOp> = serde_json::from_str(&ops)
+            .map_err(|e| format!("GOV_OPS is not a list of signed governance operations: {e}"))?;
+        let offered = ops.len();
+        let merged = plane.merge(ops);
+        if !merged.refused().is_empty() {
+            return Err(format!(
+                "GOV_OPS carries {} operation(s) this plane refuses outright: a roster \
+                 signed against another session, or a second root",
+                merged.refused().len()
+            ));
+        }
+        eprintln!(
+            "governance: {} of {offered} operation(s) applied, {} parked awaiting predecessors",
+            merged.applied().len(),
+            plane.pending()
+        );
+    }
+    // The roster this node starts from, pinned before it hosts any traffic.
+    let heads = plane.gref().heads().to_vec();
+    plane
+        .write()
+        .pin_roster(&heads)
+        .map_err(|e| format!("the configured roster cannot be pinned: {e}"))?;
+    let identity = ReplicaKeypair::from_env_or_generate()
+        .map_err(|e| format!("this replica has no signing identity: {e}"))?;
+    Ok(Some(Governance { plane, identity }))
+}
+
 /// How long a node told `PEERS_FILE` waits for the file to appear.
 const PEERS_FILE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -387,6 +471,19 @@ fn await_peers_file(path: &Path) -> Option<String> {
 
 fn main() {
     let replica_id = env::var("REPLICA_ID").unwrap_or_else(|_| "replica-a".to_string());
+    let governance = governance_from_env().unwrap_or_else(|why| {
+        eprintln!("[{replica_id}] {why}");
+        std::process::exit(1);
+    });
+    // Under a plane the id is the key's principal, and `REPLICA_ID` a name.
+    let replica_id = match &governance {
+        Some(governance) => {
+            let principal = governance.identity.public().display_id();
+            eprintln!("[{replica_id}] governed: this replica is principal {principal}");
+            principal
+        }
+        None => replica_id,
+    };
     let listen_port: u16 = env::var("LISTEN_PORT")
         .unwrap_or_else(|_| "9001".to_string())
         .parse()
@@ -467,6 +564,11 @@ fn main() {
         }
     }
 
+    // A governed log's only bootstrap member is this replica: every remote
+    // writer signs (note 28 section 4.1).
+    if governance.is_some() {
+        all_members.truncate(1);
+    }
     let member_refs: Vec<&str> = all_members.iter().map(|s| s.as_str()).collect();
 
     let mut node = Node::<ModelLog>::with_listener_and_log_id(
@@ -479,6 +581,12 @@ fn main() {
 
     node.enable_state_query();
     node.enable_state_transfer();
+
+    // Before the HTTP port and the first connect, so that no request and no
+    // frame is ever served ungoverned on a governed node.
+    if let Some(governance) = &governance {
+        node.subscribe_to_plane(governance.plane.clone(), Some(governance.identity.clone()));
+    }
 
     // Metamodel discovery, on the same terms as everything below: no readable
     // descriptor, no `/api/metamodel` — the endpoint answers 404 exactly as it
