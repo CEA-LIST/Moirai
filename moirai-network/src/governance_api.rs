@@ -272,8 +272,13 @@ fn effect(plane: &GovPlane, op: &SignedGovOp) -> Value {
             "successor": subject(plane, successor),
             "retiring": subject(plane, retiring),
         }),
-        #[cfg(feature = "crypto")]
-        GovOp::PolicyChange { .. } => {
+        // `PolicyChange`, the one kind left. Not named: it exists when the
+        // governance crate is built signed, which is not this crate's own
+        // `crypto` feature (a dev-dependency can turn it on underneath a
+        // lite build of this crate), and in the lite governance build this
+        // arm is unreachable.
+        #[allow(unreachable_patterns)]
+        _ => {
             let policy = plane.view().policy();
             json!({
                 "kind": "policy",
