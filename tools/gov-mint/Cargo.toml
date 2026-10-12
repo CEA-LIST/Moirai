@@ -1,0 +1,24 @@
+[package]
+name = "gov-mint"
+version = "0.1.0"
+edition = "2024"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Offline signer of governance operations: keygen, genesis, invite, approve, revoke, chain"
+
+[[bin]]
+name = "gov-mint"
+path = "src/main.rs"
+
+# Offline by construction (note 28 section 4.2): no networking crate may enter
+# this package's dependency closure, and `tests/dt21/oracle.sh` checks it with
+# `cargo tree`. The governance crate signs; nothing here opens a socket.
+[dependencies]
+moirai-governance = { path = "../../moirai-governance" }
+moirai-protocol = { path = "../../moirai-protocol", features = ["serde"] }
+serde_json = "1.0"
+# A fresh founder seed: 32 bytes from the operating system's random source,
+# the version `moirai-governance` already draws its keys with.
+getrandom = "0.3"

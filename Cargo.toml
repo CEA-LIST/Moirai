@@ -12,6 +12,11 @@ members = [
     "moirai-semantics",
     "moirai-interp",
     "moirai-dashboard",
+    # The operator's governance tools (DT.21; note 28 sections 4.2 and 4.5):
+    # the offline signer and the retrying submitter, one package each, so that
+    # the signer's dependency closure can be checked for networking crates.
+    "tools/gov-mint",
+    "tools/gov-submit",
 ]
 
 [workspace.package]

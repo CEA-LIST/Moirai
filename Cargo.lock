@@ -1025,6 +1025,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gov-mint"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "moirai-governance",
+ "moirai-protocol",
+ "serde_json",
+]
+
+[[package]]
+name = "gov-submit"
+version = "0.1.0"
+dependencies = [
+ "moirai-governance",
+ "serde_json",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
