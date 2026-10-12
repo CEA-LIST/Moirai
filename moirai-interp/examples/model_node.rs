@@ -583,6 +583,7 @@ fn main() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(5),
             ),
+            membership: node.membership_identity(),
         });
     }
 

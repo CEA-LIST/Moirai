@@ -41,6 +41,8 @@ use moirai_protocol::state::log::IsLog;
 
 use crate::composite::CompositeTransport;
 use crate::dashboard::{now_ms, DashboardConfig, DashboardSink, EventRecord, SnapshotRecord};
+#[cfg(feature = "crypto")]
+use crate::discovery::MembershipIdentity;
 use crate::discovery::{Discovery, DiscoveryConfig};
 use crate::query::QueryableLog;
 use crate::state_transfer::{LogPayload, TransferableLog};
@@ -1369,6 +1371,17 @@ where
         for log in self.logs.values_mut() {
             log.replica.drain_ready();
         }
+    }
+
+    /// What `model_node` hands discovery for a membership head: the node's
+    /// plane and signing key, `None` on an ungoverned node and on a governed
+    /// node with no key, which has nothing to sign a head with.
+    #[cfg(feature = "crypto")]
+    pub fn membership_identity(&self) -> Option<MembershipIdentity> {
+        Some(MembershipIdentity {
+            plane: self.plane.clone()?,
+            keypair: self.identity.clone()?,
+        })
     }
 
     /// Note that an id was seen on a frame for a log this node does not host.
