@@ -705,9 +705,10 @@ struct TransferState {
     /// The nonce of the outstanding request, beside `donor` (DT.20, note 28
     /// section 3.3): one active request per log.
     nonce: Option<[u8; 32]>,
-    /// The nonces this log's retry timer retired since its last adoption (or
-    /// since it was hosted), so that a late answer to one is `stale_nonce`
-    /// rather than `unsolicited`. Dropped at adoption.
+    /// On a governed node, the nonces this log's retry timer retired since
+    /// its last adoption (or since it was hosted), so that a late answer to
+    /// one is `stale_nonce` rather than `unsolicited`. Dropped at adoption.
+    /// Always empty on an ungoverned node, which never reads it.
     retired: Vec<[u8; 32]>,
     /// The nonce the last adoption consumed, kept for as long as the log is
     /// hosted: a replay of the adopted answer is `stale_nonce` (note 28
@@ -721,13 +722,18 @@ impl TransferState {
         Some((self.donor.clone()?, self.nonce?))
     }
 
-    /// Retire the outstanding request, keeping its nonce until the next
-    /// adoption. Only the retry timer, and `request_state_from` standing in
-    /// for it, call this (note 28 section 3.3).
-    fn retire(&mut self) {
+    /// Retire the outstanding request. On a governed node its nonce is kept
+    /// until the next adoption, so that a late answer to it is `stale_nonce`;
+    /// only the retry timer, and `request_state_from` standing in for it, call
+    /// this there (note 28 section 3.3). An ungoverned node never reads a
+    /// nonce, so it keeps none: its log may stay empty for as long as it is
+    /// hosted, and every retirement would otherwise grow the list.
+    fn retire(&mut self, governed: bool) {
         self.donor = None;
         if let Some(nonce) = self.nonce.take() {
-            self.retired.push(nonce);
+            if governed {
+                self.retired.push(nonce);
+            }
         }
     }
 
@@ -2415,8 +2421,11 @@ where
         let Some((asked, outstanding)) = transfer.outstanding() else {
             return Err(TransferRefusal::Unsolicited);
         };
+        // An answer that carries no readable statement, while a request is
+        // outstanding, is not signed by anybody: `bad_signature`, rather than
+        // `unsolicited` for a request this node did send.
         let Some(statement) = statement else {
-            return Err(TransferRefusal::Unsolicited);
+            return Err(TransferRefusal::BadSignature);
         };
         if statement.nonce != outstanding {
             return Err(if transfer.retired.contains(&statement.nonce) {
@@ -2479,11 +2488,16 @@ where
             .ok_or(TransferRefusal::Unreadable)?;
 
         // 9. The header, the rules and the table, through the application's
-        //    hook on the detached log. No hook, no transfer.
-        let header = self
-            .transfer_header_fn
-            .map(|hook| hook(&state))
-            .ok_or(TransferRefusal::WrongHeaderId)?;
+        //    hook on the detached log. No hook, no transfer: the header cannot
+        //    be read, which the code set names `wrong_header_id`.
+        let Some(hook) = self.transfer_header_fn else {
+            eprintln!(
+                "[{}] no transfer header hook is set; a governed node cannot check a transfer's header",
+                self.replica_id
+            );
+            return Err(TransferRefusal::WrongHeaderId);
+        };
+        let header = hook(&state);
         if header.document_id.as_deref() != Some(log_id.as_str()) {
             return Err(TransferRefusal::WrongHeaderId);
         }
@@ -3212,7 +3226,7 @@ where
                 for log_id in &waiting {
                     if let Some(log) = self.logs.get_mut(log_id) {
                         if !governed && log.transfer.donor.as_deref() == Some(from.as_str()) {
-                            log.transfer.retire();
+                            log.transfer.retire(false);
                         }
                     }
                     self.request_delta_sync(log_id, &from);
@@ -3591,6 +3605,7 @@ where
         }
         let mut peers: Option<Vec<PeerId>> = None;
         let now = Instant::now();
+        let governed = self.plane.is_some();
         let log_ids: Vec<LogId> = self.logs.keys().cloned().collect();
         for log_id in log_ids {
             let Some(log) = self.logs.get_mut(&log_id) else {
@@ -3602,7 +3617,7 @@ where
                 // round is over but the nonces stay as they are: only adoption
                 // consumes a request, only the timer retires one, and the last
                 // consumed nonce is kept for as long as the log is hosted.
-                if self.plane.is_none() {
+                if !governed {
                     log.transfer = TransferState::default();
                 } else {
                     log.transfer.donors_tried.clear();
@@ -3627,7 +3642,7 @@ where
                 }
                 // It is not coming. `donors_tried` already holds this peer,
                 // so the next choice below is somebody else.
-                transfer.retire();
+                transfer.retire(governed);
             }
 
             let next = match peers
@@ -3687,12 +3702,13 @@ where
             );
             return;
         };
+        let governed = self.plane.is_some();
         let Some(log) = self.logs.get_mut(log_id) else {
             return;
         };
         let transfer = &mut log.transfer;
         if transfer.donor.is_some() {
-            transfer.retire();
+            transfer.retire(governed);
         }
         if !transfer.donors_tried.contains(peer) {
             transfer.donors_tried.push(peer.clone());
