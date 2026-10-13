@@ -210,6 +210,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use moirai_interp::network::transfer_header;
 use moirai_interp::{ModelLog, ModelOp};
 use moirai_network::HashMap;
 use moirai_network::dashboard::DashboardConfig;
@@ -581,6 +582,10 @@ fn main() {
 
     node.enable_state_query();
     node.enable_state_transfer();
+    // The JSON CRDT's own header hook (DT.14): a governed joiner reads a
+    // transferred log's id, rules digest and table through it (note 28
+    // section 3.6 step 9), and a governed donor names its rules digest by it.
+    node.enable_transfer_header(transfer_header);
 
     // Before the HTTP port and the first connect, so that no request and no
     // frame is ever served ungoverned on a governed node.
