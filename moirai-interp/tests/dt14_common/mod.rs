@@ -1073,8 +1073,12 @@ pub fn holds(doc: &Value, key: &str) -> bool {
 /// What the poller saw at one node.
 #[derive(Clone, Debug, Default)]
 pub struct Seen {
+    /// State reads answered 200 (an unreadable one counts toward nothing).
     pub polls: u64,
     pub unreadable: u64,
+    /// The start (ms since the epoch) of each state read answered 200, in
+    /// order: the density floor of ruling R1 (vault `spec/items/DT.14.md`).
+    pub read_starts: Vec<u64>,
     /// State reads that contained `X-WAS-HERE`.
     pub x_reads: u64,
     pub first_x: Option<u64>,
@@ -1084,6 +1088,25 @@ pub struct Seen {
     pub first_jo_member: Option<u64>,
     pub first_early: Option<u64>,
     pub first_after: Option<u64>,
+}
+
+impl Seen {
+    pub fn first_read(&self) -> Option<u64> {
+        self.read_starts.first().copied()
+    }
+
+    pub fn last_read(&self) -> Option<u64> {
+        self.read_starts.last().copied()
+    }
+
+    /// The longest interval between the starts of two consecutive state reads
+    /// answered 200, and the start that ends it; `None` under two reads.
+    pub fn max_gap(&self) -> Option<(u64, u64)> {
+        self.read_starts
+            .windows(2)
+            .map(|w| (w[1].saturating_sub(w[0]), w[1]))
+            .max_by_key(|(gap, _)| *gap)
+    }
 }
 
 pub struct Poller {
@@ -1114,6 +1137,7 @@ impl Poller {
                 .expect("a client");
             while !s.load(Ordering::SeqCst) {
                 for (name, base) in &targets {
+                    let started = now_ms();
                     let state = client
                         .get(format!("{base}/api/model/{f1}/state"))
                         .send()
@@ -1134,6 +1158,7 @@ impl Poller {
                         continue;
                     };
                     entry.polls += 1;
+                    entry.read_starts.push(started);
                     if state.contains(X_MARK) {
                         entry.x_reads += 1;
                         entry.first_x.get_or_insert(at);
@@ -1178,6 +1203,21 @@ impl Poller {
             .get(name)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Stop once every node has a state read answered 200 that started at or
+    /// after `at`, or once `limit` has passed (ruling R1: the reads cover the
+    /// window up to FINAL, which the NEVER checks then judge).
+    pub fn stop_after(&mut self, at: u64, limit: Duration) {
+        let _ = wait_for(limit, || {
+            self.seen
+                .lock()
+                .expect("poller")
+                .values()
+                .all(|s| s.last_read().is_some_and(|last| last >= at))
+                .then_some(())
+        });
+        self.stop();
     }
 
     pub fn stop(&mut self) {

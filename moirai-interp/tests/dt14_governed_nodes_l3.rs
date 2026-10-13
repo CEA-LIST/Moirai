@@ -94,6 +94,32 @@ fn await_keys(
     Ok(())
 }
 
+/// Ruling R1's density floor over one member's reads, for the window from
+/// F1's creation (`created`) to FINAL (`final_at`): whether it holds, and the
+/// detail (count, first and last read, longest gap, each clause's outcome).
+fn density(s: &Seen, created: u64, final_at: u64) -> (bool, String) {
+    let first = s.first_read();
+    let last = s.last_read();
+    let gap = s.max_gap();
+    let first_ok = first.is_some_and(|f| f <= created + FIRST_READ_MS);
+    let last_ok = last.is_some_and(|l| l >= final_at);
+    let gap_ok = gap.is_some_and(|(g, _)| g <= MAX_GAP_MS);
+    let count_ok = s.polls >= MIN_READS;
+    let ms = |t: Option<u64>, from: u64| t.map(|t| t as i64 - from as i64);
+    (
+        first_ok && last_ok && gap_ok && count_ok,
+        format!(
+            "{} state reads ({} unreadable; at least {MIN_READS}: {count_ok}); first at {first:?}, {:?} ms after F1's creation at {created} (at most {FIRST_READ_MS}: {first_ok}); last at {last:?}, {:?} ms after FINAL at {final_at} (at least 0: {last_ok}); max gap {:?} ms, ending at {:?} (at most {MAX_GAP_MS}: {gap_ok})",
+            s.polls,
+            s.unreadable,
+            ms(first, created),
+            ms(last, final_at),
+            gap.map(|(g, _)| g),
+            gap.map(|(_, at)| at),
+        ),
+    )
+}
+
 fn held_detail(http: &Http, p: &Proc, f1: &str, principal: &str) -> (u64, u64) {
     let held_ops = http
         .metrics(p, f1)
@@ -147,9 +173,15 @@ const GOV: &[&str] = &[
     "FINAL",
 ];
 
-/// The least number of state reads per member the poller must have made for
-/// a NEVER check to count.
-const MIN_POLLS: u64 = 50;
+/// The density floor of the six NEVER checks, ruling R1 (Cam, 2026-10-13;
+/// vault `spec/items/DT.14.md`), in place of "at least 50 reads of each": the
+/// state reads of each member (answered 200) cover the window, the first
+/// started at most `FIRST_READ_MS` after F1's creation and the last at or
+/// after FINAL; no two consecutive ones start more than `MAX_GAP_MS` apart;
+/// and there are at least `MIN_READS` of them.
+const FIRST_READ_MS: u64 = 500;
+const MAX_GAP_MS: u64 = 500;
+const MIN_READS: u64 = 20;
 /// The budget of the claim: from a node's applied checkpoint.
 const BUDGET_MS: u64 = 30_000;
 
@@ -261,11 +293,13 @@ fn governed(c: &mut Checks, dir: &Path) -> Result<(), String> {
     }
 
     // ---- G-F1-created: F1 at dt-alice under the JSON CRDT's rules digest ----
-    let created = http
-        .register(alice, None, &digest)
-        .and_then(|f1| http.write(alice, &f1, &js.put("A0", 'a')).map(|_| f1));
-    let f1 = match created {
-        Ok(f1) => f1,
+    let created = http.register(alice, None, &digest).and_then(|f1| {
+        // F1's creation: the start of the window the NEVER checks cover (R1).
+        let at = now_ms();
+        http.write(alice, &f1, &js.put("A0", 'a')).map(|_| (f1, at))
+    });
+    let (f1, t_created) = match created {
+        Ok(created) => created,
         Err(e) => return Err(blocked(c, "G-F1-created", e)),
     };
     c.check(
@@ -658,6 +692,8 @@ fn governed(c: &mut Checks, dir: &Path) -> Result<(), String> {
             .all(|n| http.state(n, &f1).as_ref() == Some(&want))
             .then_some(())
     });
+    // FINAL's instant: the end of the window the NEVER checks cover (R1).
+    let t_final = now_ms();
     c.check(
         "FINAL",
         converged.is_some(),
@@ -685,23 +721,24 @@ fn governed(c: &mut Checks, dir: &Path) -> Result<(), String> {
     );
 
     // ---- NEVER: the poller, over the whole run ----
-    poller.stop();
+    // It stops once every member has a read that started at or after FINAL.
+    poller.stop_after(t_final, Duration::from_secs(5));
     for m in members {
         let s = poller.snapshot(&m.name);
+        let (dense, floor) = density(&s, t_created, t_final);
         c.check(
             &format!("NEVER-X-{}", m.name),
-            s.polls >= MIN_POLLS && s.x_reads == 0,
+            dense && s.x_reads == 0,
             format!(
-                "{} state reads ({} unreadable), {} with X-WAS-HERE, first at {:?}",
-                s.polls, s.unreadable, s.x_reads, s.first_x
+                "{floor}; {} with X-WAS-HERE, first at {:?}",
+                s.x_reads, s.first_x
             ),
         );
         c.check(
             &format!("NEVER-J-{}", m.name),
-            s.polls >= MIN_POLLS && s.j_violations.is_empty(),
+            dense && s.j_violations.is_empty(),
             format!(
-                "{} state reads; applied first read at {:?}; {} reads with jo's work before: {:?}",
-                s.polls,
+                "{floor}; applied first read at {:?}; {} reads with jo's work before: {:?}",
                 s.first_jo_member,
                 s.j_violations.len(),
                 s.j_violations.iter().take(3).collect::<Vec<_>>()
