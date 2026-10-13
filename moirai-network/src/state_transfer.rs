@@ -472,7 +472,11 @@ pub(crate) fn digest_of(bytes: &[u8]) -> ([u8; 32], u64) {
 
 /// The 32 key bytes a principal's display id names (64 hexadecimal
 /// characters), or `None` for an id that is not a key.
-pub(crate) fn key_bytes_of(id: &str) -> Option<[u8; 32]> {
+///
+/// Public because a rules digest is spelled the same way (lowercase
+/// hexadecimal SHA-256), and an application's [`TransferHeaderFn`] reads the
+/// digests it reports through this one parser rather than its own (DT.14).
+pub fn key_bytes_of(id: &str) -> Option<[u8; 32]> {
     let text = id.as_bytes();
     if text.len() != 64 {
         return None;

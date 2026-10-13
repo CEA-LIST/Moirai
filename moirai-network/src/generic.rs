@@ -2440,11 +2440,12 @@ where
         let Some((asked, outstanding)) = transfer.outstanding() else {
             return Err(TransferRefusal::Unsolicited);
         };
-        // An answer that carries no readable statement, while a request is
-        // outstanding, is not signed by anybody: `bad_signature`, rather than
-        // `unsolicited` for a request this node did send.
+        // (f) An answer that carries no readable statement, while a request
+        //     is outstanding, names no nonce, so it answers no request this
+        //     node sent: `unsolicited` (DT.14), never `bad_signature`, which
+        //     is step 5's verdict on a statement that is there.
         let Some(statement) = statement else {
-            return Err(TransferRefusal::BadSignature);
+            return Err(TransferRefusal::Unsolicited);
         };
         if statement.nonce != outstanding {
             return Err(if transfer.retired.contains(&statement.nonce) {
@@ -2524,6 +2525,15 @@ where
             (Some(retained), Some(named))
                 if retained == named && retained == statement.rules_digest => {}
             _ => return Err(TransferRefusal::RulesMismatch),
+        }
+        //    And the rules digest the join was registered under, when the
+        //    join named one (DT.14): a joiner that asked for a document under
+        //    other rules does not take this one. A registered key that is not
+        //    a rules digest cannot be compared, and is refused the same way.
+        if let Some(registered) = log.binding.as_ref().and_then(|b| b.key.as_deref()) {
+            if key_bytes_of(registered) != Some(statement.rules_digest) {
+                return Err(TransferRefusal::RulesMismatch);
+            }
         }
         if !header.table_matches {
             return Err(TransferRefusal::TableMismatch);
@@ -4113,6 +4123,10 @@ where
     /// One hosted log's counters. `foreign_log_refusals` is the per-log
     /// counter that must stay at zero once frames route by id — see
     /// `frames_not_hosted` on the node for the one that is expected to move.
+    /// `held_ops` is the number of operations the log's admission gate holds
+    /// (the stability report's `held`), and `transfer_refused` the state
+    /// transfers it refused, by reason as note 28 section 3.6 spells them,
+    /// `{}` when there is none (DT.14).
     fn log_metrics(&self, log: &HostedLog<L>) -> serde_json::Value {
         let stability = log.replica.stability();
         let stable_version: serde_json::Map<String, serde_json::Value> = stability
@@ -4131,6 +4145,8 @@ where
             "known_replicas": stability.known_replicas,
             "ops_applied": log.local_ops,
             "foreign_log_refusals": log.replica.foreign_log_refusals(),
+            "held_ops": stability.held,
+            "transfer_refused": log.transfer_refused,
         })
     }
 }
