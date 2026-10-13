@@ -573,6 +573,17 @@ pub trait IsTcsb<O> {
     fn is_stable(&mut self) -> Option<&Version>;
     /// Current causal-stability bookkeeping. See [`StabilitySnapshot`].
     fn stability(&self) -> StabilitySnapshot;
+    /// The delivered frontier: for each replica with at least one event this
+    /// log has delivered, its id and the number of its events delivered.
+    ///
+    /// Read from this replica's own row of the matrix clock, resolved from
+    /// interned position to replica id, since positions differ between
+    /// replicas and only the id is comparable (note 27 section 4). Events
+    /// received but not causally ready (the inbox) or held by the admission
+    /// gate are not delivered and are not counted; events adopted with a
+    /// state transfer are, as they are in the adopted clock. A replica with no
+    /// delivered event is absent, never `0`. Unordered.
+    fn delivered_frontier(&self) -> Vec<(ReplicaIdOwned, Seq)>;
     /// `true` when this replica has already delivered at least one operation
     /// *originated by* `id`.
     ///
@@ -1119,6 +1130,16 @@ where
             dropped_holds: self.dropped_holds,
             retained: self.outbox.values().map(BTreeMap::len).sum(),
         }
+    }
+
+    fn delivered_frontier(&self) -> Vec<(ReplicaIdOwned, Seq)> {
+        let version = self.matrix_clock.origin_version();
+        let resolver = version.resolver();
+        version
+            .iter()
+            .filter(|(_, seq)| *seq > 0)
+            .filter_map(|(idx, seq)| resolver.resolve(idx).map(|id| (id.to_owned(), seq)))
+            .collect()
     }
 
     fn has_history_for(&self, id: &ReplicaId) -> bool {

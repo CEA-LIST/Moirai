@@ -84,6 +84,12 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   again when that history brought a different one, because a node that
 ///   cannot say what a model is written in must not guess
 /// - `GET  /api/model/{id}/metrics`   that model's counters, `foreign_log_refusals` included
+/// - `GET  /api/model/{id}/version`   that model's delivered frontier as exactly
+///   its RFC 8785 (JCS) bytes and nothing else: an object from each replica
+///   id with at least one delivered event to the number of them, keys
+///   sorted, no whitespace, `{}` when nothing is delivered; a replica with no
+///   delivered event is absent, never `0` (note 27 section 4). Received but
+///   undelivered events are not counted, adopted ones are
 ///
 /// Unscoped endpoints, which answer for the node's default log:
 /// - `POST /api/op`              submit an operation (JSON body = serialized op)
@@ -273,6 +279,8 @@ enum ModelLeaf {
     Ops,
     Metamodel,
     Metrics,
+    /// `version`: the delivered frontier, as JCS bytes.
+    Version,
 }
 
 /// The route a request names. Parsed from the path split on `/`, so that
@@ -368,6 +376,10 @@ fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
             id,
             leaf: ModelLeaf::Metrics,
         },
+        (&Method::Get, ["api", "model", id, "version"]) => Route::Model {
+            id,
+            leaf: ModelLeaf::Version,
+        },
         _ => Route::Unknown,
     }
 }
@@ -403,6 +415,38 @@ fn not_governed() -> Reply {
 /// The most operations one `POST /api/governance` answers (note 28 section
 /// 4.3): bigger bodies are refused whole with 413.
 const MAX_GOVERNANCE_SUBMISSION: usize = 32;
+
+/// The largest count a frontier may carry: 2^53 - 1, where JavaScript stops
+/// representing integers exactly (note 27 section 5).
+const MAX_FRONTIER_COUNT: usize = (1 << 53) - 1;
+
+/// RFC 8785 (JCS) for a delivered frontier: an object from replica id to
+/// delivered count, keys sorted by UTF-16 code units, no whitespace, `{}`
+/// when empty. Zero counts are omitted, since absence is the only spelling
+/// of zero; a count above [`MAX_FRONTIER_COUNT`] is refused, never rounded.
+fn frontier_jcs(mut frontier: Vec<(String, usize)>) -> Result<String, String> {
+    frontier.retain(|(_, count)| *count > 0);
+    if let Some((id, count)) = frontier
+        .iter()
+        .find(|(_, count)| *count > MAX_FRONTIER_COUNT)
+    {
+        return Err(format!(
+            "the delivered count {count} of {id} is above 2^53 - 1"
+        ));
+    }
+    frontier.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+    let entries: Vec<String> = frontier
+        .iter()
+        .map(|(id, count)| {
+            // serde_json escapes a string as JCS does: the two-character
+            // escapes, `\u00xx` in lowercase for other controls, and nothing
+            // else.
+            let key = serde_json::Value::from(id.as_str()).to_string();
+            format!("{key}:{count}")
+        })
+        .collect();
+    Ok(format!("{{{}}}", entries.join(",")))
+}
 
 fn timeout() -> Reply {
     error(504, "timeout")
@@ -1113,6 +1157,16 @@ impl<O: NetworkOp> Api<O> {
             ModelLeaf::Metrics => {
                 match self.ask(|reply| ControlCmd::LogMetrics { log_id, reply }) {
                     Some(Some(metrics)) => json_text(200, metrics.to_string()),
+                    Some(None) => not_found(),
+                    None => timeout(),
+                }
+            }
+            ModelLeaf::Version => {
+                match self.ask(|reply| ControlCmd::LogFrontier { log_id, reply }) {
+                    Some(Some(frontier)) => match frontier_jcs(frontier) {
+                        Ok(body) => json_text(200, body),
+                        Err(refused) => error(500, refused),
+                    },
                     Some(None) => not_found(),
                     None => timeout(),
                 }

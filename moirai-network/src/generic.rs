@@ -1121,6 +1121,13 @@ pub(crate) enum ControlCmd {
         log_id: LogId,
         reply: Sender<Option<serde_json::Value>>,
     },
+    /// One model's delivered frontier, by replica id (see
+    /// `Replica::delivered_frontier`), taken in one pass of the event loop;
+    /// `None` when the node does not host it.
+    LogFrontier {
+        log_id: LogId,
+        reply: Sender<Option<Vec<(String, usize)>>>,
+    },
     /// What to serve on one model's metamodel route: `None` when the node
     /// does not host it, and otherwise a [`BoundDescriptor`].
     Binding {
@@ -4011,6 +4018,13 @@ where
             ControlCmd::LogMetrics { log_id, reply } => {
                 let metrics = self.logs.get(&log_id).map(|log| self.log_metrics(log));
                 let _ = reply.send(metrics);
+            }
+            ControlCmd::LogFrontier { log_id, reply } => {
+                let frontier = self
+                    .logs
+                    .get(&log_id)
+                    .map(|log| log.replica.delivered_frontier());
+                let _ = reply.send(frontier);
             }
             ControlCmd::Binding { log_id, reply } => {
                 let _ = reply.send(self.bound_descriptor(&log_id));

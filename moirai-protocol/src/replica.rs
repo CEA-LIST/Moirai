@@ -13,6 +13,7 @@ use crate::{
         message::{BatchMessage, EventMessage, SinceMessage},
         tcsb::{AdoptRefused, IsTcsb, IssueRefused, IssueWitness, StabilitySnapshot},
     },
+    clock::version_vector::Seq,
     crdt::{eval::EvalNested, query::QueryOperation},
     event::Event,
     governance::{
@@ -247,6 +248,13 @@ where
     /// replica has to expose for causal stability to be measurable at all.
     pub fn stability(&self) -> StabilitySnapshot {
         self.tcsb.stability()
+    }
+
+    /// This log's delivered frontier, by replica id: each replica with at
+    /// least one delivered event and the number of them. See
+    /// [`IsTcsb::delivered_frontier`].
+    pub fn delivered_frontier(&self) -> Vec<(ReplicaIdOwned, Seq)> {
+        self.tcsb.delivered_frontier()
     }
 
     /// Re-ask the gate about the denominator and about every held operation,

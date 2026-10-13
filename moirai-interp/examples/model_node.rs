@@ -190,6 +190,8 @@
 //! - `POST /api/model/<id>/op`        — submit an operation to that model
 //! - `GET  /api/model/<id>/metamodel` — that model's descriptor
 //! - `GET  /api/model/<id>/metrics`   — that model's counters
+//! - `GET  /api/model/<id>/version`   — that model's delivered frontier, as
+//!   JCS bytes: replica id to delivered count, zero entries omitted
 //! - `POST /api/op`        — submit an operation to the default log
 //! - `GET  /api/state`     — query the default log's state
 //! - `GET  /api/metamodel` — the first metamodel descriptor, when configured
