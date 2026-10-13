@@ -9,7 +9,8 @@
 # (which runs DT.20's, and through it DT.13's, DT.18's, DT.12b's, DT.12a's, DT.11's, NW.11's and
 # SI.01 races 3, and the unit suites of moirai-governance, moirai-protocol and moirai-network's
 # library) ends `DT.21 ORACLE: PASS`, and moirai-interp's suite with the network feature (every target
-# but the two DT.14 targets, then its doc tests) has 0 failed and no E2E-SKIP.
+# but the two DT.14 targets, then its doc tests; NW.02's n3 squeeze quarantined and reported) has 0
+# failed and no E2E-SKIP.
 #
 #   tests/dt14/oracle.sh          builds, S1, cases, then the regression
 #   tests/dt14/oracle.sh cases    builds, S1 and cases only (the MUT arms use this on a scratch copy)
@@ -124,18 +125,29 @@ regression() {
     name="$(basename "$f" .rs)"
     case "$name" in dt14_*) ;; *) targets+=(--test "$name") ;; esac
   done
+  # QUARANTINED is skipped here and run alone below, reported and not judged (spec section 5):
+  # NW.02's squeeze, whose set-up depends on the kernel's ephemeral port picks, passed at the base
+  # and failed its set-up in the red-proof run with no code change.
   log="$LOGDIR/interp_network.log"
-  (cd "$ROOT" && MOIRAI_E2E_INTERP_NODE_BIN="$TARGET/debug/examples/model_node" \
-     "${CARGO[@]}" test -j 2 --locked -p moirai-interp --features network --no-fail-fast --lib "${targets[@]}" \
-     && MOIRAI_E2E_INTERP_NODE_BIN="$TARGET/debug/examples/model_node" \
-     "${CARGO[@]}" test -j 2 --locked -p moirai-interp --features network --doc) > "$log" 2>&1
+  (cd "$ROOT" && export MOIRAI_E2E_INTERP_NODE_BIN="$TARGET/debug/examples/model_node"
+   "${CARGO[@]}" test -j 2 --locked -p moirai-interp --features network --no-fail-fast --lib "${targets[@]}" \
+     -- --skip "$QUARANTINED"
+   "${CARGO[@]}" test -j 2 --locked -p moirai-interp --features network --doc) > "$log" 2>&1
   p="$(grep -E '^test result' "$log" | awk '{s += $4} END {print s + 0}')"
   f="$(grep -E '^test result' "$log" | awk '{s += $6} END {print s + 0}')"
   if grep -q '^test result' "$log" && [ "$f" = 0 ] && ! grep -q 'error: could not compile' "$log" \
      && ! grep -q 'E2E-SKIP' "$log"; then
-    pass "REGRESSION moirai-interp --features network ($p passed, 0 failed, no E2E-SKIP)"
+    pass "REGRESSION moirai-interp --features network ($p passed, 0 failed, no E2E-SKIP; $QUARANTINED quarantined)"
   else fail "REGRESSION moirai-interp" "$p passed, $f failed; $(grep -m3 -E '^error|FAILED|E2E-SKIP' "$log" | tr '\n' ' ' | head -c 400)"; fi
+  log="$LOGDIR/quarantined.log"
+  (cd "$ROOT" && MOIRAI_E2E_INTERP_NODE_BIN="$TARGET/debug/examples/model_node" \
+     "${CARGO[@]}" test -j 2 --locked -p moirai-interp --features network --test nw02_loopback_ports \
+       -- --exact "$QUARANTINED") > "$log" 2>&1
+  printf 'REPORT quarantined %s: %s\n' "$QUARANTINED" \
+    "$(grep -E '^test result|set-up' "$log" | head -2 | tr '\n' ' ' | head -c 400)"
 }
+
+QUARANTINED=nw02_n3_clusters_come_up_on_their_own_ports_while_a_neighbour_holds_the_rest
 
 build
 hook_static
