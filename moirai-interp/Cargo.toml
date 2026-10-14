@@ -42,6 +42,12 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "blocking",
 ] }
+# DT.16's oracle (tests/dt16_*): SHA-256 of the exact bytes a node serves and
+# the base64 its capture route answers in, computed by the test and not read
+# from the code under test. Both already in the lockfile, through
+# moirai-governance and moirai-network; no new crate enters the tree.
+sha2 = "0.10"
+base64 = "0.22"
 
 # The interpreted node: one binary that hosts a model of any metamodel it
 # holds a descriptor for. Needs the network layer, so it is built only when

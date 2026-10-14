@@ -1,0 +1,1 @@
+{"records":{"q1":{"answer":"A replicated data type.","approved":false,"edits":0.0,"question":"What is a CRDT?","tags":["intro"]},"q2":{"answer":"To keep working while disconnected.","approved":true,"edits":0.0,"question":"Why merge offline edits?","tags":[]}}}

@@ -1691,6 +1691,7 @@ dependencies = [
 name = "moirai-interp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "deepsize",
  "moirai-crdt",
  "moirai-fuzz",
@@ -1702,6 +1703,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
