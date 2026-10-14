@@ -61,6 +61,13 @@ sha2 = "0.10"
 # `moirai-governance`'s crypto build; named here because the lite build needs
 # fresh nonces too, and a nonce seeded from a clock is not one.
 getrandom = "0.3"
+# DT.16, the verifier's signature step (`version::verify`): an attestation is
+# checked with `VerifyingKey::verify_strict` (note 27 section 6), which refuses
+# a small-order key, a small-order R and a non-canonical S. Already in the
+# tree at this version through `moirai-governance`'s crypto build, and on
+# only with this crate's `crypto` feature, so the lite build stays free of
+# curve crates.
+ed25519-dalek = { version = "2.2", optional = true }
 # The size of what a node holds per hosted log, for the model plane's M-E2
 # measurement (`experiments/mp2-dispatch-cost/` in the vault) and nothing else:
 # optional, so
@@ -85,7 +92,7 @@ default = ["crypto"]
 # signing identity `GenericNode::subscribe_to_plane` takes, and the membership
 # head discovery presents (`DiscoveryConfig::membership`). Off is the lite
 # build, which carries none of the curve crates.
-crypto = ["moirai-governance/crypto"]
+crypto = ["moirai-governance/crypto", "dep:ed25519-dalek"]
 # The measurement surface: deep sizes of the hosted logs and the check that
 # they hold one member table. Named like the sibling crates' feature, and off
 # by default for the same reason.

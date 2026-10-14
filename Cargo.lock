@@ -1726,6 +1726,7 @@ dependencies = [
  "base64 0.22.1",
  "bollard",
  "deepsize",
+ "ed25519-dalek",
  "flate2",
  "getrandom 0.3.4",
  "moirai-crdt",

@@ -16,7 +16,7 @@
 
 use std::collections::BTreeSet;
 
-use moirai_governance::{GenesisCertificate, GovDag, PublicKey, Role, Signature, SignedGovOp};
+use moirai_governance::{GenesisCertificate, GovDag, PublicKey, Role, SignedGovOp};
 use moirai_protocol::governance::hash::Hash;
 use serde_json::Value;
 
@@ -517,14 +517,14 @@ fn check_attestation(
     // The signature step: a key that is not a curve point, a small-order key
     // or R, and a non-canonical S all fail here, under `verify_strict`.
     let statement_jcs = super::json::canonicalize(statement)?;
-    let raw: [u8; 64] = unhex(&signature);
+    let message = attestation_message(&statement_jcs);
+    let signature = ed25519_dalek::Signature::from_bytes(&unhex::<64>(&signature));
+    let verified = ed25519_dalek::VerifyingKey::from_bytes(&unhex::<32>(&signer))
+        .is_ok_and(|key| key.verify_strict(&message, &signature).is_ok());
+    // The same key as the governance crate's principal, for the fold; it
+    // reads the bytes through the same point check, so it exists whenever
+    // the signature verified.
     let key = PublicKey::from_display_id(&signer);
-    let verified = key.as_ref().is_some_and(|key| {
-        key.verify(
-            &attestation_message(&statement_jcs),
-            &Signature::from_bytes(&raw),
-        )
-    });
     let Some(key) = key.filter(|_| verified) else {
         return reject(
             "attestation-signature-invalid",
