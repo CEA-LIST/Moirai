@@ -1128,6 +1128,13 @@ pub(crate) enum ControlCmd {
         log_id: LogId,
         reply: Sender<Option<Vec<(String, usize)>>>,
     },
+    /// What one version capture is made of (DT.16), read in one pass of the
+    /// event loop; `None` when the node does not host the log.
+    #[cfg(feature = "crypto")]
+    Capture {
+        log_id: LogId,
+        reply: Sender<Option<CaptureRead>>,
+    },
     /// What to serve on one model's metamodel route: `None` when the node
     /// does not host it, and otherwise a [`BoundDescriptor`].
     Binding {
@@ -1212,6 +1219,29 @@ pub struct OpResult {
 pub(crate) struct StateRead {
     pub state: serde_json::Value,
     pub version: String,
+}
+
+/// What `GET /api/model/{id}/capture` is made of (DT.16; note 27 section 4,
+/// "one capture"): the state the state route serves, the delivered frontier
+/// and the governance heads, all taken in the same pass of the event loop, so
+/// the frontier counts exactly the events the state holds and the heads are
+/// the ones the node held at that cut.
+#[cfg(feature = "crypto")]
+#[derive(Debug, Clone)]
+pub(crate) struct CaptureRead {
+    /// The state, as [`StateRead::state`].
+    pub state: serde_json::Value,
+    /// The delivered frontier, as `GET /api/model/{id}/version` serves it.
+    pub frontier: Vec<(String, usize)>,
+    /// The rules digest the model is bound to; `None` when the log has no
+    /// binding to a key this node can name.
+    pub rules_digest: Option<String>,
+    /// The plane's session id, 64 lowercase hex; `None` on an ungoverned node.
+    pub session: Option<String>,
+    /// The plane's heads, 64 lowercase hex each.
+    pub heads: Vec<String>,
+    /// The key this node signs with; `None` for an observer.
+    pub signer: Option<ReplicaKeypair>,
 }
 
 /// What became of a batch. See [`GenericNode::submit_batch`].
@@ -2822,6 +2852,42 @@ where
         self.read_with(log_id, self.query_fn)
     }
 
+    /// One capture's reads, in this one call (DT.16): the state, the
+    /// delivered frontier of the same log, the binding's rules digest, and the
+    /// plane's session and heads. `None` when this node does not host the log.
+    #[cfg(feature = "crypto")]
+    fn capture_read(&self, log_id: &LogId) -> Option<CaptureRead> {
+        let read = self.state_read(log_id)?;
+        let frontier = self.logs.get(log_id)?.replica.delivered_frontier();
+        let rules_digest = match self.bound_descriptor(log_id)? {
+            BoundDescriptor::Key(key) => Some(key),
+            _ => None,
+        };
+        let (session, heads) = match &self.plane {
+            Some(plane) => {
+                let plane = plane.read();
+                (
+                    Some(plane.session_id().as_hash().to_string()),
+                    plane
+                        .gref()
+                        .heads()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                )
+            }
+            None => (None, Vec::new()),
+        };
+        Some(CaptureRead {
+            state: read.state,
+            frontier,
+            rules_digest,
+            session,
+            heads,
+            signer: self.identity.clone(),
+        })
+    }
+
     /// The identified read of one log, taken as [`Self::state_read`] takes
     /// the default one.
     fn identified_state_read(&self, log_id: &LogId) -> Option<StateRead> {
@@ -4025,6 +4091,10 @@ where
                     .get(&log_id)
                     .map(|log| log.replica.delivered_frontier());
                 let _ = reply.send(frontier);
+            }
+            #[cfg(feature = "crypto")]
+            ControlCmd::Capture { log_id, reply } => {
+                let _ = reply.send(self.capture_read(&log_id));
             }
             ControlCmd::Binding { log_id, reply } => {
                 let _ = reply.send(self.bound_descriptor(&log_id));

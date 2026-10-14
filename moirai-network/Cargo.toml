@@ -12,6 +12,14 @@ description = "Network replica binary for distributed Moirai CRDT replicas"
 name = "moirai_network"
 path = "src/lib.rs"
 
+# DT.16: note 27 section 10's verifier on a version directory, v0 and v1
+# (`moirai_network::version::verify`). Signed build only, since a v1
+# attestation is checked with `verify_strict` through the governance crate.
+[[bin]]
+name = "verify-version"
+path = "src/bin/verify-version.rs"
+required-features = ["crypto"]
+
 [dependencies]
 moirai-crdt = { path = "../moirai-crdt", features = ["serde"] }
 moirai-protocol = { path = "../moirai-protocol", features = ["serde"] }

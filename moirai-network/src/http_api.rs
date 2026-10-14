@@ -22,6 +22,8 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use moirai_governance::wire::decode_submitted;
 use moirai_protocol::governance::hash::Hash;
 
+#[cfg(feature = "crypto")]
+use crate::generic::CaptureRead;
 use crate::generic::{
     BatchEnvelope, BatchOutcome, BatchResult, BoundDescriptor, Claim, ControlCmd, Intake,
     NetworkOp, OpEnvelope, OpResult, RegisterRefused, ServeRefused, ServedDescriptor, StateRead,
@@ -90,6 +92,15 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   sorted, no whitespace, `{}` when nothing is delivered; a replica with no
 ///   delivered event is absent, never `0` (note 27 section 4). Received but
 ///   undelivered events are not counted, adopted ones are
+/// - `GET  /api/model/{id}/capture`   one Detune version of that model, v1
+///   (DT.16; note 27 sections 4 to 6), on a governed node with a signing
+///   key: `{export, payload, attestation, version_digest, signer, model_id}`
+///   where `export` is base64 of the exact state bytes the state route
+///   serves at the capture's cut, `payload` base64 of the v1 payload's JCS
+///   bytes, `attestation` base64 of the node's signed attestation file, and
+///   the state, the delivered frontier and the governance heads come from
+///   one pass of the event loop. 501 on an ungoverned node, 409 when the node
+///   has no signing key or the model no rules digest to name
 ///
 /// Unscoped endpoints, which answer for the node's default log:
 /// - `POST /api/op`              submit an operation (JSON body = serialized op)
@@ -281,6 +292,8 @@ enum ModelLeaf {
     Metrics,
     /// `version`: the delivered frontier, as JCS bytes.
     Version,
+    /// `capture`: one v1 version of the model, in a base64 envelope.
+    Capture,
 }
 
 /// The route a request names. Parsed from the path split on `/`, so that
@@ -380,6 +393,10 @@ fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
             id,
             leaf: ModelLeaf::Version,
         },
+        (&Method::Get, ["api", "model", id, "capture"]) => Route::Model {
+            id,
+            leaf: ModelLeaf::Capture,
+        },
         _ => Route::Unknown,
     }
 }
@@ -450,6 +467,53 @@ fn frontier_jcs(mut frontier: Vec<(String, usize)>) -> Result<String, String> {
 
 fn timeout() -> Reply {
     error(504, "timeout")
+}
+
+/// The capture envelope of one [`CaptureRead`] (DT.16): the export is the
+/// state serialized exactly as the state route serializes it, and the
+/// payload, digest and attestation are written by
+/// [`crate::version`]'s producer, the functions note 27's vectors are
+/// checked against. `Err` holds the status and the reason.
+#[cfg(feature = "crypto")]
+fn capture_envelope(model_id: &str, read: CaptureRead) -> Result<serde_json::Value, (u16, String)> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    use crate::version;
+
+    let Some(session) = read.session else {
+        return Err((501, "this node runs without a governance plane".into()));
+    };
+    let Some(signer) = read.signer else {
+        return Err((
+            409,
+            "this node has no signing key, so it attests nothing".into(),
+        ));
+    };
+    let Some(rules) = read.rules_digest else {
+        return Err((
+            409,
+            "the model is not bound to a rules digest this node can name".into(),
+        ));
+    };
+    let export = read.state.to_string().into_bytes();
+    let frontier: Vec<(String, u64)> = read
+        .frontier
+        .into_iter()
+        .map(|(id, count)| (id, u64::try_from(count).unwrap_or(u64::MAX)))
+        .collect();
+    let payload = version::payload_v1(model_id, &rules, &export, &frontier, &session)
+        .map_err(|e| (500, format!("no v1 payload: {e}")))?;
+    let digest = version::version_digest(&payload);
+    let attestation = version::attestation(&signer, &digest, &session, &read.heads)
+        .map_err(|e| (500, format!("no attestation: {e}")))?;
+    Ok(json!({
+        "model_id": model_id,
+        "export": STANDARD.encode(&export),
+        "payload": STANDARD.encode(&payload),
+        "attestation": STANDARD.encode(&attestation),
+        "version_digest": digest,
+        "signer": signer.public().display_id(),
+    }))
 }
 
 fn op_result(result: &OpResult) -> Reply {
@@ -1171,6 +1235,20 @@ impl<O: NetworkOp> Api<O> {
                     None => timeout(),
                 }
             }
+            #[cfg(feature = "crypto")]
+            ModelLeaf::Capture => {
+                let model_id = log_id.as_str().to_owned();
+                match self.ask(|reply| ControlCmd::Capture { log_id, reply }) {
+                    Some(Some(read)) => match capture_envelope(&model_id, read) {
+                        Ok(envelope) => json_value(200, &envelope),
+                        Err((status, refused)) => error(status, refused),
+                    },
+                    Some(None) => not_found(),
+                    None => timeout(),
+                }
+            }
+            #[cfg(not(feature = "crypto"))]
+            ModelLeaf::Capture => not_governed(),
             ModelLeaf::Metamodel => match self.ask(|reply| ControlCmd::Binding { log_id, reply }) {
                 Some(Some(BoundDescriptor::Key(key))) => self.descriptor_for(Some(&key)),
                 Some(Some(BoundDescriptor::Unbound)) => self.descriptor_for(None),

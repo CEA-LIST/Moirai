@@ -36,6 +36,11 @@ pub mod relay_transport;
 pub mod state_transfer;
 pub mod tcp_transport;
 pub mod transport;
+/// The Detune version payload v1, its attestation and the verifier of both
+/// (DT.16; note 27 sections 4 to 6 and 10). Signed build only: an
+/// attestation is an Ed25519 signature by the node's governance key.
+#[cfg(feature = "crypto")]
+pub mod version;
 pub mod workload;
 
 /// The governance crate a governed node is configured with (`model_node`'s
