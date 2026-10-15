@@ -44,6 +44,15 @@ pub const SIGNATURE_LEN: usize = SIGNATURE_LENGTH;
 /// `MOIRAI_GOV_SEED=replica-a` is a legal and readable way to write it.
 pub const SEED_ENV: &str = "MOIRAI_GOV_SEED";
 
+/// Environment variable naming a file that holds a replica's seed as
+/// `gov-mint keygen` writes it: 64 lowercase hexadecimal characters,
+/// optionally followed by one newline (see [`ReplicaKeypair::from_seed_hex`]).
+///
+/// Unlike [`SEED_ENV`], this is a deployment's secret: the operator mounts the
+/// file into the one replica it belongs to, and the seed never appears in the
+/// replica's environment.
+pub const SEED_FILE_ENV: &str = "MOIRAI_GOV_SEED_FILE";
+
 /// Domain separator mixed into a seed derived from [`SEED_ENV`], so that the
 /// same string used as a seed here and as an input anywhere else in the system
 /// cannot produce a related key.
@@ -428,6 +437,24 @@ impl ReplicaKeypair {
         Self {
             signing: SigningKey::from_bytes(seed),
         }
+    }
+
+    /// Build a keypair from a seed written as 64 lowercase hexadecimal
+    /// characters, the form `gov-mint keygen` writes, or `None` for any other
+    /// text. The bytes are the seed itself, not a phrase to hash, so the
+    /// principal is the one `keygen` printed. One spelling only, as for
+    /// [`PublicKey::from_display_id`]; the caller strips a trailing newline.
+    pub fn from_seed_hex(text: &str) -> Option<Self> {
+        let text = text.as_bytes();
+        if text.len() != SEED_LENGTH * 2 {
+            return None;
+        }
+        let mut seed = [0u8; SEED_LENGTH];
+        for (byte, pair) in seed.iter_mut().zip(text.chunks_exact(2)) {
+            let [high, low] = pair else { return None };
+            *byte = (nibble(*high)? << 4) | nibble(*low)?;
+        }
+        Some(Self::from_seed(&seed))
     }
 
     /// Draw a fresh keypair from operating-system entropy.

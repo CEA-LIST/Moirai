@@ -152,10 +152,18 @@
 //! - `GOV_OPS`         — a JSON array of signed operations, applied at start in
 //!   any order (merged, so one that names a later one's predecessor is parked
 //!   until it arrives); the roster is pinned at the heads they leave
+//! - `MOIRAI_GOV_SEED_FILE` — a file holding this replica's seed as
+//!   `gov-mint keygen` writes it (64 lowercase hex characters, optionally one
+//!   newline); the key is `ReplicaKeypair::from_seed` of those 32 bytes, so the
+//!   principal is the one `keygen` printed. The deployment's way: the operator
+//!   mounts the file read-only into this replica alone, and the seed is never
+//!   in its environment. A file that cannot be read or is not of that form
+//!   stops the process, and its content is never echoed
 //! - `MOIRAI_GOV_SEED` — the phrase this replica's key is derived from
 //!   (`ReplicaKeypair::from_phrase`); unset, a fresh key is drawn. For rigs and
 //!   tests, which must name a principal before it exists; the phrase decides
-//!   the private key outright, so it is never a deployment's secret
+//!   the private key outright, so it is never a deployment's secret. Setting
+//!   both variables is refused
 //!
 //! A governed replica's id is its key's principal (64 lowercase hex), and
 //! `REPLICA_ID` is then only a display name: peers name it by its principal in
@@ -218,6 +226,7 @@ use moirai_network::HashMap;
 use moirai_network::dashboard::DashboardConfig;
 use moirai_network::discovery::DiscoveryConfig;
 use moirai_network::generic::{LogReplica, Node, ServedDescriptor};
+use moirai_network::governance::key::{SEED_ENV, SEED_FILE_ENV};
 use moirai_network::governance::{GenesisCertificate, ReplicaKeypair, SharedPlane, SignedGovOp};
 use moirai_network::transport::TransportError;
 use moirai_protocol::log_id::LogId;
@@ -387,9 +396,38 @@ fn governance_from_env() -> Result<Option<Governance>, String> {
         .write()
         .pin_roster(&heads)
         .map_err(|e| format!("the configured roster cannot be pinned: {e}"))?;
-    let identity = ReplicaKeypair::from_env_or_generate()
-        .map_err(|e| format!("this replica has no signing identity: {e}"))?;
+    let identity = identity_from_env()?;
     Ok(Some(Governance { plane, identity }))
+}
+
+/// This replica's key: from the seed file `MOIRAI_GOV_SEED_FILE` names, else
+/// as `ReplicaKeypair::from_env_or_generate` draws it. No error names the
+/// file's content, only its path.
+fn identity_from_env() -> Result<ReplicaKeypair, String> {
+    let Some(path) = path_var(SEED_FILE_ENV) else {
+        return ReplicaKeypair::from_env_or_generate()
+            .map_err(|e| format!("this replica has no signing identity: {e}"));
+    };
+    if non_empty(SEED_ENV).is_some() {
+        return Err(format!(
+            "both {SEED_FILE_ENV} and {SEED_ENV} are set; a replica has one key"
+        ));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "{SEED_FILE_ENV}: the seed file {} cannot be read: {}",
+            path.display(),
+            e.kind()
+        )
+    })?;
+    let seed = text.strip_suffix('\n').unwrap_or(&text);
+    ReplicaKeypair::from_seed_hex(seed).ok_or_else(|| {
+        format!(
+            "{SEED_FILE_ENV}: the seed file {} does not hold 64 lowercase hex characters \
+             and at most one newline",
+            path.display()
+        )
+    })
 }
 
 /// How long a node told `PEERS_FILE` waits for the file to appear.
