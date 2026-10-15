@@ -314,9 +314,17 @@ fn keys_steps(cfg: &Config, c: &mut Checks) -> Result<Keys, String> {
         return Err("the seed files are not as registered".into());
     }
 
-    // K-IMAGE: the image was built before any seed of this run existed.
-    let created = docker(
-        &["image", "inspect", "-f", "{{.Created}}", &cfg.image_ref],
+    // K-IMAGE: the image was tagged by its build before any seed of this run
+    // existed. `Metadata.LastTagTime` is when a build last put the tag on it;
+    // `Created` can name an earlier build when BuildKit reuses cached layers.
+    let tagged = docker(
+        &[
+            "image",
+            "inspect",
+            "-f",
+            "{{.Metadata.LastTagTime}}",
+            &cfg.image_ref,
+        ],
         Duration::from_secs(20),
     )
     .stdout
@@ -324,10 +332,10 @@ fn keys_steps(cfg: &Config, c: &mut Checks) -> Result<Keys, String> {
     .to_owned();
     // Whole seconds, rounded up: `date +%s%3N` is not a millisecond clock on
     // this machine's uutils date (DT.01a's amendment A1).
-    let created_ms = run(
+    let tagged_ms = run(
         {
             let mut d = std::process::Command::new("date");
-            d.args(["-d", &created, "+%s"]);
+            d.args(["-d", &tagged, "+%s"]);
             d
         },
         Duration::from_secs(5),
@@ -350,9 +358,9 @@ fn keys_steps(cfg: &Config, c: &mut Checks) -> Result<Keys, String> {
         .unwrap_or(0);
     c.check(
         "K-IMAGE",
-        created_ms < earliest_seed,
+        tagged_ms < earliest_seed,
         format!(
-            "{} created {created} ({created_ms} ms); first seed written at {earliest_seed} ms",
+            "{} tagged by its build at {tagged} ({tagged_ms} ms); first seed written at {earliest_seed} ms",
             cfg.image_ref
         ),
     );
