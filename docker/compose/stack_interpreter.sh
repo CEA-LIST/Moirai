@@ -19,6 +19,10 @@ MOIRAI_ROOT="$(cd "$HERE/../.." && pwd)"
 
 INFRA_FILE="$HERE/infra.yml"
 REPLICA_FILE="$HERE/replica.yml"
+# Added to replica.yml only for a governed `up`: the session's governance, and
+# the replica's seed file mounted read-only.
+REPLICA_GOV_FILE="$HERE/replica-governed.yml"
+REPLICA_SEED_FILE="$HERE/replica-seed.yml"
 
 # A worktree checkout carries its branch in the directory name
 # (moirai-model-plane), and `rig.sh` builds `moirai-json-crdt-model-plane:test`
@@ -109,6 +113,16 @@ Options for `up`:
       --log-id HEX       the replica's default log (32 hex); every replica of a
                          session must agree
       --image NAME       replica image tag
+      --seed-file PATH   a governed replica's key: a seed file as
+                         `gov-mint keygen` writes it, mounted read-only into
+                         this replica alone (MOIRAI_GOV_SEED_FILE inside it);
+                         the seed never enters its environment or command
+
+  A governed replica takes its governance from two files named in the
+  environment, both public: GOV_GENESIS_FILE (one signed operation, as
+  `gov-mint genesis` writes it) and GOV_OPS_FILE (a JSON array, as
+  `gov-mint chain` prints it; optional). With neither, nor --seed-file, the
+  replica is ungoverned exactly as before.
 
 Everything takes SESSION_ID from the environment (default: stack), so a second
 session is `SESSION_ID=other stack_interpreter.sh ...` throughout.
@@ -279,11 +293,30 @@ ensure_crate() {
         "the generator reported success but $GENERATED_CRATE still looks incomplete."
 }
 
+# The commit a checkout is at, for the image's labels; `unknown` outside git.
+# A checkout with uncommitted changes is said so: the labels then name a commit
+# the image was not built from exactly, and the source manifest the image
+# carries is what tells the two apart.
+commit_of() {
+    local root=$1 commit
+    commit="$(git -C "$root" rev-parse HEAD 2>/dev/null)" || commit=unknown
+    if [ "$commit" != unknown ] && [ -n "$(git -C "$root" status --porcelain 2>/dev/null)" ]; then
+        say "$root has uncommitted changes; the image is built from them, labelled $commit" >&2
+    fi
+    printf '%s' "$commit"
+}
+
 build_image() {
+    local moirai_commit arachne_commit
+    moirai_commit="$(commit_of "$MOIRAI_ROOT")"
+    arachne_commit="$(commit_of "$ARACHNE_ROOT")"
     say "building $IMAGE from $BUILD_CONTEXT (the context holds both checkouts)"
+    say "labels: moirai $moirai_commit, arachne $arachne_commit"
     docker build \
         -f "$DOCKERFILE" \
         -t "$IMAGE" \
+        --label "org.cea-crdt.moirai.commit=$moirai_commit" \
+        --label "org.cea-crdt.arachne.commit=$arachne_commit" \
         --build-arg MOIRAI_DIR="$(basename "$MOIRAI_ROOT")" \
         --build-arg ARACHNE_DIR="$(basename "$ARACHNE_ROOT")" \
         "$BUILD_CONTEXT" \
@@ -327,9 +360,51 @@ infra_compose() {
 
 replica_project() { printf 'moirai-replica-%s' "$1"; }
 
+# A governed `up` (set by prepare_governance): the public governance, read
+# from its files, and the absolute path of the seed file to mount. The seed
+# file is never read here; model_node reads it inside the container.
+GOVERNED=
+GOV_GENESIS=
+GOV_OPS=
+SEED_PATH=
+
+prepare_governance() {
+    local seed=$1
+    if [ -z "${GOV_GENESIS_FILE:-}" ]; then
+        [ -z "${GOV_OPS_FILE:-}" ] || die "GOV_OPS_FILE is set without GOV_GENESIS_FILE."
+        [ -z "$seed" ] || die "--seed-file is for a governed replica: set GOV_GENESIS_FILE too."
+        return 0
+    fi
+    [ -f "$GOV_GENESIS_FILE" ] && [ -r "$GOV_GENESIS_FILE" ] \
+        || die "GOV_GENESIS_FILE '$GOV_GENESIS_FILE' is not a readable file."
+    GOV_GENESIS="$(cat "$GOV_GENESIS_FILE")"
+    [ -n "$GOV_GENESIS" ] || die "GOV_GENESIS_FILE '$GOV_GENESIS_FILE' is empty."
+    if [ -n "${GOV_OPS_FILE:-}" ]; then
+        [ -f "$GOV_OPS_FILE" ] && [ -r "$GOV_OPS_FILE" ] \
+            || die "GOV_OPS_FILE '$GOV_OPS_FILE' is not a readable file."
+        GOV_OPS="$(cat "$GOV_OPS_FILE")"
+    fi
+    GOVERNED=1
+    if [ -n "$seed" ]; then
+        [ -f "$seed" ] && [ -r "$seed" ] || die "--seed-file '$seed' is not a readable file."
+        # Compose resolves a relative bind source against the compose file's
+        # directory, so the mount is always given an absolute path.
+        SEED_PATH="$(cd "$(dirname "$seed")" && pwd)/$(basename "$seed")"
+    fi
+}
+
+# The compose files of one replica: replica.yml, then for a governed `up` the
+# governance override and, when it has one, the seed-file override.
+replica_files() {
+    printf '%s\n' -f "$REPLICA_FILE"
+    if [ -n "$GOVERNED" ]; then printf '%s\n' -f "$REPLICA_GOV_FILE"; fi
+    if [ -n "$SEED_PATH" ]; then printf '%s\n' -f "$REPLICA_SEED_FILE"; fi
+}
+
 replica_compose() {
-    local name=$1 port=$2
+    local name=$1 port=$2 files
     shift 2
+    mapfile -t files < <(replica_files)
     REPLICA_NAME="$name" \
     REPLICA_PROJECT="$(replica_project "$name")" \
     REPLICA_HTTP_PORT="$port" \
@@ -339,7 +414,10 @@ replica_compose() {
     SESSION_ID="$SESSION_ID" \
     LOG_ID="${LOG_ID:-1a7e9be511a7e9be511a7e9be511a7e9}" \
     METAMODEL_DIR="${METAMODEL_DIR-/metamodels}" \
-    docker compose -f "$REPLICA_FILE" "$@"
+    GOV_GENESIS="$GOV_GENESIS" \
+    GOV_OPS="$GOV_OPS" \
+    REPLICA_SEED_PATH="$SEED_PATH" \
+    docker compose "${files[@]}" "$@"
 }
 
 wait_healthy() {
@@ -406,7 +484,7 @@ cmd_infra_down() {
 
 cmd_up() {
     [ $# -gt 0 ] || die "usage: $0 up NAME --port N"
-    local name=$1 port=""
+    local name=$1 port="" seed=""
     shift
     case "$name" in
         -*) die "the replica name comes first: $0 up NAME --port N" ;;
@@ -414,6 +492,7 @@ cmd_up() {
     while [ $# -gt 0 ]; do
         case "$1" in
             -p|--port) port="$2"; shift ;;
+            --seed-file) seed="$2"; shift ;;
             --bin) REPLICA_BIN="$2"; shift ;;
             --bare) METAMODEL_DIR="" ;;
             --log-id) LOG_ID="$2"; shift ;;
@@ -430,6 +509,9 @@ cmd_up() {
     esac
 
     preflight
+    [ -f "$REPLICA_GOV_FILE" ] || die "replica-governed.yml not found at $REPLICA_GOV_FILE"
+    [ -f "$REPLICA_SEED_FILE" ] || die "replica-seed.yml not found at $REPLICA_SEED_FILE"
+    prepare_governance "$seed"
     require_image
     # A duplicate name is the failure the rig's `node` service had to design
     # around: two replicas with one id, upserted onto a single directory entry.
@@ -442,7 +524,7 @@ cmd_up() {
         "the session bridge '$NETWORK' does not exist; start the infrastructure first:" \
         "    $0 infra up"
 
-    say "starting replica '$name' (${REPLICA_BIN:-model_node}) on host port $port"
+    say "starting replica '$name' (${REPLICA_BIN:-model_node}) on host port $port${GOVERNED:+, governed}${SEED_PATH:+, its seed file mounted read-only}"
     replica_compose "$name" "$port" up -d
     wait_healthy "$name" || die "'$name' never became healthy; try: $0 logs $name"
     say "$name is up: http://localhost:$port/api/health"

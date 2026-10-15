@@ -1,0 +1,17 @@
+# A governed replica's key: added on top of replica.yml and
+# replica-governed.yml by `stack_interpreter.sh up NAME --seed-file PATH`.
+#
+# The seed file, as `gov-mint keygen` writes it, is bind-mounted read-only, the
+# file alone and nothing else from its directory, and `model_node` reads it
+# through `MOIRAI_GOV_SEED_FILE`. The seed itself is never in the replica's
+# environment, command, labels or this configuration: only the file's path is.
+
+services:
+  replica:
+    environment:
+      MOIRAI_GOV_SEED_FILE: /run/moirai/gov.seed
+    volumes:
+      - type: bind
+        source: "${REPLICA_SEED_PATH:?set by stack_interpreter.sh up --seed-file}"
+        target: /run/moirai/gov.seed
+        read_only: true
