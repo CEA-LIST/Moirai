@@ -365,7 +365,7 @@ if [ "$want_blob" = "$got_blob" ]; then pass "S3 DT.01a's demo/detune.env is unc
 prestart() { env -i PATH="$PATH" HOME="$HOME" DETUNE_COMPOSE_DIR="$COMPOSE_DIR" timeout 180 bash "$CHECK" "$ENV_FILE" "$@" 2>&1; }
 out="$(prestart "${GOOD_TRIPLETS[@]}")"; rc=$?
 { printf '$ DETUNE_COMPOSE_DIR=%s bash demo/prestart-check.sh %s %s\n' "$COMPOSE_DIR" "$ENV_FILE" "${GOOD_TRIPLETS[*]}"; printf '%s\nexit %d\n' "$out" "$rc"; } > "$EVIDENCE/prestart-check.txt"
-if [ "$rc" -eq 0 ]; then pass "S4 the pre-start check accepts the governed env file and the five replicas"; else fail "S4 the pre-start check refuses (exit $rc): $(printf '%s' "$out" | grep REFUSED | head -3 | tr '\n' ' ')"; fi
+if [ "$rc" -eq 0 ]; then pass "S4 the pre-start check accepts the governed env file and the five replicas"; else fail "S4 the pre-start check does not accept (exit $rc): $( { printf '%s\n' "$out" | grep REFUSED | head -3; printf '%s\n' "$out" | tail -1; } | tr '\n' ' ' | head -c 500)"; fi
 bare=(dt-alice 127.0.0.1:8181 detune_stack dt-bob 127.0.0.1:8182 detune_stack dt-carol 127.0.0.1:8183 detune_island dt-jo 127.0.0.1:8184 detune_stack dt-xavier 8185 detune_stack)
 out="$(prestart "${bare[@]}")"; rc=$?
 printf '%s\nexit %d\n' "$out" "$rc" > "$EVIDENCE/prestart-refuse-bare-port.txt"
@@ -391,6 +391,7 @@ SAMPLES="$EVIDENCE/editor-during.txt"
 sampler > "$SAMPLES" 2>&1 &
 SAMPLER_PID=$!
 SCEN="$LOGDIR/scenario.out"
+SCEN_START="$(now_ms)"
 if [ -n "${TESTBIN:-}" ] && [ -x "${TESTBIN:-}" ] && [ -n "$IMAGE_ID" ]; then
     (cd "$ROOT" && env DT15_STACK="$S" DT15_ENV_FILE="$ENV_FILE" DT15_OPDIR="$OPDIR" DT15_KEYDIR="$KEYDIR" \
         DT15_EVIDENCE="$EVIDENCE" DT15_GOV_MINT="$GOV_MINT_BIN" DT15_GOV_SUBMIT="$GOV_SUBMIT_BIN" DT15_WRITER_BIN="$WRITERBIN" \
@@ -403,6 +404,7 @@ else
     printf 'the scenario was not run: no test binary or no image\n' > "$SCEN"
     scen_rc=99
 fi
+SCEN_SECONDS=$(( ($(now_ms) - SCEN_START) / 1000 ))
 kill "$SAMPLER_PID" 2>/dev/null; wait "$SAMPLER_PID" 2>/dev/null; SAMPLER_PID=
 grep -E '^DT\.15 (CASE|CHECK|REPORT|SCENARIO)' "$SCEN" | cut -c1-900 | sed 's/^/  /'
 harness="$(grep -c 'DT.15 HARNESS ERROR' "$SCEN")"
@@ -429,9 +431,11 @@ if [ -z "$left" ]; then pass "T1 no dt-* container and no detune network after t
 started_bad="$(grep -E ' started_at=' "$SAMPLES" | sort -u | grep -vxF -f <(printf '%s\n' "$EDITOR_BEFORE_STARTED") | head -3)"
 nsamples="$(grep -c '^# [0-9]' "$SAMPLES")"
 now_started="$(editor_started)"
-if [ -z "$started_bad" ] && [ "$now_started" = "$EDITOR_BEFORE_STARTED" ] && [ "$nsamples" -ge 10 ]; then
-    pass "T2 alice, bob, bootnode and relay keep their StartedAt ($nsamples samples during the run, and after)"
-else fail "T2 the editor lanes' StartedAt moved: [$started_bad] after [$([ "$now_started" = "$EDITOR_BEFORE_STARTED" ] && echo same || echo changed)] ($nsamples samples)"; fi
+# At least one sample, and at least one per 10 s of the scenario.
+want_samples=$(( 1 + SCEN_SECONDS / 10 ))
+if [ -z "$started_bad" ] && [ "$now_started" = "$EDITOR_BEFORE_STARTED" ] && [ "$nsamples" -ge "$want_samples" ]; then
+    pass "T2 alice, bob, bootnode and relay keep their StartedAt ($nsamples samples over the scenario's $SCEN_SECONDS s, at least $want_samples; and after)"
+else fail "T2 the editor lanes' StartedAt: moved [$started_bad], after [$([ "$now_started" = "$EDITOR_BEFORE_STARTED" ] && echo same || echo changed)], $nsamples samples over $SCEN_SECONDS s (at least $want_samples)"; fi
 leak="$(grep -vE '^# [0-9]|started_at=' "$SAMPLES" | grep -vE '^editor-bootnode-detune \[\]$' | grep -E 'dt-|detune|[0-9a-f]{64}' | head -3)"
 if [ -z "$leak" ]; then pass "T3 no sample of the editor lanes names a demo replica, session or principal"; else fail "T3 the editor lanes saw the demo: $(printf '%s' "$leak" | tr '\n' ' ' | head -c 400)"; fi
 t0="$(now_ms)" same=0 reads=0 cur=''
