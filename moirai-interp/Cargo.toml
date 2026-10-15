@@ -56,6 +56,15 @@ base64 = "0.22"
 name = "model_node"
 required-features = ["network"]
 
+# DT.15's oracle: dt-xavier's writer runs inside a container of the governed
+# image (bookworm, glibc 2.36). A test harness links `std::process`, whose
+# `pidfd_spawnp` needs glibc 2.39, so this one target has no harness; without
+# `DT15_XAVIER_WRITER` its `main` exits 0 at once.
+[[test]]
+name = "dt15_xavier_writer"
+path = "tests/dt15_xavier_writer.rs"
+harness = false
+
 [features]
 # `serde` because the table travels inside the log (decision D2), `test_utils`
 # because the PO-Log lengths of `ip11` are read through `IsLogTest`. Neither
