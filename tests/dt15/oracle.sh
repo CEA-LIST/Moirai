@@ -473,7 +473,8 @@ done
 
 if [ "$MODE" = full ]; then
     out="$LOGDIR/dt16_oracle.out"
-    DT16_ROOT="$ROOT" DT16_LOGDIR="$LOGDIR/dt16" DT16_SCRATCH="$WORK/dt16" "$ROOT/tests/dt16/oracle.sh" > "$out" 2>&1
+    # A2: ED.10's and ED.16a's network tests read the Detune pair's descriptors, not the default ../arachne-model-plane.
+    ED10_DESCRIPTOR="$ARACHNE/examples/umlclass.metamodel.json" ED16A_DESCRIPTOR="$ARACHNE/examples/notation.metamodel.json" DT16_ROOT="$ROOT" DT16_LOGDIR="$LOGDIR/dt16" DT16_SCRATCH="$WORK/dt16" "$ROOT/tests/dt16/oracle.sh" > "$out" 2>&1
     line="$(tail -1 "$out")"
     if [ "$line" = "DT.16 ORACLE: PASS" ]; then pass "REG tests/dt16/oracle.sh in full (DT.16; DT.03; DT.14 in full with DT.21 in full and moirai-interp's network suite; moirai-crdt; json-editor-detune tsc, oxlint, unit and e2e)"
     else fail "REG tests/dt16/oracle.sh: ${line:-no verdict}"; fi
