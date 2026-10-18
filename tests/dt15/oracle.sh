@@ -416,7 +416,7 @@ for case in KEYS R1 MAIN END; do
     if [ "$total" = "$n" ] && [ "$passing" = "$n" ]; then pass "RUN $case $passing of $n checks PASS"
     else fail "RUN $case $passing of $total printed checks PASS; $n registered"; fi
 done
-if [ "$scen_rc" -eq 0 ] && grep -q '^test dt15_governed_stack \.\.\. ok' "$SCEN" && grep -q '^DT.15 SCENARIO: PASS' "$SCEN"; then
+if [ "$scen_rc" -eq 0 ] && grep -q '^running 1 test$' "$SCEN" && grep -q '^test dt15_governed_stack \.\.\. ' "$SCEN" && grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' "$SCEN" && grep -q '^DT.15 SCENARIO: PASS' "$SCEN"; then
     pass "RUN the scenario exits 0"
 else fail "RUN the scenario exits $scen_rc: $(grep -E '^(test |DT.15 SCENARIO)' "$SCEN" | tr '\n' ' ' | head -c 300)"; fi
 
