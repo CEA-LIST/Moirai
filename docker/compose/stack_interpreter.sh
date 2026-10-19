@@ -47,6 +47,16 @@ GENERATED_CRATE="$ARACHNE_ROOT/generated/json_crdt"
 ECORE="$ARACHNE_ROOT/examples/json.ecore"
 FORCE_REBUILD=0
 
+# The governed Detune demo's image pin (json-editor-detune demo/detune-governed.env
+# reads it, demo/prestart-check.sh checks the tag against it). Written by
+# `build` only, right after it tags the demo image, and never from the tag
+# itself: a tag moved any other way (a `docker tag`, a `docker build -t` by
+# hand, `rig.sh build`) no longer matches the pin and the pre-start check
+# refuses it. Three lines: DETUNE_IMAGE_ID=sha256:<id>,
+# DETUNE_MOIRAI_COMMIT=<commit>, DETUNE_ARACHNE_COMMIT=<commit>.
+DETUNE_DEMO_IMAGE=moirai-json-crdt-detune:test
+DETUNE_IMAGE_PIN_DEFAULT="${HOME:-}/.local/state/detune-demo/image.pin"
+
 NETWORK="${MOIRAI_STACK_NETWORK:-moirai_stack}"
 INFRA_PROJECT="${MOIRAI_INFRA_PROJECT:-moirai-infra}"
 SESSION_ID="${SESSION_ID:-stack}"
@@ -96,6 +106,12 @@ Options for `build`:
   normally already there. This builds from whatever is on disk, and generates
   it only when it is genuinely absent; it never overwrites a crate that exists.
   To regenerate one deliberately, that is `rig.sh generate --force`.
+
+  Building the governed Detune demo's image (moirai-json-crdt-detune:test)
+  records its pin, the id just built and the two commits it is labelled with,
+  in $DETUNE_IMAGE_PIN_FILE, else ~/.local/state/detune-demo/image.pin. So
+  does building any tag while DETUNE_IMAGE_PIN_FILE is set. "already built"
+  writes no pin.
 
 Options for `infra up`:
       --dashboard        also start the dashboard (host port 8090)
@@ -306,21 +322,44 @@ commit_of() {
     printf '%s' "$commit"
 }
 
+# Record the pin of the image just built: its id (as `docker build` reported
+# it) and the two commits it is labelled with. Written whole to a temporary file
+# beside the pin and moved over it, so a reader never sees half a pin.
+write_pin() { # id moirai-commit arachne-commit
+    local pin="${DETUNE_IMAGE_PIN_FILE:-}" tmp
+    if [ -z "$pin" ]; then
+        [ "$IMAGE" = "$DETUNE_DEMO_IMAGE" ] || return 0
+        pin="$DETUNE_IMAGE_PIN_DEFAULT"
+    fi
+    mkdir -p "$(dirname "$pin")" || die "cannot create the directory of the image pin $pin"
+    tmp="$(mktemp "$pin.XXXXXX")" || die "cannot write the image pin $pin"
+    printf 'DETUNE_IMAGE_ID=%s\nDETUNE_MOIRAI_COMMIT=%s\nDETUNE_ARACHNE_COMMIT=%s\n' "$1" "$2" "$3" > "$tmp" \
+        && chmod 0644 "$tmp" && mv -f "$tmp" "$pin" \
+        || { rm -f "$tmp"; die "cannot write the image pin $pin"; }
+    say "pinned $IMAGE as $1 in $pin"
+}
+
 build_image() {
-    local moirai_commit arachne_commit
+    local moirai_commit arachne_commit iidfile id
     moirai_commit="$(commit_of "$MOIRAI_ROOT")"
     arachne_commit="$(commit_of "$ARACHNE_ROOT")"
     say "building $IMAGE from $BUILD_CONTEXT (the context holds both checkouts)"
     say "labels: moirai $moirai_commit, arachne $arachne_commit"
+    iidfile="$(mktemp)" || die "cannot create a temporary file for the image id"
     docker build \
         -f "$DOCKERFILE" \
+        --iidfile "$iidfile" \
         -t "$IMAGE" \
         --label "org.cea-crdt.moirai.commit=$moirai_commit" \
         --label "org.cea-crdt.arachne.commit=$arachne_commit" \
         --build-arg MOIRAI_DIR="$(basename "$MOIRAI_ROOT")" \
         --build-arg ARACHNE_DIR="$(basename "$ARACHNE_ROOT")" \
         "$BUILD_CONTEXT" \
-        || die "the image build failed; see the docker output above."
+        || { rm -f "$iidfile"; die "the image build failed; see the docker output above."; }
+    id="$(cat "$iidfile")"
+    rm -f "$iidfile"
+    [ -n "$id" ] || die "docker build reported no image id for $IMAGE"
+    write_pin "$id" "$moirai_commit" "$arachne_commit"
 }
 
 cmd_build() {
