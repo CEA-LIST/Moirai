@@ -12,6 +12,7 @@ use ed25519_dalek::{
     SigningKey, VerifyingKey,
 };
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 
 use crate::error::GovernanceError;
 
@@ -444,12 +445,16 @@ impl ReplicaKeypair {
     /// text. The bytes are the seed itself, not a phrase to hash, so the
     /// principal is the one `keygen` printed. One spelling only, as for
     /// [`PublicKey::from_display_id`]; the caller strips a trailing newline.
+    ///
+    /// The bytes are decoded into a buffer that is wiped when it goes out of
+    /// scope, on the accepted path and on every refusal, so a text refused
+    /// half-way leaves no decoded seed bytes in this function's dead frame.
     pub fn from_seed_hex(text: &str) -> Option<Self> {
         let text = text.as_bytes();
         if text.len() != SEED_LENGTH * 2 {
             return None;
         }
-        let mut seed = [0u8; SEED_LENGTH];
+        let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
         for (byte, pair) in seed.iter_mut().zip(text.chunks_exact(2)) {
             let [high, low] = pair else { return None };
             *byte = (nibble(*high)? << 4) | nibble(*low)?;

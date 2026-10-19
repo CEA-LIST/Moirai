@@ -53,6 +53,10 @@ sha2 = "0.10"
 # source of ours; without it the failure would have to be flattened into a
 # string and the operating system's own reason lost.
 getrandom = { version = "0.3", features = ["std"], optional = true }
+# Wipes the seed `ReplicaKeypair::from_seed_hex` decodes, on every path out of
+# it. Not a new tree: `ed25519-dalek`'s default `zeroize` feature already
+# brings it, and its `SigningKey` wipes itself with it.
+zeroize = { version = "1", optional = true }
 # Library error types are enumerations with messages; writing the `Display` arm
 # by hand is how one drifts from its variant. Already in the lockfile.
 thiserror = "2.0"
@@ -77,7 +81,7 @@ base64 = "0.22"
 # trusting replicas, and the paper's ablation baseline. The lite build must
 # carry none of the curve crates, which `cargo tree` can check in one line.
 default = ["crypto"]
-crypto = ["dep:ed25519-dalek", "dep:curve25519-dalek", "dep:getrandom"]
+crypto = ["dep:ed25519-dalek", "dep:curve25519-dalek", "dep:getrandom", "dep:zeroize"]
 
 # The bootstrap tool mints in the mode it is built in: signed operations under
 # the default `crypto` feature, unsigned lite ones under

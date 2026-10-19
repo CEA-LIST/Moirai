@@ -21,6 +21,10 @@ moirai-semantics = { path = "../moirai-semantics" }
 # `moirai-network` depends on `moirai-crdt` and `moirai-protocol` and on
 # nothing else in the workspace, so there is no cycle.
 moirai-network = { path = "../moirai-network", optional = true }
+# `model_node` reads a replica's seed file into a buffer that is wiped when it
+# is dropped (DT.53). Already in the lockfile through `ed25519-dalek`; on with
+# `network`, as the example is.
+zeroize = { version = "1", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0.128" }
 # MOIRAI-FUZZ
@@ -81,5 +85,5 @@ fuzz = ["dep:moirai-fuzz", "dep:rand", "test_utils", "moirai-semantics/deepsize"
 # the crate stays a log and a table for every test that does not need a
 # socket; `serde` because a log that cannot be serialized cannot be
 # transferred, and a node that cannot transfer cannot be joined.
-network = ["dep:moirai-network", "serde"]
+network = ["dep:moirai-network", "dep:zeroize", "serde"]
 test_utils = ["dep:deepsize", "moirai-protocol/test_utils", "moirai-crdt/test_utils"]

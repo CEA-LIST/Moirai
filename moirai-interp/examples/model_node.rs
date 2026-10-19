@@ -158,7 +158,12 @@
 //!   principal is the one `keygen` printed. The deployment's way: the operator
 //!   mounts the file read-only into this replica alone, and the seed is never
 //!   in its environment. A file that cannot be read or is not of that form
-//!   stops the process, and its content is never echoed
+//!   stops the process, and its content is never echoed. Set without
+//!   `GOV_GENESIS` (unset or blank) it stops the process too, before the file
+//!   is read: a replica handed a key is meant to run governed, and starting it
+//!   ungoverned would leave its operator believing a gate is standing. The
+//!   file's text is read into one buffer allocated at its full size and wiped
+//!   when it is dropped, on every path
 //! - `MOIRAI_GOV_SEED` — the phrase this replica's key is derived from
 //!   (`ReplicaKeypair::from_phrase`); unset, a fresh key is drawn. For rigs and
 //!   tests, which must name a principal before it exists; the phrase decides
@@ -215,6 +220,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -232,6 +238,7 @@ use moirai_network::transport::TransportError;
 use moirai_protocol::log_id::LogId;
 use moirai_semantics::{from_descriptor, metamodel_digest};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 /// How other replicas reach this one's replication listener.
 ///
@@ -365,6 +372,13 @@ fn non_empty(name: &str) -> Option<String> {
 /// ungoverned while its operator believes a gate is standing.
 fn governance_from_env() -> Result<Option<Governance>, String> {
     let Some(certificate) = non_empty("GOV_GENESIS") else {
+        if let Some(path) = path_var(SEED_FILE_ENV) {
+            return Err(format!(
+                "{SEED_FILE_ENV} names a seed file ({}) but GOV_GENESIS is unset or blank; \
+                 a replica given a key does not start ungoverned",
+                path.display()
+            ));
+        }
         return Ok(None);
     };
     let genesis: SignedGovOp = serde_json::from_str(&certificate)
@@ -413,21 +427,51 @@ fn identity_from_env() -> Result<ReplicaKeypair, String> {
             "both {SEED_FILE_ENV} and {SEED_ENV} are set; a replica has one key"
         ));
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| {
+    let bytes = read_seed_file(&path).map_err(|e| {
         format!(
             "{SEED_FILE_ENV}: the seed file {} cannot be read: {}",
             path.display(),
             e.kind()
         )
     })?;
-    let seed = text.strip_suffix('\n').unwrap_or(&text);
-    ReplicaKeypair::from_seed_hex(seed).ok_or_else(|| {
-        format!(
-            "{SEED_FILE_ENV}: the seed file {} does not hold 64 lowercase hex characters \
+    let seed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    std::str::from_utf8(seed)
+        .ok()
+        .and_then(ReplicaKeypair::from_seed_hex)
+        .ok_or_else(|| {
+            format!(
+                "{SEED_FILE_ENV}: the seed file {} does not hold 64 lowercase hex characters \
              and at most one newline",
-            path.display()
-        )
-    })
+                path.display()
+            )
+        })
+}
+
+/// The most bytes read from a seed file: 64 characters and one newline, and
+/// one more, so that a longer file is seen to be longer and refused.
+const SEED_FILE_READ: usize = 67;
+
+/// The first [`SEED_FILE_READ`] bytes of the seed file at `path`, read
+/// straight into one heap buffer allocated at its full size and never grown,
+/// so no reallocation hands a block holding part of the text back to the
+/// allocator; the buffer is wiped when it is dropped, whatever the caller
+/// makes of its content. `std::fs::read_to_string` would do neither: its
+/// buffer grows, and on a file that is not UTF-8 it frees what it read.
+fn read_seed_file(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = Zeroizing::new(vec![0u8; SEED_FILE_READ]);
+    let mut len = 0;
+    while len < buffer.len() {
+        match file.read(&mut buffer[len..]) {
+            Ok(0) => break,
+            Ok(read) => len += read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // Shortening keeps the allocation, and the wipe covers its whole capacity.
+    buffer.truncate(len);
+    Ok(buffer)
 }
 
 /// How long a node told `PEERS_FILE` waits for the file to appear.
