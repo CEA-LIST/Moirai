@@ -9,13 +9,26 @@
 #     byte-identical to 9d1485f; every test path of 08b6791 byte-identical to 08b6791; the tree
 #     clean on akira/detune-component. Recorded, not gated: Mg's tree against
 #     `git merge-tree --write-tree <spec-commit> 9d1485f`.
+#     Ruling R1 (2026-10-23, vault spec/items/NW.18.md, "Ruling R1"): "every other commit" is
+#     every non-merge commit on HEAD's first-parent line since the spec commit, together with
+#     every non-merge commit in <spec-commit>..HEAD outside 9d1485f's history (the merge's second
+#     parent brings 9d1485f's own commits, which P0-MERGE fixes); the scope is read from the spec
+#     commit, never from the tree. One commit is allowed beside the scope: the ruling's own
+#     commit R, whose single path is tests/nw18/static.sh and whose static.sh is the registered
+#     one (STATIC_PIN below); the diff since the spec commit may then hold static.sh, provided
+#     static.sh at HEAD is the registered one. P0-STATIC-PIN: static.sh at HEAD, mode 100755, and
+#     the running script are that version. STATIC_PIN is the sha256 of this file with its value
+#     replaced by 64 zeros; the vault registers it and the file's own sha256.
 # P4  `cargo build -p moirai-network --lib --no-default-features` with the features
 #     crypto,zenoh; zenoh; crypto; none; and the default build: each exits 0. DT.11's R1: the lib
 #     tests of moirai-protocol, moirai-crdt, moirai-interp and moirai-network, one invocation, the
 #     list and statuses of tests/dt11/expected (r1_lib_425602e + protocol_governance_eab1c73).
 #     No `#[cfg(test)]` added in any */src/ file (each file's count as at 08b6791, 0 for a file
 #     08b6791 lacks). DEFAULT_TRANSPORT is TransportKind::Tcp. moirai-router's zenoh features
-#     inside moirai-network's.
+#     inside moirai-network's, as `cargo metadata` reads the manifests: the router's set is the
+#     union over every zenoh dependency it declares (any kind, any target), the network's is its
+#     normal zenoh dependency, each with `default` counted unless default-features = false; the
+#     router's set must be non-empty (ruling R1: the check never ran its positive path before).
 # Exit 0 only when every gated check passes. Cargo runs under the shared lock, -j 2, nice 10.
 set -uo pipefail
 export LC_ALL=C
@@ -28,6 +41,8 @@ OUT="${2:?out dir}"
 DETUNE=08b6791e070b98f523c872ee3da1321d1955d673
 ZENOH=9d1485f6786486c0c9f8837e678b7e0a050a3efb
 BRANCH=akira/detune-component
+SELF=tests/nw18/static.sh
+STATIC_PIN=edb7a4daaacd05d8b3dc9d199950460eaeb88a25f7caa21a33d5c6c00f8f2bdf
 mkdir -p "$OUT"
 export CARGO_BUILD_JOBS=2
 CARGO=(flock "$LOCK" nice -n 10 cargo)
@@ -59,17 +74,34 @@ else
     fail "P0-MERGE $n merge commits in $SPEC..HEAD, exactly one registered: $(printf '%s' "$merges" | tr '\n' ' ')"
 fi
 
-out_of_scope=''
-for c in $(G rev-list --no-merges "$SPEC..HEAD"); do
-    for p in $(G diff-tree --no-commit-id --name-only -r "$c"); do
-        grep -qxF "$p" "$HERE/scope.txt" || out_of_scope="$out_of_scope $c:$p"
-    done
+# Ruling R1: the walk, the scope as at the spec commit, and the one ruling commit R.
+ZEROS=0000000000000000000000000000000000000000000000000000000000000000
+pin_of() { sed -E "s/^STATIC_PIN=[0-9a-f]{64}\$/STATIC_PIN=$ZEROS/" | sha256sum | cut -c1-64; }
+registered() { # commit: its static.sh is the registered version, mode 100755
+    [ "$(G show "$1:$SELF" 2>/dev/null | pin_of)" = "$STATIC_PIN" ] && [ "$(G ls-tree "$1" -- "$SELF" | cut -c1-6)" = 100755 ]
+}
+scope="$(G show "$SPEC:tests/nw18/scope.txt" 2>/dev/null)"
+in_scope() { [ -n "$1" ] && printf '%s\n' "$scope" | grep -qxF -- "$1"; }
+walk="$( { G rev-list --first-parent --no-merges "$SPEC..HEAD"; G rev-list --no-merges "$SPEC..HEAD" "^$ZENOH"; } | sort -u)"
+out_of_scope=''; ruling=''
+for c in $walk; do
+    paths="$(G diff-tree --no-commit-id --name-only -r "$c")"
+    if [ "$paths" = "$SELF" ] && registered "$c"; then ruling="$ruling $c"; continue; fi
+    for p in $paths; do in_scope "$p" || out_of_scope="$out_of_scope $c:$p"; done
 done
+nr="$(printf '%s' "$ruling" | wc -w)"
+if [ "$nr" -gt 1 ]; then for c in $ruling; do out_of_scope="$out_of_scope $c:$SELF(one of $nr ruling commits, one allowed)"; done; fi
 for p in $(G diff --name-only "$SPEC" HEAD); do
-    grep -qxF "$p" "$HERE/scope.txt" || out_of_scope="$out_of_scope diff:$p"
+    if [ "$p" = "$SELF" ] && [ "$nr" = 1 ] && registered HEAD; then continue; fi
+    in_scope "$p" || out_of_scope="$out_of_scope diff:$p"
 done
-if [ -z "$out_of_scope" ]; then pass "P0-SCOPE every path changed since the spec commit is in tests/nw18/scope.txt ($(G diff --name-only "$SPEC" HEAD | wc -l) paths)"
-else fail "P0-SCOPE paths outside the scope:$out_of_scope"; fi
+nwalk="$(printf '%s\n' "$walk" | grep -c . || true)"
+if [ -z "$scope" ]; then fail "P0-SCOPE no tests/nw18/scope.txt at the spec commit $SPEC"
+elif [ -z "$out_of_scope" ]; then pass "P0-SCOPE every path changed since the spec commit is in the spec commit's tests/nw18/scope.txt or is $SELF by the ruling commit ($(G diff --name-only "$SPEC" HEAD | wc -l) paths; $nwalk commits walked; ruling commit:${ruling:- none})"
+else fail "P0-SCOPE paths outside the scope ($nwalk commits walked):$out_of_scope"; fi
+
+if registered HEAD && cmp -s <(G show "HEAD:$SELF") "${BASH_SOURCE[0]}"; then pass "P0-STATIC-PIN $SELF at HEAD (mode 100755) and the running script are ruling R1's registered version (pin $STATIC_PIN, file sha256 $(sha256sum < "${BASH_SOURCE[0]}" | cut -c1-64))"
+else fail "P0-STATIC-PIN $SELF is not ruling R1's registered version: HEAD's blob pin $(G show "HEAD:$SELF" 2>/dev/null | pin_of), mode $(G ls-tree HEAD -- "$SELF" | cut -c1-6), the running script's pin $(pin_of < "${BASH_SOURCE[0]}"), registered $STATIC_PIN"; fi
 
 mapfile -t zpaths < "$HERE/zenoh-test-paths.txt"
 if [ "${#zpaths[@]}" = 44 ] && G diff --quiet "$ZENOH" HEAD -- "${zpaths[@]}"; then pass "P0-ZENOH-TESTS the 44 Zenoh test paths are byte-identical to 9d1485f"
@@ -126,18 +158,39 @@ done < <(cd "$ROOT" && git ls-files | grep -E '^[^/]+/src/.*\.rs$')
 if [ -z "$added" ]; then pass "P4-NO-INLINE-TEST no #[cfg(test)] added in any */src/ file since 08b6791"
 else fail "P4-NO-INLINE-TEST #[cfg(test)] added:$added"; fi
 
-feat() { # manifest -> zenoh features, sorted
-    python3 -I - "$1" <<'PY'
-import re, sys
-text = open(sys.argv[1]).read()
-m = re.search(r'^zenoh\s*=\s*\{[^}]*features\s*=\s*\[([^\]]*)\]', text, re.M)
-print(" ".join(sorted(re.findall(r'"([^"]+)"', m.group(1)))) if m else print("none")
+# The manifests as Cargo reads them (they use TOML 1.1 inline tables, which Python's tomllib
+# refuses): each package's declared dependencies, with their features and default-features.
+(cd "$ROOT" && "${CARGO[@]}" metadata --format-version 1 --no-deps --locked) > "$OUT/p4-metadata.json" 2> "$OUT/p4-features.err"
+feat() { # package, all|normal -> its zenoh feature set, sorted ("none": no zenoh dependency, "empty": no feature)
+    python3 -I - "$OUT/p4-metadata.json" "$1" "$2" <<'PY'
+import json, sys
+path, name, which = sys.argv[1:4]
+with open(path) as f:
+    pkgs = [p for p in json.load(f)["packages"] if p["name"] == name]
+if len(pkgs) != 1:
+    print("none")
+    sys.exit(0)
+found = [d for d in pkgs[0]["dependencies"] if d["name"] == "zenoh"
+         and (which == "all" or (d["kind"] is None and d["target"] is None))]
+if not found:
+    print("none")
+    sys.exit(0)
+out = set()
+for d in found:
+    out.update(d["features"])
+    if d["uses_default_features"]:
+        out.add("default")
+print(" ".join(sorted(out)) if out else "empty")
 PY
 }
-rf="$(feat "$ROOT/moirai-router/Cargo.toml" 2>/dev/null)"; nf="$(feat "$ROOT/moirai-network/Cargo.toml" 2>/dev/null)"
-extra="$(comm -23 <(tr ' ' '\n' <<< "$rf" | sort) <(tr ' ' '\n' <<< "$nf" | sort) | tr '\n' ' ')"
-if [ -n "$rf" ] && [ "$rf" != none ] && [ -z "$(printf '%s' "$extra" | tr -d ' ')" ]; then pass "P4-ROUTER-FEATURES moirai-router's zenoh features [$rf] inside moirai-network's [$nf]"
-else fail "P4-ROUTER-FEATURES moirai-router [$rf], moirai-network [$nf], beyond: [$extra]"; fi
+rf="$(feat moirai-router all 2>> "$OUT/p4-features.err")"
+nf="$(feat moirai-network normal 2>> "$OUT/p4-features.err")"
+extra="$(comm -23 <(tr ' ' '\n' <<< "$rf" | sort -u) <(tr ' ' '\n' <<< "$nf" | sort -u) | tr '\n' ' ')"
+ok=1
+case "$rf" in ''|none|empty) ok=0 ;; esac
+case "$nf" in ''|none|empty) ok=0 ;; esac
+if [ "$ok" = 1 ] && [ -z "${extra// /}" ]; then pass "P4-ROUTER-FEATURES moirai-router's zenoh features [$rf] inside moirai-network's [$nf]"
+else fail "P4-ROUTER-FEATURES moirai-router [$rf], moirai-network [$nf], beyond: [$extra] $(grep -m2 -E 'rror' "$OUT/p4-features.err" | tr '\n' ' ' | head -c 300)"; fi
 
 if [ "$FAILS" -eq 0 ]; then echo "NW.18 STATIC: PASS"; exit 0; fi
 echo "NW.18 STATIC: FAIL ($FAILS failing checks)"
