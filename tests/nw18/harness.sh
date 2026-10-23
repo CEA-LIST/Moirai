@@ -30,7 +30,9 @@
 #   S  this run's env file (the governed demo's, with MOIRAI_IMAGE and DETUNE_IMAGE_PIN_FILE
 #      replaced and nothing else), and the unchanged pre-start check: accepts the five replicas,
 #      refuses a bare port and dt-carol on detune_stack, and refuses the historical pin.
-#   RUN DT.15's scenario (KEYS, R1, MAIN, END) with DT15_OPDIR and DT15_KEYDIR in scratch.
+#   RUN DT.15's scenario (KEYS, R1, MAIN, END) with DT15_OPDIR and DT15_KEYDIR in a test-owned
+#      operator directory created for the run beside the scratch root (the scenario refuses one inside
+#      the project, the scratch root or /tmp) and removed at the end; never the existing one.
 #   T  after the run: no demo container or network left, the editor lanes as before, no image
 #      built or removed during the run, key files private, no seed in any output, the vault or
 #      the three repositories.
@@ -112,7 +114,11 @@ for f in demo/prestart-check.sh demo/detune-governed.env demo/detune.env; do
 done
 
 mkdir -p "$OUT"
-EVIDENCE="$OUT/evidence"; WORK="$OUT/work"; PIN="$OUT/pin/image.pin"; OPDIR="$OUT/opdir"; KEYDIR="$OPDIR/keys"
+# The operator directory: test-owned, created here, removed at the end. DT.15's scenario refuses
+# one inside the project, the scratch root or /tmp (its K-DIR, F10 of DT.15's spec), so it sits
+# beside them, never the existing operator directory.
+RUN_ID="$(date +%Y%m%dT%H%M%S)-$$"
+EVIDENCE="$OUT/evidence"; WORK="$OUT/work"; PIN="$OUT/pin/image.pin"; OPDIR="$HOME/.cache/nw18-operator-$RUN_ID"; KEYDIR="$OPDIR/keys"
 ENV_FILE="$OUT/config/detune-governed-nw18.env"
 mkdir -p "$EVIDENCE" "$WORK"
 for p in "$PIN" "$OPDIR" "$ENV_FILE"; do [ -e "$p" ] && precondition "$p exists"; done
@@ -120,10 +126,14 @@ for p in "$PIN" "$OPDIR" "$KEYDIR" "$ENV_FILE"; do
     case "$(realpath -m "$p")" in
         "$HISTORICAL_PIN"|"$OPERATOR_DIR"*|"$DEMO_ENV"|"$TSREPO"/*|"$ROOT"/*|"$ARACHNE"/*|"$VAULT"/*) precondition "$p resolves into a protected place" ;;
     esac
+    case "$p" in
+        "$OPDIR"|"$KEYDIR") case "$(realpath -m "$p")" in /volatile/home/vp242103/Documents/Projects/cea-crdt/*|/volatile/home/vp242103/.cache/cea-crdt-scratch/*|/tmp/*) precondition "$p is inside the project, the scratch root or /tmp, which DT.15's scenario refuses" ;; esac ;;
+    esac
 done
 OWNED="$OUT/owned.txt"
 own() { printf '%s\n' "$*" >> "$OWNED"; }
 own "dir $OUT"
+own "operator-dir $OPDIR"
 for c in "${DT_CONTAINERS[@]}"; do own "reserved-container $c"; done
 for n in "${DT_NETWORKS[@]}"; do own "reserved-network $n"; done
 own "reserved-project detune-infra"
@@ -163,6 +173,7 @@ cleanup() {
         docker rmi "$TAG" >/dev/null 2>&1 && printf 'CLEANUP removed %s (%s)\n' "$TAG" "$IMAGE_ID"
     fi
     [ -d "$KEYDIR" ] && rm -rf "$KEYDIR" && printf 'CLEANUP removed the key directory\n'
+    grep -qxF "operator-dir $OPDIR" "$OWNED" 2>/dev/null && [ -d "$OPDIR" ] && rm -rf "$OPDIR" && printf 'CLEANUP removed this run'"'"'s operator directory %s\n' "$OPDIR"
     [ -n "${SAMPLER_PID:-}" ] && kill "$SAMPLER_PID" 2>/dev/null
     return 0
 }
@@ -249,14 +260,23 @@ else fail "Z1 HEAD $HEAD_M does not descend from 9d1485f: not the merged tree"; 
 zout="$EVIDENCE/zenoh-in-image.txt"
 cname="nw18-zenoh-probe-$$"
 own "container $cname"
-timeout 30 docker run --rm --name "$cname" --network none --entrypoint /usr/local/bin/model_node \
+# Detached, then waited for at most 30 s: an attached `docker run` under `timeout` outlives the
+# timeout when the process inside ignores the forwarded signal (seen at spec time).
+zrc=124
+if docker run -d --name "$cname" --network none --entrypoint /usr/local/bin/model_node \
     -e MOIRAI_TRANSPORT=zenoh -e BOOTNODE_URL=http://127.0.0.1:1 -e REPLICA_ID=nw18-probe -e LISTEN_PORT=0 -e HTTP_PORT=0 \
-    "$TAG" > "$zout" 2>&1
-zrc=$?
+    "$TAG" > /dev/null 2> "$zout.err"; then
+    for _ in $(seq 1 60); do
+        st="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$cname" 2>/dev/null)"
+        case "$st" in exited*) zrc="${st#exited }"; break ;; esac
+        sleep 0.5
+    done
+    docker logs "$cname" > "$zout" 2>&1
+else zrc=125; cat "$zout.err" > "$zout"; fi
 docker rm -f "$cname" >/dev/null 2>&1
 if [ "$zrc" -ne 0 ] && [ "$zrc" -ne 124 ] && grep -q BOOTNODE_URL "$zout" && ! grep -q 'Zenoh transport in session' "$zout"; then
     pass "Z2 the image's model_node under MOIRAI_TRANSPORT=zenoh refuses BOOTNODE_URL at start (exit $zrc): Zenoh is in the image"
-else fail "Z2 the image's model_node under MOIRAI_TRANSPORT=zenoh with BOOTNODE_URL: exit $zrc ($( [ $zrc = 124 ] && echo 'still running after 30 s'), output: $(head -c 300 "$zout" | tr '\n' ' ')"; fi
+else fail "Z2 the image's model_node under MOIRAI_TRANSPORT=zenoh with BOOTNODE_URL: exit $zrc ($( [ "$zrc" = 124 ] && echo 'still running after 30 s, then removed'), output: $(head -c 300 "$zout" | tr '\n' ' ')"; fi
 
 # ------------------------------------------------------------------ S
 mkdir -p "$(dirname "$ENV_FILE")"
@@ -355,7 +375,7 @@ else fail "T6b seeds found: $hits"; fi
 # ------------------------------------------------------------------ C
 trap - EXIT
 cleanup
-[ ! -e "$KEYDIR" ] && pass "C1 the key directory is removed" || fail "C1 the key directory remains"
+[ ! -e "$KEYDIR" ] && [ ! -e "$OPDIR" ] && pass "C1 this run's key and operator directories are removed" || fail "C1 this run's key or operator directory remains"
 if ! docker image inspect "$TAG" >/dev/null 2>&1; then pass "C2 $TAG ($IMAGE_ID) is removed"; else fail "C2 $TAG remains"; fi
 SNAP_AFTER="$(snapshot)"
 printf '%s\n' "$SNAP_AFTER" > "$EVIDENCE/protected-after.txt"
