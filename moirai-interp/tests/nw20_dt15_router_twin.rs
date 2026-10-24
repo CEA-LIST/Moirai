@@ -2272,6 +2272,65 @@ fn end_case(cfg: &Config, keys: Option<&Keys>, guard: &mut Guard<'_>) -> bool {
 }
 
 // -----------------------------------------------------------------------------
+// NW.20's spec-time rehearsal of the twin's router-side instruments
+// -----------------------------------------------------------------------------
+
+/// The twin's own `router_health`, `route_evidence` and router witness run on
+/// a router layout made by hand from existing binaries (`moirai-router`, and
+/// `model_node` given `MOIRAI_TRANSPORT=zenoh` explicitly) by
+/// `tests/nw20/rehearse_router.sh`: dt-alice and dt-bob peers on
+/// `detune_stack`, dt-carol a client alone on `detune_island`, dt-router on
+/// both. Not part of any claim: it shows the instruments' positive paths, the
+/// router's restart included, before the implementation exists (spec section
+/// 10). Without `NW20_REHEARSE` it returns at once.
+#[test]
+#[ignore = "NW.20's spec-time rehearsal of the twin's instruments, run by tests/nw20/rehearse_router.sh"]
+fn nw20_twin_instruments_rehearsal() {
+    if std::env::var("NW20_REHEARSE").is_err() {
+        return;
+    }
+    let cfg = Config::from_env();
+    let ids: Vec<String> = [ALICE, BOB, CAROL].iter().map(|n| n.to_string()).collect();
+    let mut all = true;
+    let mut say = |id: &str, ok: bool, detail: String| {
+        all &= ok;
+        println!("NW20 REHEARSE {id} {} {detail}", if ok { "PASS" } else { "FAIL" });
+    };
+    let (ok, d) = router_health(&cfg, None);
+    say("RHEALTH", ok, d);
+    let (ok, d) = await_evidence(&cfg, &[ALICE, BOB], &[CAROL]);
+    say("ROUTE", ok, d);
+    let (code, text) = run_witness(&cfg, &ids, 20_000);
+    say(
+        "WITNESS",
+        code == Some(0),
+        format!("exit {code:?}: {}", text.lines().filter(|l| l.starts_with("NW20 RW")).collect::<Vec<_>>().join(" | ")),
+    );
+    let stop = docker(&["stop", "-t", "2", ROUTER], Duration::from_secs(60));
+    let (ok, d) = route_evidence(&[ALICE, BOB], &[CAROL]);
+    say(
+        "CUT",
+        stop.ok() && !running(ROUTER) && !ok,
+        format!("router stopped {}; the evidence must not hold while it is down: {d}", stop.ok()),
+    );
+    thread::sleep(Duration::from_secs(5));
+    let start = docker(&["start", ROUTER], Duration::from_secs(60));
+    let t_start = now_ms();
+    let (ok, d) = router_health(&cfg, Some(t_start));
+    say("RHEALTH-AFTER", start.ok() && ok, d);
+    let (ok, d) = await_evidence(&cfg, &[ALICE, BOB], &[CAROL]);
+    say("ROUTE-AFTER", ok, d);
+    let (code, text) = run_witness(&cfg, &ids, 20_000);
+    say(
+        "WITNESS-AFTER",
+        code == Some(0),
+        format!("exit {code:?}: {}", text.lines().filter(|l| l.starts_with("NW20 RW")).collect::<Vec<_>>().join(" | ")),
+    );
+    println!("NW20 REHEARSE: {}", if all { "PASS" } else { "FAIL" });
+    assert!(all, "NW.20 twin instruments rehearsal failed");
+}
+
+// -----------------------------------------------------------------------------
 // NW.20: the stack script without DT.15's pin, the router's health, the route
 // evidence from the kernel's tables, the router witness
 // -----------------------------------------------------------------------------

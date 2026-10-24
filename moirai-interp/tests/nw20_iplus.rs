@@ -1,10 +1,12 @@
 //! NW.20, P7's positive control I+ (vault `spec/items/NW.20.md`, section 7):
 //! a Zenoh session of the candidate's own Zenoh (zenoh 1.10.1 with PR 2779,
 //! the workspace's vendored copy, the version every `model_node` and
-//! `moirai-router` of the branch is built with), opened in router mode on
-//! Zenoh's own defaults for everything else: multicast scouting on, on
-//! 224.0.0.224:7446, answering scouts, listening where a router listens by
-//! default. Ledgera's compiled configuration scouts that group and
+//! `moirai-router` of the branch is built with), opened in router mode,
+//! listening on `tcp/0.0.0.0:0` as Ledgera's own nodes listen (a router's
+//! default listener, `tcp/[::]:7447`, cannot bind in DT.25b's container,
+//! which has no IPv6: seen at spec time), on Zenoh's own defaults for
+//! everything else: multicast scouting on, on 224.0.0.224:7446, answering
+//! scouts. Ledgera's compiled configuration scouts that group and
 //! autoconnects to routers and peers, so a Ledgera node that can link to the
 //! candidate's Zenoh links to this session. If none does within the bound,
 //! "no link" in P7's arms proves nothing about configuration.
@@ -33,9 +35,11 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(60);
     let mut config = Config::default();
-    if let Err(e) = config.insert_json5("mode", "\"router\"") {
-        eprintln!("NW20 IPLUS ERROR mode: {e}");
-        std::process::exit(2);
+    for (key, value) in [("mode", "\"router\""), ("listen/endpoints", "[\"tcp/0.0.0.0:0\"]")] {
+        if let Err(e) = config.insert_json5(key, value) {
+            eprintln!("NW20 IPLUS ERROR {key}: {e}");
+            std::process::exit(2);
+        }
     }
     let session = match zenoh::open(config).wait() {
         Ok(s) => s,

@@ -34,7 +34,11 @@ that process's DETUNE_JSON_CRDT_NODE names exactly that port on 127.0.0.1 (the r
 app-to-paired-replica HTTP, note 44 finding 2); a UDP socket on port 7446 held by a moirai
 process. Unowned: an established socket on a moirai process's port whose owner is not found in
 any fd table, or a connection between a moirai process and one of class other: counted apart,
-and any makes the arm inconclusive.
+and any makes the arm inconclusive. One exception, found by the baseline at Pp: an unowned socket whose
+Moirai end is a model_node's HTTP port (the port its HTTP_PORT or its ports file names) is an HTTP request
+that opened or closed between the sampler's reads (the app's client opens one connection per request): it is
+classed http-unowned and recorded, since an HTTP listener cannot carry a Zenoh session. Owners are read
+before each table and read again once for any established socket still unowned.
 
 Writes <nw20-out>/pairs.jsonl, udp.jsonl, witness.jsonl, isolation.json (counts, the first I+
 link and its delay); exits with the harness's code.
@@ -208,8 +212,11 @@ class Sampler(threading.Thread):
         for s in tcp:
             if s["state"] == STATE_EST:
                 by_local[s["local"]] = s
+        if any(s["state"] == STATE_EST and s["inode"] not in owners for s in tcp):
+            owners.update(self.owners.scan())
         moirai_ports = {s["local"][1] for s in tcp if s["state"] == STATE_LISTEN
                         and owners.get(s["inode"], (0, ""))[1] == "moirai"}
+        moirai_http = {self.http_port_of(o[0]) for o in owners.values() if o[2] == "model_node"} - {0}
         for s in tcp:
             if s["state"] != STATE_EST:
                 continue
@@ -220,7 +227,8 @@ class Sampler(threading.Thread):
                 if (a is None and s["local"][1] in moirai_ports) or (a and a[1] == "moirai" and b is None and peer):
                     key = ("unowned", s["local"], s["remote"])
                     if key not in self.pairs:
-                        self.pairs[key] = {"t": now, "verdict": "unowned", "local": s["local"], "remote": s["remote"],
+                        verdict = "http-unowned" if s["local"][1] in moirai_http else "unowned"
+                        self.pairs[key] = {"t": now, "verdict": verdict, "local": s["local"], "remote": s["remote"],
                                            "a": a, "b": b}
                 continue
             if a[0] == b[0]:
