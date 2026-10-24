@@ -15,6 +15,8 @@
 #     every arm's container is DT.25b's (--network none, the pinned image, the same mounts);
 #   - DT25B_SCRATCH defaults to NW.20's scratch, and the run's verdict lines name the arm.
 # Usage: tests/nw20/dt25b/run.sh   (a load step: run it alone)
+#   NW20_DT25B_ARMS (default "L R IPLUS"); NW20_DT25B_WITNESS=record for the baseline at the
+#   TCP-default parent only (no Zenoh probe at a TCP listener), probe (the default) at ASSESS.
 set -uo pipefail
 
 NW20=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -320,7 +322,7 @@ if [ "${STAGE[BI2]}" = 0 ] && [ "${STAGE[BI3]}" = 0 ] && [ "${STAGE[BY2]}" = 0 ]
             -v /etc/ld.so.cache:/etc/ld.so.cache:ro -v "$W:$W" -v "$W/gateway:$W/gateway:ro" -v "$W/venv:$W/venv:ro" \
             -v "$W/bin:$W/bin:ro" -v "$W/bin-nw20:$W/bin-nw20:ro" -e HOME=/tmp --tmpfs /tmp \
             --entrypoint /usr/bin/python3 "$IMG" -I -B "$W/oracle/entry.py" --arm "$arm" --nw20-bin "$W/bin-nw20" \
-            --nw20-out "$W/nw20-$arm" -- --work "$W/h-$arm" \
+            --nw20-out "$W/nw20-$arm" --witness "${NW20_DT25B_WITNESS:-probe}" -- --work "$W/h-$arm" \
             --int-bin "$W/bin/int" --yrs-bin "$W/bin/yrs" --model-node "$W/bin/model_node" --rules "$W/rules" \
             --gateway "$W/gateway/code/apps" --venv "$W/venv" --uid "$(id -u)" --gid "$(id -g)" --part "$part" \
             2>&1 | tee "$W/logs/harness-$arm.log"

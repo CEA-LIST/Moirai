@@ -4,7 +4,7 @@ ledgera-detune c044cbe, unchanged) run in its --network none container with NW.2
 beside it, in the harness's own process, so its `cleanup` criterion (no process left but itself)
 still means what it meant.
 
-    entry.py --arm L|R|IPLUS --nw20-bin DIR --nw20-out DIR -- <dt25b_harness.py arguments>
+    entry.py --arm L|R|IPLUS --nw20-bin DIR --nw20-out DIR [--witness probe|record] -- <dt25b_harness.py arguments>
 
 Instruments, all reading the kernel and /proc from outside the processes under test:
   - the socket sampler (a thread): every SAMPLE_S, every TCP socket of the namespace
@@ -308,6 +308,9 @@ def main():
     ap.add_argument("--arm", choices=("L", "R", "IPLUS"), required=True)
     ap.add_argument("--nw20-bin", required=True)
     ap.add_argument("--nw20-out", required=True)
+    ap.add_argument("--witness", choices=("probe", "record"), default="probe",
+                    help="record: find every model_node but probe none (the baseline at the TCP-default "
+                         "parent, where a Zenoh probe dialling a TCP listener stalls that node's HTTP)")
     ap.add_argument("rest", nargs=argparse.REMAINDER)
     a = ap.parse_args()
     rest = a.rest[1:] if a.rest and a.rest[0] == "--" else a.rest
@@ -317,7 +320,7 @@ def main():
     import dt25b_harness as H  # noqa: E402  (the harness, copied beside this file, unchanged)
 
     sampler = Sampler(a.nw20_out, os.getpid())
-    witness = Witness(a.nw20_out, os.path.join(a.nw20_bin, "nw16a_witness_probe"))
+    witness = Witness(a.nw20_out, os.path.join(a.nw20_bin, "nw16a_witness_probe") if a.witness == "probe" else None)
     iplus = {"proc": None, "t": None}
     sampler.start()
     witness.start()
