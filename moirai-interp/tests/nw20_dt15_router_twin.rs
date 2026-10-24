@@ -2318,6 +2318,9 @@ fn nw20_twin_instruments_rehearsal() {
     let t_start = now_ms();
     let (ok, d) = router_health(&cfg, Some(t_start));
     say("RHEALTH-AFTER", start.ok() && ok, d);
+    // The freshness test can fail: a time a minute after the restart.
+    let (ok, d) = router_health(&cfg, Some(t_start + 60_000));
+    say("RHEALTH-STALE", !ok, format!("must not hold: {d}"));
     let (ok, d) = await_evidence(&cfg, &[ALICE, BOB], &[CAROL]);
     say("ROUTE-AFTER", ok, d);
     let (code, text) = run_witness(&cfg, &ids, 20_000);
@@ -2425,6 +2428,12 @@ fn z_no_live_route(metrics: &Value) -> bool {
             .is_none_or(|routes| routes.values().all(|r| r != &json!("zenoh")))
 }
 
+/// Docker's embedded DNS server, which listens on this address at a random
+/// port inside every container on a user-defined network (found by the
+/// spec-time rehearsal: dt-carol "listened" on a second port). Never a
+/// replication socket; left out of the route evidence.
+const DOCKER_DNS: &str = "127.0.0.11";
+
 /// One TCP socket of a container's network namespace.
 #[derive(Debug, Clone)]
 struct Sock {
@@ -2511,7 +2520,12 @@ fn route_evidence(peers: &[&str], clients: &[&str]) -> (bool, String) {
     let est = |name: &str| -> Option<Vec<Sock>> {
         sockets(name).map(|all| {
             all.into_iter()
-                .filter(|s| s.state == "01" && s.local_port != 8081)
+                .filter(|s| {
+                    s.state == "01"
+                        && s.local_port != 8081
+                        && s.local_ip != DOCKER_DNS
+                        && s.remote_ip != DOCKER_DNS
+                })
                 .collect()
         })
     };
@@ -2533,7 +2547,7 @@ fn route_evidence(peers: &[&str], clients: &[&str]) -> (bool, String) {
         let listening: BTreeSet<u16> = sockets(name)
             .unwrap_or_default()
             .into_iter()
-            .filter(|s| s.state == "0A")
+            .filter(|s| s.state == "0A" && s.local_ip != DOCKER_DNS)
             .map(|s| s.local_port)
             .collect();
         let this = to_router == 1 && others.is_empty() && listening.iter().all(|p| *p == 8081);
@@ -2675,10 +2689,12 @@ fn router_health(cfg: &Config, since: Option<u64>) -> (bool, String) {
         let v = inspect(ROUTER).unwrap_or(Value::Null);
         let up = v["State"]["Running"] == json!(true);
         let started = v["State"]["StartedAt"].as_str().unwrap_or("").to_owned();
-        let started_ms = run(
+        // Whole seconds: this machine's `date` (uutils) ignores the width of
+        // `%3N` and prints nanoseconds (found by the spec-time rehearsal).
+        let started_s = run(
             {
                 let mut c = Command::new("date");
-                c.args(["-d", &started, "+%s%3N"]);
+                c.args(["-d", &started, "+%s"]);
                 c
             },
             Duration::from_secs(5),
@@ -2687,7 +2703,9 @@ fn router_health(cfg: &Config, since: Option<u64>) -> (bool, String) {
         .trim()
         .parse::<u64>()
         .unwrap_or(0);
-        let fresh = since.is_none_or(|t| started_ms + 1000 >= t);
+        // Started no earlier than 2 s before `since`: a router left over from
+        // before the stop started minutes earlier.
+        let fresh = since.is_none_or(|t| started_s > 0 && started_s + 2 >= t / 1000);
         let listening = sockets(ROUTER).is_some_and(|all| {
             all.iter()
                 .any(|s| s.state == "0A" && s.local_port == ROUTER_PORT)
@@ -2699,7 +2717,7 @@ fn router_health(cfg: &Config, since: Option<u64>) -> (bool, String) {
         };
         let opened = code == Some(0) && text.contains("NW20 RW OPEN");
         last = format!(
-            "{ROUTER} running {up}, started {started} ({started_ms} ms; after {since:?}: {fresh}), LISTEN on {ROUTER_PORT} {listening}, a client session opened {opened}"
+            "{ROUTER} running {up}, started {started} ({started_s} s; no earlier than 2 s before {since:?} ms: {fresh}), LISTEN on {ROUTER_PORT} {listening}, a client session opened {opened}"
         );
         (up && fresh && listening && opened).then_some(())
     })
