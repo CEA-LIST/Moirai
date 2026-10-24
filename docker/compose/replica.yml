@@ -64,6 +64,11 @@ services:
       # passed on purpose: inside the container the API must bind 0.0.0.0, or
       # the published port stops answering.
       HTTP_ALLOWED_ORIGINS: "${HTTP_ALLOWED_ORIGINS:-}"
+      # This file alone is a TCP replica, registering with the bootnode, and
+      # says so rather than leaving the transport to the binary's default.
+      # `stack_interpreter.sh` adds `replica-zenoh.yml` for a replica on
+      # Zenoh, which states `zenoh` here instead.
+      MOIRAI_TRANSPORT: tcp
       BOOTNODE_URL: "${BOOTNODE_URL:-http://bootnode:7000}"
       SESSION_ID: "${SESSION_ID:-stack}"
       RECONCILE_SECS: "${RECONCILE_SECS:-5}"

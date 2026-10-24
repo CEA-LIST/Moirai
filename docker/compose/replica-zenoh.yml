@@ -1,0 +1,18 @@
+# A replica on Zenoh: added on top of replica.yml by `stack_interpreter.sh up`
+# when the transport it resolves is Zenoh, and never otherwise, so a TCP
+# replica's configuration is exactly replica.yml's.
+#
+# The router (`infra-router.yml`) introduces the replicas, so there is no
+# bootnode to register with: `BOOTNODE_URL` is removed, not left empty, and a
+# replica that kept one would refuse to start. A replica is a peer, linking
+# directly with the peers the router introduces, unless `ZENOH_MODE=client` is
+# set for its `up`, which `stack_interpreter.sh` passes on: a client reaches
+# everything through the router (a replica on a bridge of its own).
+
+services:
+  replica:
+    environment:
+      MOIRAI_TRANSPORT: zenoh
+      ZENOH_ROUTER: "tcp/router:7447"
+      ZENOH_MODE: "${ZENOH_MODE:-peer}"
+      BOOTNODE_URL: !reset null

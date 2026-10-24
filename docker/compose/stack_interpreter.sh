@@ -62,6 +62,19 @@ INFRA_PROJECT="${MOIRAI_INFRA_PROJECT:-moirai-infra}"
 SESSION_ID="${SESSION_ID:-stack}"
 BOOTNODE_HTTP_PORT="${BOOTNODE_HTTP_PORT:-7000}"
 
+# The transport, resolved as the binary resolves it (moirai-network's
+# transport_config.rs): MOIRAI_TRANSPORT `tcp` or `zenoh`, unset or empty the
+# binary's default, which BINARY_DEFAULT_TRANSPORT mirrors. The stack follows
+# the binary, and then states the transport it resolved in every replica it
+# starts, never leaving it to the image's default.
+#   tcp    infra.yml (bootnode, relay) and replica.yml
+#   zenoh  infra-router.yml (one router) and replica.yml + replica-zenoh.yml
+BINARY_DEFAULT_TRANSPORT=tcp
+TRANSPORT="${MOIRAI_TRANSPORT:-$BINARY_DEFAULT_TRANSPORT}"
+INFRA_ROUTER_FILE="$HERE/infra-router.yml"
+REPLICA_ZENOH_FILE="$HERE/replica-zenoh.yml"
+ROUTER_NAME="${MOIRAI_ROUTER_NAME:-router}"
+
 die() {
     printf '\nstack: %s\n' "$1" >&2
     shift
@@ -81,7 +94,8 @@ interpreted `model_node` unless `--bin network_node` says otherwise.
 
 Usage:  ./stack_interpreter.sh COMMAND [options]
 
-  infra up [options]          bootnode and relay (and optionally a dashboard)
+  infra up [options]          bootnode and relay under TCP, one router under
+                              Zenoh (and optionally a dashboard)
   infra down [--keep-network] stop them; remove the bridge if nothing is on it
   build [--rebuild]           build the replica image the rest of this runs on
   up NAME --port N [options]  start one replica, published on host port N
@@ -91,6 +105,19 @@ Usage:  ./stack_interpreter.sh COMMAND [options]
   logs NAME|infra [-f]        logs of one replica, or of the infrastructure
   urls                        the reachable URLs
   down-all                    every replica, then the infrastructure
+  config infra [options]      print, as JSON, the Compose configuration that
+  config up NAME --port N ... `infra up` or `up` with the same arguments and
+                              environment would use; starts, creates and
+                              changes nothing
+
+The transport: MOIRAI_TRANSPORT=tcp or zenoh; unset or empty, the binary's
+default. Under TCP the infrastructure is a bootnode and a relay (infra.yml)
+and every replica registers with the bootnode (replica.yml). Under Zenoh it
+is one router, MOIRAI_ROUTER_NAME (default router), on the session bridge
+with the alias `router` and no published port (infra-router.yml); every
+replica is told ZENOH_ROUTER=tcp/router:7447 and has no BOOTNODE_URL
+(replica-zenoh.yml), and is a peer unless ZENOH_MODE=client is set for its
+`up`. Every replica's environment states MOIRAI_TRANSPORT.
 
 Options for `build`:
       --rebuild          rebuild even if the image already exists
@@ -115,7 +142,8 @@ Options for `build`:
 
 Options for `infra up`:
       --dashboard        also start the dashboard (host port 8090)
-      --no-relay         no relay at all: the bootnode advertises none
+      --no-relay         no relay at all: the bootnode advertises none (TCP
+                         only; a Zenoh infrastructure has no relay)
       --image NAME       replica image tag (default: $MOIRAI_IMAGE, else
                          moirai-json-crdt<worktree suffix>:test)
 
@@ -147,8 +175,10 @@ Which file to use for what:
   docker-compose.yml   the measurement rig, one project, driven by rig.sh and
                        by experiments/. Untouched by this script.
   infra.yml            bootnode, relay, dashboard — the part that outlives a
-                       replica.
+                       replica, under TCP.
+  infra-router.yml     the router and the dashboard, the same part under Zenoh.
   replica.yml          exactly one replica, instantiated once per replica.
+  replica-zenoh.yml    added to replica.yml for a replica on Zenoh.
 
 Examples:
   ./stack_interpreter.sh infra up --dashboard
@@ -178,6 +208,23 @@ preflight() {
     preflight_docker
     [ -f "$INFRA_FILE" ] || die "infra.yml not found at $INFRA_FILE"
     [ -f "$REPLICA_FILE" ] || die "replica.yml not found at $REPLICA_FILE"
+    check_transport
+}
+
+# The transport resolved at the top, and the files and variables it needs.
+check_transport() {
+    case "$TRANSPORT" in
+        tcp) ;;
+        zenoh)
+            [ -f "$INFRA_ROUTER_FILE" ] || die "infra-router.yml not found at $INFRA_ROUTER_FILE"
+            [ -f "$REPLICA_ZENOH_FILE" ] || die "replica-zenoh.yml not found at $REPLICA_ZENOH_FILE"
+            case "${ZENOH_MODE:-}" in
+                ''|peer|client) ;;
+                *) die "ZENOH_MODE takes peer or client, got '${ZENOH_MODE}'" ;;
+            esac
+            ;;
+        *) die "MOIRAI_TRANSPORT takes tcp or zenoh, got '$TRANSPORT'" ;;
+    esac
 }
 
 require_image() {
@@ -390,11 +437,14 @@ cmd_build() {
 # --------------------------------------------------------------------------
 
 infra_compose() {
+    local file="$INFRA_FILE"
+    [ "$TRANSPORT" = zenoh ] && file="$INFRA_ROUTER_FILE"
     MOIRAI_IMAGE="$IMAGE" \
     MOIRAI_INFRA_PROJECT="$INFRA_PROJECT" \
     MOIRAI_STACK_NETWORK="$NETWORK" \
+    MOIRAI_ROUTER_NAME="$ROUTER_NAME" \
     BOOTNODE_HTTP_PORT="$BOOTNODE_HTTP_PORT" \
-    docker compose -f "$INFRA_FILE" "$@"
+    docker compose -f "$file" "$@"
 }
 
 replica_project() { printf 'moirai-replica-%s' "$1"; }
@@ -432,10 +482,12 @@ prepare_governance() {
     fi
 }
 
-# The compose files of one replica: replica.yml, then for a governed `up` the
-# governance override and, when it has one, the seed-file override.
+# The compose files of one replica: replica.yml, the Zenoh override under
+# Zenoh, then for a governed `up` the governance override and, when it has
+# one, the seed-file override.
 replica_files() {
     printf '%s\n' -f "$REPLICA_FILE"
+    if [ "$TRANSPORT" = zenoh ]; then printf '%s\n' -f "$REPLICA_ZENOH_FILE"; fi
     if [ -n "$GOVERNED" ]; then printf '%s\n' -f "$REPLICA_GOV_FILE"; fi
     if [ -n "$SEED_PATH" ]; then printf '%s\n' -f "$REPLICA_SEED_FILE"; fi
 }
@@ -456,6 +508,7 @@ replica_compose() {
     GOV_GENESIS="$GOV_GENESIS" \
     GOV_OPS="$GOV_OPS" \
     REPLICA_SEED_PATH="$SEED_PATH" \
+    ZENOH_MODE="${ZENOH_MODE:-peer}" \
     docker compose "${files[@]}" "$@"
 }
 
@@ -476,28 +529,41 @@ wait_healthy() {
 # infra
 # --------------------------------------------------------------------------
 
-cmd_infra_up() {
-    local profiles=()
+# The options of `infra up` (and `config infra`), into INFRA_PROFILES.
+INFRA_PROFILES=()
+parse_infra_up() {
     while [ $# -gt 0 ]; do
         case "$1" in
-            --dashboard) profiles+=(--profile dashboard) ;;
-            --no-relay) export RELAY_ADDR="" ;;
+            --dashboard) INFRA_PROFILES+=(--profile dashboard) ;;
+            --no-relay)
+                [ "$TRANSPORT" = tcp ] || die "--no-relay is for the TCP infrastructure; under Zenoh there is no relay."
+                export RELAY_ADDR=""
+                ;;
             --image) IMAGE="$2"; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "unknown option for 'infra up': $1" ;;
         esac
         shift
     done
+}
+
+cmd_infra_up() {
+    parse_infra_up "$@"
     preflight
     require_image
     ensure_network
-    say "starting the infrastructure (project $INFRA_PROJECT, image $IMAGE)"
-    infra_compose "${profiles[@]}" up -d
-    wait_healthy "${MOIRAI_BOOTNODE_NAME:-bootnode}" \
-        || die "the bootnode never became healthy; try: $0 logs infra"
-    if [ "${RELAY_ADDR-relay:7100}" != "" ]; then
-        wait_healthy "${MOIRAI_RELAY_NAME:-relay}" \
-            || die "the relay never became healthy; try: $0 logs infra"
+    say "starting the infrastructure (project $INFRA_PROJECT, image $IMAGE, transport $TRANSPORT)"
+    infra_compose "${INFRA_PROFILES[@]}" up -d
+    if [ "$TRANSPORT" = zenoh ]; then
+        wait_healthy "$ROUTER_NAME" \
+            || die "the router never became ready; try: $0 logs infra"
+    else
+        wait_healthy "${MOIRAI_BOOTNODE_NAME:-bootnode}" \
+            || die "the bootnode never became healthy; try: $0 logs infra"
+        if [ "${RELAY_ADDR-relay:7100}" != "" ]; then
+            wait_healthy "${MOIRAI_RELAY_NAME:-relay}" \
+                || die "the relay never became healthy; try: $0 logs infra"
+        fi
     fi
     cmd_urls
 }
@@ -521,16 +587,22 @@ cmd_infra_down() {
 # replicas
 # --------------------------------------------------------------------------
 
-cmd_up() {
+# The arguments of `up` (and `config up`): UP_NAME, UP_PORT, then the
+# replica's governance prepared from the environment and --seed-file. Reads
+# files only; starts, creates and changes nothing.
+UP_NAME=
+UP_PORT=
+parse_up() {
     [ $# -gt 0 ] || die "usage: $0 up NAME --port N"
-    local name=$1 port="" seed=""
+    local seed=""
+    UP_NAME=$1
     shift
-    case "$name" in
+    case "$UP_NAME" in
         -*) die "the replica name comes first: $0 up NAME --port N" ;;
     esac
     while [ $# -gt 0 ]; do
         case "$1" in
-            -p|--port) port="$2"; shift ;;
+            -p|--port) UP_PORT="$2"; shift ;;
             --seed-file) seed="$2"; shift ;;
             --bin) REPLICA_BIN="$2"; shift ;;
             --bare) METAMODEL_DIR="" ;;
@@ -541,7 +613,7 @@ cmd_up() {
         esac
         shift
     done
-    [ -n "$port" ] || die "a replica needs a published HTTP port: $0 up $name --port 8081"
+    [ -n "$UP_PORT" ] || die "a replica needs a published HTTP port: $0 up $UP_NAME --port 8081"
     case "${REPLICA_BIN:-model_node}" in
         model_node|network_node) ;;
         *) die "--bin takes model_node or network_node, got '${REPLICA_BIN}'" ;;
@@ -551,6 +623,11 @@ cmd_up() {
     [ -f "$REPLICA_GOV_FILE" ] || die "replica-governed.yml not found at $REPLICA_GOV_FILE"
     [ -f "$REPLICA_SEED_FILE" ] || die "replica-seed.yml not found at $REPLICA_SEED_FILE"
     prepare_governance "$seed"
+}
+
+cmd_up() {
+    parse_up "$@"
+    local name=$UP_NAME port=$UP_PORT
     require_image
     # A duplicate name is the failure the rig's `node` service had to design
     # around: two replicas with one id, upserted onto a single directory entry.
@@ -563,7 +640,7 @@ cmd_up() {
         "the session bridge '$NETWORK' does not exist; start the infrastructure first:" \
         "    $0 infra up"
 
-    say "starting replica '$name' (${REPLICA_BIN:-model_node}) on host port $port${GOVERNED:+, governed}${SEED_PATH:+, its seed file mounted read-only}"
+    say "starting replica '$name' (${REPLICA_BIN:-model_node}) on host port $port, transport $TRANSPORT$([ "$TRANSPORT" = zenoh ] && printf ' (%s)' "${ZENOH_MODE:-peer}")${GOVERNED:+, governed}${SEED_PATH:+, its seed file mounted read-only}"
     replica_compose "$name" "$port" up -d
     wait_healthy "$name" || die "'$name' never became healthy; try: $0 logs $name"
     say "$name is up: http://localhost:$port/api/health"
@@ -634,6 +711,10 @@ cmd_ls() {
     [ "$found" -eq 1 ] || printf '  (none)\n'
 
     printf '\ndirectory (session %s):\n' "$SESSION_ID"
+    if [ "$TRANSPORT" = zenoh ]; then
+        printf '  (none under Zenoh: the router %s introduces the replicas)\n\n' "$ROUTER_NAME"
+        return
+    fi
     local roster
     if roster="$(curl -fsS --max-time 3 "http://localhost:$BOOTNODE_HTTP_PORT/session/$SESSION_ID/peers" 2>/dev/null)"; then
         printf '%s' "$roster" | sed 's/},{/}\n{/g' | sed 's/^/  /'
@@ -645,7 +726,11 @@ cmd_ls() {
 }
 
 cmd_urls() {
-    printf '\n  bootnode   http://localhost:%s/session/%s/peers\n' "$BOOTNODE_HTTP_PORT" "$SESSION_ID"
+    if [ "$TRANSPORT" = zenoh ]; then
+        printf '\n  router     tcp/router:7447 on %s (%s, no published port)\n' "$NETWORK" "$ROUTER_NAME"
+    else
+        printf '\n  bootnode   http://localhost:%s/session/%s/peers\n' "$BOOTNODE_HTTP_PORT" "$SESSION_ID"
+    fi
     if docker container inspect "${MOIRAI_DASHBOARD_NAME:-dashboard}" >/dev/null 2>&1; then
         printf '  dashboard  http://localhost:%s/\n' "${DASHBOARD_PORT:-8090}"
     fi
@@ -667,6 +752,34 @@ cmd_logs() {
     else
         docker logs "$@" "$target"
     fi
+}
+
+# --------------------------------------------------------------------------
+# config: the dry run
+#
+# What `infra up` or `up` with the same arguments and environment would hand
+# Compose, printed as `docker compose config --format json` prints it: the same
+# files, profiles and variables, through the same functions. Only the JSON goes
+# to stdout. It starts, creates and changes nothing: no image, network or
+# container is required to exist, none is created, and nothing is pinned.
+# --------------------------------------------------------------------------
+
+cmd_config() {
+    [ $# -gt 0 ] || die "usage: $0 config infra [options] | config up NAME --port N [options]"
+    local what=$1
+    shift
+    case "$what" in
+        infra)
+            parse_infra_up "$@"
+            preflight
+            infra_compose "${INFRA_PROFILES[@]}" config --format json
+            ;;
+        up)
+            parse_up "$@"
+            replica_compose "$UP_NAME" "$UP_PORT" config --format json
+            ;;
+        *) die "unknown 'config' subcommand: $what (infra or up)" ;;
+    esac
 }
 
 # --------------------------------------------------------------------------
@@ -692,6 +805,7 @@ case "$command" in
     ls|status) cmd_ls "$@" ;;
     urls) cmd_urls "$@" ;;
     logs) cmd_logs "$@" ;;
+    config) cmd_config "$@" ;;
     -h|--help|help) usage ;;
     *) die "unknown command: $command" "Try: $0 --help" ;;
 esac
