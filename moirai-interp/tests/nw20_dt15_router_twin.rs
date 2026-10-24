@@ -2384,14 +2384,23 @@ fn hex_ip(hex: &str) -> String {
     format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
 }
 
-/// Every TCP socket of `name`'s namespace, from `/proc/net/tcp` and
-/// `/proc/net/tcp6` read inside it (`docker exec`); `None` if unreadable.
+/// Every TCP socket of `name`'s namespace, from `/proc/net/tcp` and, when the
+/// namespace has one, `/proc/net/tcp6`, read inside it (`docker exec`);
+/// `None` if the IPv4 table cannot be read. Docker's containers have no
+/// `/proc/net/tcp6` when IPv6 is off (seen in the red proof: a `cat` of both
+/// exits 1 there).
 fn sockets(name: &str) -> Option<Vec<Sock>> {
     let ran = docker(
-        &["exec", name, "cat", "/proc/net/tcp", "/proc/net/tcp6"],
+        &[
+            "exec",
+            name,
+            "sh",
+            "-c",
+            "cat /proc/net/tcp && { cat /proc/net/tcp6 2>/dev/null; true; }",
+        ],
         Duration::from_secs(20),
     );
-    if !ran.ok() {
+    if !ran.ok() || !ran.stdout.contains("local_address") {
         return None;
     }
     let mut out = Vec::new();
