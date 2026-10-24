@@ -249,6 +249,19 @@ def main():
                 continue
             if node["report"] is None and alive:
                 r = ports_of(node["env"].get("PORTS_FILE"), pid)
+                lp = node["env"].get("LISTEN_PORT", "")
+                if r is None and not node["env"].get("PORTS_FILE") and lp.isdigit() and int(lp) and listens(pid, int(lp)):
+                    # No PORTS_FILE (Arachne's model_plane gives a fixed LISTEN_PORT): the
+                    # report is the kernel's, a LISTEN socket of this pid on LISTEN_PORT, written
+                    # as a ports file of the watcher's own for the probe.
+                    synth = os.path.join(a.out, f"{pid}-{node['start']}.ports.json")
+                    hp = node["env"].get("HTTP_PORT", "0")
+                    with open(synth, "w") as f:
+                        json.dump({"replica_id": node["env"].get("REPLICA_ID", ""), "pid": pid,
+                                   "listen_port": int(lp), "http_port": int(hp) if hp.isdigit() else None}, f)
+                    node["env"]["PORTS_FILE"] = synth
+                    node["synthetic_report"] = True
+                    r = ports_of(synth, pid)
                 if r and r.get("listen_port"):
                     node["report"] = r
                     node["report_ms"] = now_ms()

@@ -176,8 +176,10 @@ f="$(grep -E '^test result' "$log" | awk '{s += $6} END {print s + 0}')"
 if [ -z "$missing" ] && grep -q '^test result' "$log" && [ "$f" = 0 ] && ! grep -q 'error: could not compile' "$log" && ! grep -q 'E2E-SKIP' "$log"; then
     verdict INT PASS "moirai-interp --features network, the lib and $(( ${#targets[@]} / 2 )) manifest targets, $p passed, 0 failed, no E2E-SKIP"
 else verdict INT FAIL "$p passed, $f failed; missing targets [$missing]; $(grep -m3 -E '^error|FAILED|E2E-SKIP' "$log" | tr '\n' ' ' | head -c 300)"; fi
+printf 'INT-N3\n' > "$OUT/watch/step"
 (cd "$ROOT" && MOIRAI_E2E_INTERP_NODE_BIN="$PIN" "${CARGO[@]}" test -j 2 --locked -p moirai-interp --features network \
     --test nw02_loopback_ports -- --exact "$QUARANTINED") > "$OUT/quarantined.log" 2>&1
+printf 'INT\n' > "$OUT/watch/step"
 log "REPORT quarantined $QUARANTINED: $(grep -E '^test result|set-up' "$OUT/quarantined.log" | head -2 | tr '\n' ' ' | head -c 300)"
 fi
 

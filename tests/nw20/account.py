@@ -8,13 +8,14 @@ the witness. A node is:
   - live: it reported its ports and lived at least LIVE_MS after the report;
   - short: it reported and was gone within LIVE_MS (a test that stops a node at once, DT.53's
     started cases, a node lost to NW.16a's P5b gap); counted apart, never witnessed here;
-  - refused: it never reported and exited (an expected refusal, DT.53's five, or a node that
-    failed to start; the test that started it says which);
+  - unreported: it never reported and exited (an expected refusal, a node started without a
+    PORTS_FILE and a fixed port the watcher cannot read, or a node that failed to start; the
+    test that started it says which);
   - running-unreported: it never reported and was alive when the watcher stopped.
 
   account.py table <nodes.jsonl>
       the counts per step, target and intended transport, and per class (the baseline tables).
-  account.py judge <nodes.jsonl> <pins.tsv> --mode h|rehearsal
+  account.py judge <nodes.jsonl> <pins.tsv> --mode h|rehearsal|pins
       exit 0 only when:
       W1 (h)         every live node whose intended transport is default or zenoh and which is
                      not a client is witnessed: its probe line holds `token=`;
@@ -23,9 +24,11 @@ the witness. A node is:
       W2             no live node intended default or zenoh carries a capture (silent after
                      its report: a stall suspect);
       W3             for every row of pins.tsv, the number of nodes started in that step by that
-                     target with MOIRAI_TRANSPORT=tcp is the registered count, and the number
-                     started there without it is the registered count of the row;
+                     target with MOIRAI_TRANSPORT=tcp is the registered count (`+N`: at least N,
+                     for nodes that may live under the watcher's reach), and the number started
+                     there without it is the registered count of the row (`+N` likewise);
       W4             no node names a transport other than tcp or zenoh.
+      --mode pins judges W3 and W4 only (a run whose watcher only records: P3, P4).
 """
 import collections
 import json
@@ -45,7 +48,7 @@ def klass(n):
         if end is not None and end - n["report_ms"] < LIVE_MS:
             return "short"
         return "live"
-    return "refused" if n.get("exit_ms") is not None else "running-unreported"
+    return "unreported" if n.get("exit_ms") is not None else "running-unreported"
 
 
 def witnessed(n):
@@ -71,13 +74,13 @@ def pins(path):
             if not line.strip() or line.startswith("#"):
                 continue
             site, step, target, tcp, other = line.rstrip("\n").split("\t")[:5]
-            rows.append((site, step, target, int(tcp), int(other)))
+            rows.append((site, step, target, tcp, other))
     return rows
 
 
 def judge(nodes, pin_rows, mode):
     bad = []
-    probed = ("zenoh", "default") if mode == "h" else ("zenoh",)
+    probed = ("zenoh", "default") if mode == "h" else ("zenoh",) if mode == "rehearsal" else ()
     live_probed = [n for n in nodes if klass(n) == "live" and n["intended"] in probed and not n.get("client")]
     for n in live_probed:
         if not witnessed(n):
@@ -92,7 +95,9 @@ def judge(nodes, pin_rows, mode):
     for site, step, target, tcp, other in pin_rows:
         got_tcp, got_other = count[(step, target, "tcp")], count[(step, target, "other")]
         line = f"W3 {site} step {step} target {target}: tcp {got_tcp} (registered {tcp}), other {got_other} (registered {other})"
-        if got_tcp != tcp or got_other != other:
+        def meets(got, want):
+            return got >= int(want[1:]) if want.startswith("+") else got == int(want)
+        if not (meets(got_tcp, tcp) and meets(got_other, other)):
             bad.append(line + " NOT AS REGISTERED")
         else:
             print("PASS " + line)

@@ -1,0 +1,18 @@
+# NW.20's per-site accounting (vault spec/items/NW.20.md, section 4): for each pinned site, in
+# the step of the run that starts its nodes and by the test target that starts them, the number
+# of model_node processes started with MOIRAI_TRANSPORT=tcp and the number started without it,
+# as tests/nw20/watch.py counts them. Measured at the TCP-default parent Pp (baseline A for P2,
+# B for P3, M for P4) and registered here; `+N` reads "at least N" where nodes may live under
+# the watcher's reach. Columns: site, step, target, tcp, other.
+P-01	D03	dt03_frontier_l3	2	0
+P-01	INT	dt03_frontier_l3	2	0
+P-02	D21	dt13_model_node_discovery_l2	1	0
+P-02	INT	dt13_model_node_discovery_l2	1	0
+P-03	D14	dt14_governed_nodes_l3	3	8
+P-06	D16	dt16_capture_l3	2	0
+P-06	INT	dt16_capture_l3	2	0
+P-07	INT-N3	nw02_loopback_ports	+8	0
+P-09	D21	nw03_joiner_writes_l3	6	0
+P-09	INT	nw03_joiner_writes_l3	6	0
+P-10	INT	nw04_joiner_with_history_l3	0	0
+P-16	D21	dt21_door	2	3
