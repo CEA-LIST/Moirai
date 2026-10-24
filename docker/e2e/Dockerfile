@@ -29,7 +29,7 @@
 # Provenance. The image carries, under /usr/local/share/moirai/provenance/,
 # `sources.sha256` (every regular file the builder stage copied from the
 # context, by its path in the context, hashed before any build step) and
-# `binaries.sha256` (the five binaries the final stage ships, by their path in
+# `binaries.sha256` (the six binaries the final stage ships, by their path in
 # the image). `stack_interpreter.sh build` adds the labels
 # `org.cea-crdt.moirai.commit` and `org.cea-crdt.arachne.commit`, the HEADs of
 # the two checkouts; git at those commits, minus what the dockerignore file
@@ -61,8 +61,8 @@ RUN mkdir -p /provenance \
     && find "${MOIRAI_DIR}" "${ARACHNE_DIR}" -type f -print0 \
         | LC_ALL=C sort -z | xargs -0 sha256sum > /provenance/sources.sha256
 
-# The bootnode, the relay and the dashboard ship in the *same* image as the
-# replica rather than one of their own. They are small binaries, and one image
+# The bootnode, the relay, the router and the dashboard ship in the *same* image
+# as the replica rather than one of their own. They are small binaries, and one image
 # means the Compose rig, the e2e harness and whatever is watching cannot drift
 # onto different builds of the protocol — which, for a rig whose whole job is to
 # measure that protocol, is worth more than a few megabytes.
@@ -72,8 +72,12 @@ RUN mkdir -p /provenance \
 # is a property worth being able to state and merging a data path into it would
 # end that. Co-deploying them in one image is packaging; merging them would be
 # design.
+#
+# `moirai-router` is the Zenoh infrastructure (NW.20): the stack script runs it
+# in place of the bootnode and the relay when the replicas run on Zenoh. Same
+# Zenoh build as the replicas', from the same workspace and lock.
 WORKDIR /build/${MOIRAI_DIR}
-RUN cargo build -p moirai-bootnode -p moirai-relay -p moirai-dashboard
+RUN cargo build -p moirai-bootnode -p moirai-relay -p moirai-dashboard -p moirai-router
 
 # The interpreted replica. One build, and it never needs another: a metamodel
 # it has never seen arrives at run time through `POST /api/metamodels`. The
@@ -87,7 +91,7 @@ WORKDIR /build/${ARACHNE_DIR}/generated/json_crdt
 # build of the whole workspace costs several minutes per image rebuild.
 RUN cargo build --example network_node
 
-# The binary manifest: the five binaries the final stage ships, staged under
+# The binary manifest: the six binaries the final stage ships, staged under
 # the paths they take there and hashed under those paths, so the final stage
 # copies exactly the files the manifest records.
 WORKDIR /build
@@ -96,10 +100,11 @@ RUN mkdir -p /stage/usr/local/bin \
         "${MOIRAI_DIR}/target/debug/examples/model_node" \
         "${MOIRAI_DIR}/target/debug/moirai-bootnode" \
         "${MOIRAI_DIR}/target/debug/moirai-relay" \
+        "${MOIRAI_DIR}/target/debug/moirai-router" \
         "${MOIRAI_DIR}/target/debug/moirai-dashboard" \
         /stage/usr/local/bin/ \
     && cd /stage \
-    && for bin in model_node moirai-bootnode moirai-dashboard moirai-relay network_node; do \
+    && for bin in model_node moirai-bootnode moirai-dashboard moirai-relay moirai-router network_node; do \
         printf '%s  /usr/local/bin/%s\n' "$(sha256sum < "usr/local/bin/$bin" | cut -d' ' -f1)" "$bin"; \
     done > /provenance/binaries.sha256
 
@@ -114,8 +119,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-# `network_node`, `model_node`, the bootnode, the relay and the dashboard, as
-# the builder staged and hashed them. The dashboard ships in the replica image
+# `network_node`, `model_node`, the bootnode, the relay, the router and the
+# dashboard, as the builder staged and hashed them. The dashboard ships in the replica image
 # for the bootnode's reason: what watches the protocol cannot drift onto a
 # different build of it.
 COPY --from=builder /stage/usr/local/bin/ /usr/local/bin/
