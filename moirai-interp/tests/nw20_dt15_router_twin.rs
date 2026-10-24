@@ -9,7 +9,7 @@
 //! and nothing else:
 //!
 //! - T1. Every call of the stack script goes through `zstack`, DT.15's
-//!   `zstack()` without its TCP pin (NW.20 P-04): `MOIRAI_TRANSPORT` is left
+//!   `stack()` without its TCP pin (NW.20 P-04): `MOIRAI_TRANSPORT` is left
 //!   unset, so the stack follows the binary's default. `zup` gives dt-carol
 //!   `ZENOH_MODE=client` beside `MOIRAI_STACK_NETWORK=detune_island`.
 //! - T2. The infrastructure is the router, `dt-router` (the stack script's

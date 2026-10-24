@@ -9,7 +9,7 @@
 # results/validation/NW.20/baselines): A/summary.txt, B/summary.txt, M/matrix.txt.
 #   P1  tests/nw20/static.sh <spec-commit>
 #   P2  tests/nw20/regression.sh run (probe mode); compare with A; tests/nw20/account.py judge
-#       --mode h against tests/nw20/pins.tsv; P5A inside it must pass
+#       --mode h against the P2 rows of tests/nw20/pins.tsv; P5A inside it must pass
 #   P3  tests/nw18/zenoh_items.sh (NW.18's, unchanged; its p6.sh tcp now pinned) with the watcher
 #       recording; compare with B; account.py judge of the P3 pin rows
 #   P4  tests/nw18/matrix.sh bridge tcp zenoh p3b (NW.18's, unchanged) with the watcher
@@ -50,7 +50,9 @@ watch_start() { # out-dir, step, exe-dirs...
     WPID=$!
 }
 watch_stop() { touch "$1/stop"; wait "$WPID" 2>/dev/null; }
-pins_of() { grep -E "^[^#].*	$1	" "$HERE/pins.tsv" > "$OUT/pins-$1.tsv" || true; echo "$OUT/pins-$1.tsv"; }
+# The rows of tests/nw20/pins.tsv a point judges: its step column (the second) is P3 or P4 for
+# those points, and anything else (the regression's steps) for P2.
+pins_of() { awk -F '\t' -v p="$1" '!/^#/ && NF >= 5 && ((p == "P2" && $2 != "P3" && $2 != "P4") || $2 == p)' "$HERE/pins.tsv" > "$OUT/pins-$1.tsv"; echo "$OUT/pins-$1.tsv"; }
 
 # ------------------------------------------------------------------ P1
 "$HERE/static.sh" "$SPEC" "$OUT/p1" > "$OUT/p1.out" 2>&1
@@ -61,7 +63,7 @@ NW20_SCRATCH="$S/regression" "$HERE/regression.sh" run "$OUT/p2" > "$OUT/p2.out"
 p2run=$?
 "$HERE/regression.sh" compare "$BASE/A/summary.txt" "$OUT/p2/summary.txt" > "$OUT/p2-compare.out" 2>&1
 p2cmp=$?
-python3 -I "$HERE/account.py" judge "$OUT/p2/watch/nodes.jsonl" "$HERE/pins.tsv" --mode h > "$OUT/p2-account.out" 2>&1
+python3 -I "$HERE/account.py" judge "$OUT/p2/watch/nodes.jsonl" "$(pins_of P2)" --mode h > "$OUT/p2-account.out" 2>&1
 p2acc=$?
 p5a="$(grep '^VERDICT P5A ' "$OUT/p2/summary.txt" | awk '{print $3}')"
 verdict P2 "$([ $p2cmp = 0 ] && [ $p2acc = 0 ] && [ "$p5a" = PASS ] && echo PASS || echo FAIL)" \
