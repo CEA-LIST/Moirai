@@ -69,7 +69,7 @@ BOOTNODE_HTTP_PORT="${BOOTNODE_HTTP_PORT:-7000}"
 # starts, never leaving it to the image's default.
 #   tcp    infra.yml (bootnode, relay) and replica.yml
 #   zenoh  infra-router.yml (one router) and replica.yml + replica-zenoh.yml
-BINARY_DEFAULT_TRANSPORT=tcp
+BINARY_DEFAULT_TRANSPORT=zenoh
 TRANSPORT="${MOIRAI_TRANSPORT:-$BINARY_DEFAULT_TRANSPORT}"
 INFRA_ROUTER_FILE="$HERE/infra-router.yml"
 REPLICA_ZENOH_FILE="$HERE/replica-zenoh.yml"
