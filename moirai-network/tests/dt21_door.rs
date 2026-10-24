@@ -38,13 +38,19 @@ fn dt21_door_detune_fixture() {
     let http = Http::new();
     let f = detune_fixture();
     let obs = Observer::start(OBSERVER);
+    // NW.20 pin P-16 (vault spec/items/NW.20.md, section 4): the observer is
+    // a TCP peer reading and writing newline-JSON frames.
+    let tcp = |mut env: Vec<(String, String)>| {
+        env.push(("MOIRAI_TRANSPORT".into(), "tcp".into()));
+        env
+    };
     let nodes = launch(
         &dir,
         vec![
-            NodeSpec::governed("alice", ALICE, f.env(ALICE))
+            NodeSpec::governed("alice", ALICE, tcp(f.env(ALICE)))
                 .peers(&["bob"])
                 .extra(&obs.id, obs.port),
-            NodeSpec::governed("bob", BOB, f.env(BOB)).peers(&["alice"]),
+            NodeSpec::governed("bob", BOB, tcp(f.env(BOB))).peers(&["alice"]),
         ],
     );
     let (alice, bob) = (&nodes[0], &nodes[1]);

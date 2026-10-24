@@ -461,6 +461,8 @@ fn scenario(c: &mut Checks) -> Result<(), String> {
     let node_env = |phrase: &str| {
         let mut env = minted.env(phrase);
         env.push(("METAMODEL_DIR".into(), rules.clone()));
+        // NW.20 pin P-01 (vault spec/items/NW.20.md, section 4): the hold sits in two relays of the TCP line wire
+        env.push(("MOIRAI_TRANSPORT".into(), "tcp".into()));
         env
     };
     let hold = Hold::new(PRED, DEP);

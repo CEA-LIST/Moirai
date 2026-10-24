@@ -565,7 +565,9 @@ impl Row for TcpRow {
         "NW.18 TCP DT.53"
     }
     fn env(&self) -> Vec<(String, String)> {
-        Vec::new()
+        // NW.20 pin P-14 (vault spec/items/NW.20.md, section 4): the TCP row
+        // of the pair whose Zenoh row names its transport.
+        vec![("MOIRAI_TRANSPORT".into(), "tcp".into())]
     }
     fn witness(&self, _report: &Value) -> Result<String, String> {
         Ok("tcp: nothing to witness".into())

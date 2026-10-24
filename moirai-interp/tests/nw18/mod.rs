@@ -698,7 +698,9 @@ impl Wire for TcpWire {
     }
 
     fn node_env(&self, _side: Side) -> Vec<(String, String)> {
-        Vec::new()
+        // NW.20 pin P-12 (vault spec/items/NW.20.md, section 4): this wire is
+        // DT.03's two relays of the TCP line protocol.
+        vec![("MOIRAI_TRANSPORT".into(), "tcp".into())]
     }
 
     fn peer_port(&self, side: Side) -> Option<u16> {

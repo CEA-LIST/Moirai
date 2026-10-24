@@ -951,6 +951,8 @@ fn transfer(c: &mut Checks, dir: &Path) -> Result<(), String> {
     let node_env = |phrase: &str| {
         let mut env = minted.env(phrase);
         env.push(("METAMODEL_DIR".into(), rules.clone()));
+        // NW.20 pin P-03 (vault spec/items/NW.20.md, section 4): the forger is a TCP peer answering StateRequest lines
+        env.push(("MOIRAI_TRANSPORT".into(), "tcp".into()));
         env
     };
     // The forger stands, at dt-carol only, under dt-bob's id: an admitted

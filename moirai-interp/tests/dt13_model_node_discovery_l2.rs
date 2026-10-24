@@ -162,6 +162,10 @@ fn dt13_n_an_ungoverned_model_node_registers_as_before() {
         .env("SESSION_ID", "dt13")
         .env("ADVERTISE_ADDR", ADVERTISE)
         .env("RECONCILE_SECS", "1")
+        // NW.20 pin P-02 (vault spec/items/NW.20.md, section 4): discovery
+        // through the bootnode is TCP's, and a node under Zenoh refuses
+        // BOOTNODE_URL.
+        .env("MOIRAI_TRANSPORT", "tcp")
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))

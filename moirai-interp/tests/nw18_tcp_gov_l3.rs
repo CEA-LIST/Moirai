@@ -36,7 +36,9 @@ impl Row for Tcp {
         "NW.18 TCP P3B"
     }
     fn env(&self, _topo: Topo) -> Vec<(String, String)> {
-        Vec::new()
+        // NW.20 pin P-15 (vault spec/items/NW.20.md, section 4): each check's
+        // TCP control.
+        vec![("MOIRAI_TRANSPORT".into(), "tcp".into())]
     }
     fn witness(&self, _topo: Topo, _p: &Proc) -> Result<String, String> {
         Ok("tcp".into())

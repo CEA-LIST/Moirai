@@ -1542,6 +1542,10 @@ fn main_steps(cfg: &Config, http: &Http, keys: &Keys, c: &mut Checks) -> Result<
         format!("DT15_F1={f1}"),
         "-e".into(),
         "BOOTNODE_URL=http://bootnode:7000".into(),
+        // NW.20 pin P-05 (vault spec/items/NW.20.md, section 4): the writer
+        // registers with the bootnode, which is TCP's.
+        "-e".into(),
+        "MOIRAI_TRANSPORT=tcp".into(),
         "-e".into(),
         "SESSION_ID=detune".into(),
         "-e".into(),

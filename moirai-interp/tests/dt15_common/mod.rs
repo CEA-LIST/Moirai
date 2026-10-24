@@ -408,6 +408,10 @@ pub fn stack(cfg: &Config, extra: &[(String, String)], args: &[&str], limit: Dur
         .arg("-c")
         .arg(r#"set -a; . "$0" || exit 97; set +a; exec env "$@""#)
         .arg(&cfg.env_file);
+    // NW.20 pin P-04 (vault spec/items/NW.20.md, section 4): DT.15's routes,
+    // relay and bootnode are TCP's, so the stack script is told TCP whatever
+    // the binary's default.
+    c.arg("MOIRAI_TRANSPORT=tcp");
     for (k, v) in extra {
         c.arg(format!("{k}={v}"));
     }

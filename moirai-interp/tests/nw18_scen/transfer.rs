@@ -82,7 +82,9 @@ impl Transport for Tcp {
         "NW.18 TCP DT.14"
     }
     fn node_env(&self) -> Vec<(String, String)> {
-        Vec::new()
+        // NW.20 pin P-13 (vault spec/items/NW.20.md, section 4): the TCP row
+        // of a pair, with DT.14's forger, a TCP peer.
+        vec![("MOIRAI_TRANSPORT".into(), "tcp".into())]
     }
     fn donor(&self, _as_id: &str) -> Box<dyn Donor> {
         Box::new(TcpDonor(Forger::start()))
