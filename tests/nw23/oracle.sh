@@ -5,7 +5,7 @@
 #   tests/nw23/oracle.sh <out-dir>
 #
 # Three parts, always all three, in this order:
-#   1. tests/nw23/structural.sh <out>/structural   S1 to S8 (cargo metadata and cargo tree only)
+#   1. tests/nw23/structural.sh <out>/structural   S1 to S9 (cargo metadata and cargo tree only)
 #   2. tests/nw23/build.sh <out>/pins              the candidate's model_node, moirai-router and
 #                                                  witness probe from HEAD; B1, B2
 #   3. tests/nw23/load.sh <out>/load <out>/pins    THE LOAD STEP, alone on the machine: CONTROL

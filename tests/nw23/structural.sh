@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
-# NW.23, the structural check (vault spec/items/NW.23.md, section 4.1): the tree carries zenoh
-# 1.10.1 as published plus exactly upstream commit 646f2d1b730e (eclipse-zenoh/zenoh PR #2779),
-# and nothing else in the build moved.
+# NW.23, the structural check (vault spec/items/NW.23.md, sections 4 and 10): the tree carries
+# zenoh 1.10.1 as published, without its tests/ directory (Cam's ruling of 2026-10-24, option A),
+# plus exactly upstream commit 646f2d1b730e (eclipse-zenoh/zenoh PR #2779), nothing else in the
+# build moved, and nothing committed matches the credential hook's patterns.
 #
 #   tests/nw23/structural.sh <out-dir>
 #
 # Ground truth: the zenoh-1.10.1 .crate in cargo's cache, accepted only if its sha256 equals the
 # checksum the lock at the baseline c8e925a records for it (crates.io's), extracted afresh; the
 # upstream diff kept beside this script as a fixture, accepted only by its sha256. The reference
-# tree is that extraction with the fixture applied by patch -p2 at zero fuzz; it is compared with
-# the vendored tree as committed at HEAD (git archive), not as it sits in the worktree.
+# tree is that extraction with its tests/ directory removed and the fixture applied by patch -p2
+# at zero fuzz; it is compared with the vendored tree as committed at HEAD (git archive), not as
+# it sits in the worktree.
 #
 # Checks, each printed PASS or FAIL; exit 0 only when every one passes:
 #   S1 FIXTURE   the fixture's sha256 and its three files
-#   S2 REFERENCE the .crate's sha256 equals the baseline lock's checksum; the fixture applies
-#                with no offset and no fuzz
+#   S2 REFERENCE the .crate's sha256 equals the baseline lock's checksum; its tests/ directory
+#                removed; the fixture applies with no offset and no fuzz
 #   S3 VENDOR    diff -r of the committed vendor/zenoh-1.10.1 and the reference: no difference
 #                (cargo's extraction marker .cargo-ok is not part of the crate, so it may not be
-#                there either); the worktree holds no change to the vendored tree, Cargo.toml or
-#                Cargo.lock
+#                there either, and neither may tests/); the committed Cargo.toml is byte for byte
+#                the published one; the worktree holds no change to the vendored tree, Cargo.toml
+#                or Cargo.lock
 #   S4 PATCH     root Cargo.toml: [patch.crates-io] is exactly zenoh = { path = "vendor/zenoh-1.10.1" },
 #                the file names issue 2581, PR 2779 and commit 646f2d1b730e, and apart from the
 #                patch table and workspace.exclude it parses equal to the baseline's
@@ -32,6 +35,13 @@
 #   S8 TREE      cargo tree -i zenoh (the workspace with all features; moirai-interp with network;
 #                moirai-router) roots at zenoh v1.10.1 (<root>/vendor/zenoh-1.10.1), and no zenoh
 #                from the registry is anywhere in the workspace's tree
+#   S9 HOOK      the pattern list of the global pre-commit hook (core.hooksPath/pre-commit, its
+#                one patterns='...' line, read at run time and never copied) finds nothing in:
+#                every file of the committed vendored tree; every file changed since the baseline
+#                as committed at HEAD; the added lines of every commit since the baseline, read as
+#                the hook reads a staged diff; every file under vendor/zenoh-1.10.1 on disk.
+#                Self-test first: the same scans must find the published crate's key literals,
+#                all under its tests/, or S9 fails. Hits are reported as path:line only.
 set -uo pipefail
 export LC_ALL=C
 
@@ -68,15 +78,19 @@ want_ck="$(git show "$BASE:Cargo.lock" | python3 -I -c 'import sys, tomllib
 d = tomllib.loads(sys.stdin.read())
 print(next(p["checksum"] for p in d["package"] if p["name"] == "zenoh" and p["version"] == "1.10.1"))')"
 crate_sha="$(sha256sum "$CRATE" 2>/dev/null | cut -c1-64)"
-mkdir -p "$OUT/ref"
+mkdir -p "$OUT/ref" "$OUT/published"
 ref_ok=0
-if [ -n "$crate_sha" ] && [ "$crate_sha" = "$want_ck" ] && tar -xzf "$CRATE" -C "$OUT/ref"; then
+pub_ok=0
+if [ -n "$crate_sha" ] && [ "$crate_sha" = "$want_ck" ] && tar -xzf "$CRATE" -C "$OUT/published" && tar -xzf "$CRATE" -C "$OUT/ref"; then
+    pub_ok=1
+    ntests="$(find "$OUT/ref/zenoh-1.10.1/tests" -type f 2>/dev/null | wc -l)"
+    rm -rf "$OUT/ref/zenoh-1.10.1/tests"
     (cd "$OUT/ref/zenoh-1.10.1" && patch -p2 --fuzz=0 --no-backup-if-mismatch < "$FIX") > "$OUT/patch.txt" 2>&1
     prc=$?
-    if [ "$prc" -eq 0 ] && [ "$(grep -c '^patching file ' "$OUT/patch.txt")" = 3 ] && ! grep -qiE 'offset|fuzz|fail|reject' "$OUT/patch.txt"; then
+    if [ "$prc" -eq 0 ] && [ "$ntests" -gt 0 ] && [ "$(grep -c '^patching file ' "$OUT/patch.txt")" = 3 ] && ! grep -qiE 'offset|fuzz|fail|reject' "$OUT/patch.txt"; then
         ref_ok=1
-        check S2-REFERENCE PASS "crate sha256 $crate_sha = the baseline lock's checksum; fixture applied with no offset or fuzz ($(tr '\n' ' ' < "$OUT/patch.txt"))"
-    else check S2-REFERENCE FAIL "patch exit $prc: $(tr '\n' ' ' < "$OUT/patch.txt" | head -c 300)"; fi
+        check S2-REFERENCE PASS "crate sha256 $crate_sha = the baseline lock's checksum; its tests/ removed ($ntests files); fixture applied with no offset or fuzz ($(tr '\n' ' ' < "$OUT/patch.txt"))"
+    else check S2-REFERENCE FAIL "tests/ files $ntests; patch exit $prc: $(tr '\n' ' ' < "$OUT/patch.txt" | head -c 300)"; fi
 else check S2-REFERENCE FAIL "crate sha256 ${crate_sha:-absent}, baseline lock checksum $want_ck"; fi
 
 # S3
@@ -89,9 +103,15 @@ if git cat-file -e "$REV:$VENDOR" 2>/dev/null && git archive "$REV" "$VENDOR" | 
 else drc=9; echo "no $VENDOR at $REV" > "$OUT/vendor-diff.txt"; fi
 dirty="$(git status --porcelain --untracked-files=all -- "$VENDOR" Cargo.toml Cargo.lock | head -5 | tr '\n' ' ')"
 nfiles="$(find "$OUT/committed/$VENDOR" -type f 2>/dev/null | wc -l)"
-if [ "$drc" -eq 0 ] && [ -z "$dirty" ]; then
-    check S3-VENDOR PASS "committed $VENDOR ($nfiles files) equals the .crate plus the fixture; worktree clean there"
-else check S3-VENDOR FAIL "diff exit $drc: $(head -c 300 "$OUT/vendor-diff.txt" | tr '\n' ' '); worktree changes [$dirty]"; fi
+toml_sha="$(sha256sum "$OUT/committed/$VENDOR/Cargo.toml" 2>/dev/null | cut -c1-64)"
+pub_toml_sha="$(sha256sum "$OUT/published/zenoh-1.10.1/Cargo.toml" 2>/dev/null | cut -c1-64)"
+extra=""
+[ -e "$OUT/committed/$VENDOR/tests" ] && extra="$extra tests/ committed;"
+[ -e "$OUT/committed/$VENDOR/.cargo-ok" ] && extra="$extra .cargo-ok committed;"
+[ -n "$toml_sha" ] && [ "$toml_sha" = "$pub_toml_sha" ] || extra="$extra Cargo.toml sha256 ${toml_sha:-absent} is not the published ${pub_toml_sha:-absent};"
+if [ "$drc" -eq 0 ] && [ -z "$dirty" ] && [ -z "$extra" ]; then
+    check S3-VENDOR PASS "committed $VENDOR ($nfiles files) equals the .crate without tests/ plus the fixture; no tests/, no .cargo-ok; Cargo.toml sha256 $toml_sha, the published one; worktree clean there"
+else check S3-VENDOR FAIL "diff exit $drc: $(head -c 300 "$OUT/vendor-diff.txt" | tr '\n' ' ');$extra worktree changes [$dirty]"; fi
 
 # S4
 git show "$BASE:Cargo.toml" > "$OUT/Cargo.toml.base"
@@ -191,5 +211,79 @@ if [ "$(printf '%s\n' "$t1" | head -1)" = "$want_root" ] && [ "$(printf '%s\n' "
     check S8-TREE PASS "every inverted tree roots at '$want_root'; workspace packages reaching it: $consumers"
 else check S8-TREE FAIL "roots: '$(printf '%s\n' "$t1" | head -1)' / '$(printf '%s\n' "$t2" | head -1)' / '$(printf '%s\n' "$t3" | head -1)'; other zenoh in the tree: [$registry_zenoh]"; fi
 
-if [ "$fails" -eq 0 ]; then echo "NW.23 STRUCTURAL: PASS (8 of 8)" | tee -a "$OUT/checks.txt"; exit 0
-else echo "NW.23 STRUCTURAL: FAIL ($fails of 8 failing)" | tee -a "$OUT/checks.txt"; exit 1; fi
+# S9
+# hits_files <dir> <label>: every file under <dir>, binary or not, path:line of each hit (never its text)
+hits_files() {
+    local d="$1" rc
+    [ -d "$d" ] || { : > "$OUT/hook-$2.txt"; return 0; }
+    (cd "$d" && grep -rEn -a -e "$PAT" -- . 2> "$OUT/hook-$2.err" | cut -d: -f1,2 | sed 's#^\./##' | sort
+     exit "${PIPESTATUS[0]}") > "$OUT/hook-$2.txt"; rc=$?
+    [ "$rc" -le 1 ]
+}
+# hits_added <label> <diff-producing command...>: the hook's own reading, grep -nE '^\+' | grep -EIn
+hits_added() {
+    local label="$1"; shift
+    "$@" 2>> "$OUT/hook-$label.err" | grep -nE '^\+' | grep -EIn -e "$PAT" | cut -d: -f1,2 >> "$OUT/hook-$label.txt"
+}
+HOOKS="$(git config --get core.hooksPath 2>/dev/null)"; HOOKS="${HOOKS/#\~/$HOME}"
+HOOK="${HOOKS:+$HOOKS/pre-commit}"
+PAT=""
+s9=""
+if [ -n "$HOOK" ] && [ -f "$HOOK" ] && [ "$(grep -c "^patterns='.*'\$" "$HOOK")" = 1 ] \
+   && grep -qF 'git diff --cached -U0 --no-color' "$HOOK" && grep -qF 'grep -EIn "$patterns"' "$HOOK"; then
+    PAT="$(sed -n "s/^patterns='\(.*\)'\$/\1/p" "$HOOK")"
+fi
+hook_sha="$(sha256sum "$HOOK" 2>/dev/null | cut -c1-64)"
+if [ -z "$PAT" ]; then
+    s9="FAIL cannot read the hook's pattern list from '${HOOK:-core.hooksPath unset}'"
+else
+    # self-test: the published crate, tests/ included, must be caught by both readings, only under tests/
+    : > "$OUT/hook-selftest-added.txt"
+    mkdir -p "$OUT/empty"
+    if [ "$pub_ok" = 1 ] && hits_files "$OUT/published/zenoh-1.10.1" selftest-files; then
+        hits_added selftest-added diff -ruN "$OUT/empty" "$OUT/published/zenoh-1.10.1"
+    fi
+    st_files="$(grep -c . "$OUT/hook-selftest-files.txt" 2>/dev/null)"; st_files="${st_files:-0}"
+    st_out="$(grep -vc '^tests/' "$OUT/hook-selftest-files.txt" 2>/dev/null)"; st_out="${st_out:-0}"
+    st_added="$(grep -c . "$OUT/hook-selftest-added.txt" 2>/dev/null)"; st_added="${st_added:-0}"
+    if [ "$st_files" -lt 1 ] || [ "$st_out" -ne 0 ] || [ "$st_added" -lt 1 ]; then
+        s9="FAIL self-test: the published crate gave $st_files file hits ($st_out outside tests/) and $st_added added-line hits; want at least 1, all under tests/"
+    else
+        # (a) the committed vendored tree, extracted by S3
+        if [ -d "$OUT/committed/$VENDOR" ]; then hits_files "$OUT/committed/$VENDOR" committed || s9="$s9 scan error (committed);"
+        else s9="$s9 no $VENDOR at $REV to scan;"; : > "$OUT/hook-committed.txt"; fi
+        # (b) every file changed since the baseline, as committed at HEAD
+        mkdir -p "$OUT/changed"
+        git diff --name-only -z --diff-filter=d "$BASE" "$REV" > "$OUT/changed-paths.z"
+        if [ -s "$OUT/changed-paths.z" ]; then
+            xargs -0 git archive "$REV" -- < "$OUT/changed-paths.z" | tar -xi -C "$OUT/changed" || s9="$s9 archive error (changed);"
+        fi
+        nchanged="$(tr -cd '\0' < "$OUT/changed-paths.z" | wc -c)"
+        hits_files "$OUT/changed" changed || s9="$s9 scan error (changed);"
+        # (c) the added lines of every commit since the baseline, as the hook reads a staged diff
+        : > "$OUT/hook-commits.txt"
+        ncommits=0
+        for c in $(git rev-list --reverse "$BASE..$REV"); do
+            ncommits=$((ncommits + 1))
+            before="$(grep -c . "$OUT/hook-commits.txt")"
+            hits_added commits git diff -U0 --no-color "$c^" "$c"
+            after="$(grep -c . "$OUT/hook-commits.txt")"
+            [ "$after" -gt "$before" ] && s9="$s9 commit $(git rev-parse --short=12 "$c") adds $((after - before)) matching lines;"
+        done
+        # (d) the vendored directory on disk, tracked, untracked or ignored
+        hits_files "$ROOT/$VENDOR" worktree || s9="$s9 scan error (worktree);"
+        hc="$(grep -c . "$OUT/hook-committed.txt")"; hch="$(grep -c . "$OUT/hook-changed.txt")"
+        hco="$(grep -c . "$OUT/hook-commits.txt")"; hw="$(grep -c . "$OUT/hook-worktree.txt")"
+        found="$(cat "$OUT/hook-committed.txt" "$OUT/hook-changed.txt" "$OUT/hook-worktree.txt" | sort -u | head -8 | tr '\n' ' ')"
+        if [ -z "$s9" ] && [ "$hc" = 0 ] && [ "$hch" = 0 ] && [ "$hco" = 0 ] && [ "$hw" = 0 ]; then
+            s9="PASS hook $HOOK (sha256 $hook_sha); self-test caught the published crate at $(tr '\n' ' ' < "$OUT/hook-selftest-files.txt")($st_added added-line hits); 0 hits in the committed $VENDOR ($(find "$OUT/committed/$VENDOR" -type f | wc -l) files), 0 in the $nchanged files changed since the baseline, 0 in the added lines of $ncommits commits, 0 under $VENDOR on disk"
+        else
+            s9="FAIL hits: committed $hc, changed files $hch, commit lines $hco, on disk $hw [$found];$s9 (self-test caught the published crate: $st_files file hits, all under tests/, $st_added added-line hits)"
+        fi
+    fi
+fi
+rm -rf "$OUT/published" "$OUT/empty"
+check S9-HOOK "${s9%% *}" "${s9#* }"
+
+if [ "$fails" -eq 0 ]; then echo "NW.23 STRUCTURAL: PASS (9 of 9)" | tee -a "$OUT/checks.txt"; exit 0
+else echo "NW.23 STRUCTURAL: FAIL ($fails of 9 failing)" | tee -a "$OUT/checks.txt"; exit 1; fi
