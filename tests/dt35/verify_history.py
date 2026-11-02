@@ -24,6 +24,8 @@ VECTORS_SHA256 = "5305196e6929b36c0abfda91344c7fcbfbaf259467544e939d77d89fea50fa
 
 
 def load_dt28():
+    # No __pycache__ beside the oracle: the tree under test stays clean.
+    sys.dont_write_bytecode = True
     path = os.path.join(HERE, "dt28_vectors.py")
     with open(path, "rb") as fh:
         digest = hashlib.sha256(fh.read()).hexdigest()
