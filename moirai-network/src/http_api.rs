@@ -20,6 +20,8 @@ use serde_json::json;
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use moirai_governance::wire::decode_submitted;
+#[cfg(feature = "crypto")]
+use moirai_governance::{Credential, GovOp, Principal, Role};
 use moirai_protocol::governance::hash::Hash;
 
 #[cfg(feature = "crypto")]
@@ -130,6 +132,10 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   and `effect` apart; 400 when the body is not JSON or `ops` not an array
 /// - `GET  /api/governance`      the read-only governance view
 /// - `GET  /api/governance/ops/{hash}` `present`, `parked` or `unknown`
+/// - `POST /api/governance/invite|approve|revoke` local admin decisions:
+///   `{"principal": "<64 lowercase hex>", "role": "member"}`; role defaults
+///   to member and is ignored for revoke. Requires a configured admin key
+///   and a loopback peer; no further caller authentication is provided.
 ///
 /// Every request passes the [`OriginPolicy`] before any route reads its body
 /// or sends anything to the event loop (NW.11): a request whose `Origin` the
@@ -327,6 +333,8 @@ enum Route<'a> {
     GovernanceView,
     /// `POST /api/governance`.
     GovernanceSubmit,
+    /// A local decision signed with the optional admin key.
+    GovernanceAdmin(&'a str),
     /// `GET /api/governance/ops/{hash}`.
     GovernanceOp(&'a str),
     Unknown,
@@ -364,6 +372,9 @@ fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
         (&Method::Post, ["api", "metamodels"]) => Route::AddMetamodel,
         (&Method::Get, ["api", "governance"]) => Route::GovernanceView,
         (&Method::Post, ["api", "governance"]) => Route::GovernanceSubmit,
+        (&Method::Post, ["api", "governance", verb @ ("invite" | "approve" | "revoke")]) => {
+            Route::GovernanceAdmin(verb)
+        }
         (&Method::Get, ["api", "governance", "ops", hash]) => Route::GovernanceOp(hash),
         (&Method::Get, ["api", "model", id, "state"]) => Route::Model {
             id,
@@ -859,6 +870,7 @@ impl<O: NetworkOp> Api<O> {
                     self.governed(self.ask(|reply| ControlCmd::GovernanceView { reply }))
                 }
                 Route::GovernanceSubmit => self.submit_governance(&mut request),
+                Route::GovernanceAdmin(verb) => self.admin_governance(&mut request, verb),
                 Route::GovernanceOp(hash) => match key_bytes_of(hash) {
                     Some(bytes) => self.governed(self.ask(|reply| ControlCmd::GovernanceOp {
                         hash: Hash::from_bytes(bytes),
@@ -1092,6 +1104,84 @@ impl<O: NetworkOp> Api<O> {
             Some(Some(value)) => json_value(200, &value),
             Some(None) => not_governed(),
             None => timeout(),
+        }
+    }
+
+    /// Refuse a non-loopback peer before reading any decision or asking the
+    /// event loop to sign. Forwarded address headers cannot change the peer.
+    fn admin_governance(&self, request: &mut Request, verb: &str) -> Reply {
+        if !request
+            .remote_addr()
+            .is_some_and(|addr| addr.ip().is_loopback())
+        {
+            return error(403, "admin-routes-loopback-only");
+        }
+        #[cfg(not(feature = "crypto"))]
+        {
+            let _ = verb;
+            error(403, "admin-key-not-configured")
+        }
+        #[cfg(feature = "crypto")]
+        {
+            let body = match read_body(request) {
+                Ok(body) => body,
+                Err(reply) => return reply,
+            };
+            let body: serde_json::Value = match serde_json::from_str(&body) {
+                Ok(body) => body,
+                Err(_) => return error(400, "invalid admin decision JSON"),
+            };
+            let Some(principal) = body["principal"]
+                .as_str()
+                .and_then(Principal::from_display_id)
+            else {
+                return error(
+                    400,
+                    "principal must be a public key in 64 lowercase hex characters",
+                );
+            };
+            let op = if verb == "revoke" {
+                GovOp::Revoke { principal }
+            } else {
+                let role = match body.get("role") {
+                    None => Role::Member,
+                    Some(value) => match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+                        Some("member") => Role::Member,
+                        Some("admin") => Role::Admin,
+                        Some("observer") => Role::Observer,
+                        _ => return error(400, "role must be admin, member or observer"),
+                    },
+                };
+                match verb {
+                    "invite" => GovOp::Invite {
+                        invitee: principal,
+                        role,
+                        credential: Credential::Human,
+                    },
+                    _ => GovOp::Approve {
+                        principal,
+                        role,
+                        credential: Credential::Human,
+                    },
+                }
+            };
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let claim = Claim::default();
+            let command = ControlCmd::GovernanceAdmin {
+                op: Box::new(op),
+                claim: claim.clone(),
+                reply: reply_tx,
+            };
+            if self.ctrl.send(command).is_err() {
+                return error(500, "channel closed");
+            }
+            match self.settle(&claim, &reply_rx) {
+                Settled::Answered(Ok(Some(result))) => json_value(200, &result),
+                Settled::Answered(Ok(None)) => not_governed(),
+                Settled::Answered(Err(reason)) => error(403, reason),
+                Settled::Expired => timeout(),
+                Settled::Gone => error(500, "the node's event loop stopped before it answered"),
+            }
         }
     }
 

@@ -213,6 +213,13 @@
 //! - `GET  /api/governance`           — the read-only governance view
 //! - `GET  /api/governance/ops/<hash>` — one operation: present, parked or unknown
 //!
+//! `MOIRAI_GOV_ADMIN_SEED_FILE` optionally names a private seed file in
+//! `gov-mint keygen`'s form for the loopback-only
+//! `POST /api/governance/invite|approve|revoke` routes. It is separate from
+//! this replica's own key. Group or other permissions and invalid seeds stop
+//! startup before ports are reported. Loopback callers are not otherwise
+//! authenticated.
+//!
 //! # Log identity
 //!
 //! Every replica of a session must host the same default log, and `LOG_ID`
@@ -392,7 +399,10 @@ fn install_ops(model_id: &LogId, descriptor: &ServedDescriptor) -> Vec<ModelOp> 
 struct Governance {
     plane: SharedPlane,
     identity: ReplicaKeypair,
+    admin_identity: Option<ReplicaKeypair>,
 }
+
+const ADMIN_SEED_FILE_ENV: &str = "MOIRAI_GOV_ADMIN_SEED_FILE";
 
 /// An environment variable set to something other than blanks: Compose passes
 /// an unset variable through as `FOO=""`, which must mean ungoverned.
@@ -445,7 +455,42 @@ fn governance_from_env() -> Result<Option<Governance>, String> {
         .pin_roster(&heads)
         .map_err(|e| format!("the configured roster cannot be pinned: {e}"))?;
     let identity = identity_from_env()?;
-    Ok(Some(Governance { plane, identity }))
+    let admin_identity = admin_identity_from_env()?;
+    Ok(Some(Governance {
+        plane,
+        identity,
+        admin_identity,
+    }))
+}
+
+/// Read the optional admin key without including seed contents in any error.
+/// Check permissions on the same open file whose bytes are decoded.
+fn admin_identity_from_env() -> Result<Option<ReplicaKeypair>, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(path) = path_var(ADMIN_SEED_FILE_ENV) else {
+        return Ok(None);
+    };
+    let read = || -> std::io::Result<Zeroizing<Vec<u8>>> {
+        let file = std::fs::File::open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "admin seed must be a private regular file (mode 0600)",
+            ));
+        }
+        read_seed(file)
+    };
+    let bytes = read().map_err(|e| format!("{ADMIN_SEED_FILE_ENV}: {}", e.kind()))?;
+    let seed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    std::str::from_utf8(seed)
+        .ok()
+        .and_then(ReplicaKeypair::from_seed_hex)
+        .map(Some)
+        .ok_or_else(|| {
+            format!("{ADMIN_SEED_FILE_ENV}: expected 64 lowercase hex characters and at most one newline")
+        })
 }
 
 /// This replica's key: from the seed file `MOIRAI_GOV_SEED_FILE` names, else
@@ -492,7 +537,10 @@ const SEED_FILE_READ: usize = 67;
 /// makes of its content. `std::fs::read_to_string` would do neither: its
 /// buffer grows, and on a file that is not UTF-8 it frees what it read.
 fn read_seed_file(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
-    let mut file = std::fs::File::open(path)?;
+    read_seed(std::fs::File::open(path)?)
+}
+
+fn read_seed(mut file: std::fs::File) -> std::io::Result<Zeroizing<Vec<u8>>> {
     let mut buffer = Zeroizing::new(vec![0u8; SEED_FILE_READ]);
     let mut len = 0;
     while len < buffer.len() {
@@ -918,6 +966,9 @@ fn main() {
     // frame is ever served ungoverned on a governed node.
     if let Some(governance) = &governance {
         node.subscribe_to_plane(governance.plane.clone(), Some(governance.identity.clone()));
+        if let Some(admin) = &governance.admin_identity {
+            node.set_governance_admin_key(admin.clone());
+        }
     }
 
     // Metamodel discovery, on the same terms as everything below: no readable

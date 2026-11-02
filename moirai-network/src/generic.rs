@@ -24,9 +24,9 @@ use serde_json::json;
 
 #[cfg(not(feature = "crypto"))]
 use moirai_governance::Namer;
-use moirai_governance::{GovernanceError, SharedPlane, SignedGovOp};
 #[cfg(feature = "crypto")]
-use moirai_governance::{ModelSigner, PublicKey, ReplicaKeypair, Signature};
+use moirai_governance::{GovOp, ModelSigner, PublicKey, ReplicaKeypair, Signature};
+use moirai_governance::{GovernanceError, SharedPlane, SignedGovOp};
 use moirai_protocol::broadcast::batch::Batch;
 use moirai_protocol::broadcast::internalizer::{lock_interner, Interner, SharedInterner};
 use moirai_protocol::broadcast::message::{BatchMessage, EventMessage};
@@ -363,6 +363,10 @@ where
     /// and still verifies every peer.
     #[cfg(feature = "crypto")]
     identity: Option<ReplicaKeypair>,
+    /// The optional key for local governance decisions, separate from the
+    /// identity that signs model operations and membership announcements.
+    #[cfg(feature = "crypto")]
+    governance_admin: Option<ReplicaKeypair>,
     /// The plane's apply count as of this node's last drain of its logs. See
     /// [`GenericNode::follow_governance`].
     governance_seen: u64,
@@ -1164,6 +1168,14 @@ pub(crate) enum ControlCmd {
         claim: Claim,
         reply: Sender<Option<serde_json::Value>>,
     },
+    /// A validated local admin decision, signed at the event loop's current
+    /// heads and submitted through the same door as offline operations.
+    #[cfg(feature = "crypto")]
+    GovernanceAdmin {
+        op: Box<GovOp>,
+        claim: Claim,
+        reply: Sender<Result<Option<serde_json::Value>, &'static str>>,
+    },
     /// `GET /api/governance`; `None` without a plane.
     GovernanceView {
         reply: Sender<Option<serde_json::Value>>,
@@ -1370,6 +1382,8 @@ where
             plane: None,
             #[cfg(feature = "crypto")]
             identity: None,
+            #[cfg(feature = "crypto")]
+            governance_admin: None,
             governance_seen: 0,
         }
     }
@@ -1397,6 +1411,14 @@ where
         self.seen_not_hosted.remove(&log_id);
         self.logs.insert(log_id, HostedLog::new(replica));
         Ok(())
+    }
+
+    /// Configure the key used only by the loopback governance admin routes.
+    /// This does not change the node's model-signing identity or grant any
+    /// authority to operations submitted through the offline route.
+    #[cfg(feature = "crypto")]
+    pub fn set_governance_admin_key(&mut self, key: ReplicaKeypair) {
+        self.governance_admin = Some(key);
     }
 
     /// Put every log this node hosts, now and later, under one governance
@@ -3495,6 +3517,26 @@ where
         Some(json!({ "results": results }))
     }
 
+    /// Sign only after the loop has claimed the request, at its current heads.
+    /// Keep the door's result intact and add the signed operation's hash.
+    #[cfg(feature = "crypto")]
+    fn admin_governance(&mut self, op: GovOp) -> Result<Option<serde_json::Value>, &'static str> {
+        let key = self
+            .governance_admin
+            .as_ref()
+            .ok_or("admin-key-not-configured")?;
+        let Some(plane) = &self.plane else {
+            return Ok(None);
+        };
+        let op = SignedGovOp::sign(op, plane.gref().heads().to_vec(), key);
+        let hash = op.hash().to_string();
+        Ok(self.submit_governance(vec![Ok(op)]).map(|mut submission| {
+            let mut result = submission["results"][0].take();
+            result["hash"] = json!(hash);
+            result
+        }))
+    }
+
     /// `GET /api/governance` (DT.21; note 28 section 4.4), from one pass of
     /// the event loop: the plane's view, and per hosted log what its gate
     /// holds and how many operations it refused as refuted. `None` on a node
@@ -4109,6 +4151,12 @@ where
             ControlCmd::GovernanceSubmit { ops, claim, reply } => {
                 if claim.take() {
                     let _ = reply.send(self.submit_governance(ops));
+                }
+            }
+            #[cfg(feature = "crypto")]
+            ControlCmd::GovernanceAdmin { op, claim, reply } => {
+                if claim.take() {
+                    let _ = reply.send(self.admin_governance(*op));
                 }
             }
             ControlCmd::GovernanceView { reply } => {
