@@ -480,6 +480,17 @@ fn timeout() -> Reply {
     error(504, "timeout")
 }
 
+fn expired_governance() -> Reply {
+    json_value(
+        504,
+        &json!({
+            "outcome": "expired",
+            "message": "the node did not take this submission in time; none of it was \
+                        applied, and none of it ever will be",
+        }),
+    )
+}
+
 /// The capture envelope of one [`CaptureRead`] (DT.16): the export is the
 /// state serialized exactly as the state route serializes it, and the
 /// payload, digest and attestation are written by
@@ -1179,7 +1190,7 @@ impl<O: NetworkOp> Api<O> {
                 Settled::Answered(Ok(Some(result))) => json_value(200, &result),
                 Settled::Answered(Ok(None)) => not_governed(),
                 Settled::Answered(Err(reason)) => error(403, reason),
-                Settled::Expired => timeout(),
+                Settled::Expired => expired_governance(),
                 Settled::Gone => error(500, "the node's event loop stopped before it answered"),
             }
         }
@@ -1231,14 +1242,7 @@ impl<O: NetworkOp> Api<O> {
         match self.settle(&claim, &reply_rx) {
             Settled::Answered(Some(results)) => json_value(200, &results),
             Settled::Answered(None) => not_governed(),
-            Settled::Expired => json_value(
-                504,
-                &json!({
-                    "outcome": "expired",
-                    "message": "the node did not take this submission in time; none of it was \
-                                applied, and none of it ever will be",
-                }),
-            ),
+            Settled::Expired => expired_governance(),
             Settled::Gone => error(500, "the node's event loop stopped before it answered"),
         }
     }

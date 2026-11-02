@@ -217,8 +217,8 @@
 //! `gov-mint keygen`'s form for the loopback-only
 //! `POST /api/governance/invite|approve|revoke` routes. It is separate from
 //! this replica's own key. Group or other permissions and invalid seeds stop
-//! startup before ports are reported. Loopback callers are not otherwise
-//! authenticated.
+//! startup before ports are reported, as does a seed file configured without
+//! `GOV_GENESIS`. Loopback callers are not otherwise authenticated.
 //!
 //! # Log identity
 //!
@@ -416,12 +416,14 @@ fn non_empty(name: &str) -> Option<String> {
 /// ungoverned while its operator believes a gate is standing.
 fn governance_from_env() -> Result<Option<Governance>, String> {
     let Some(certificate) = non_empty("GOV_GENESIS") else {
-        if let Some(path) = path_var(SEED_FILE_ENV) {
-            return Err(format!(
-                "{SEED_FILE_ENV} names a seed file ({}) but GOV_GENESIS is unset or blank; \
-                 a replica given a key does not start ungoverned",
-                path.display()
-            ));
+        for name in [SEED_FILE_ENV, ADMIN_SEED_FILE_ENV] {
+            if let Some(path) = path_var(name) {
+                return Err(format!(
+                    "{name} names a seed file ({}) but GOV_GENESIS is unset or blank; \
+                     a replica given a key does not start ungoverned",
+                    path.display()
+                ));
+            }
         }
         return Ok(None);
     };
@@ -482,7 +484,12 @@ fn admin_identity_from_env() -> Result<Option<ReplicaKeypair>, String> {
         }
         read_seed(file)
     };
-    let bytes = read().map_err(|e| format!("{ADMIN_SEED_FILE_ENV}: {}", e.kind()))?;
+    let bytes = read().map_err(|e| {
+        format!(
+            "{ADMIN_SEED_FILE_ENV}: the seed file {} cannot be read: {e}",
+            path.display()
+        )
+    })?;
     let seed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     std::str::from_utf8(seed)
         .ok()
