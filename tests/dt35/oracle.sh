@@ -2,7 +2,8 @@
 # DT.35 oracle: the writer side of DT.34's history capture contract (note 28 revision 3, section 5;
 # spec: cea-cdrt-knowledge/spec/items/DT.35.md, quick lane). Exit 0 only if model_node builds, the
 # three registered tests pass, no harness error is printed, every DT.35 CHECK line is PASS and their
-# number is the registered 41 (14 L1, 21 L2, 6 by note 28's own verifier).
+# number is the registered 46 (14 L1, 25 L2, 7 by note 28's own verifier; 41 before the spec
+# review's ruling of 2026-11-02 added DEF-BOB, DEF-ALICE, JOINED, FRESH and R-OTHERS).
 # No gov-mint, no Docker, no network namespace: model_node processes on 127.0.0.1 and port 0, over
 # TCP, with seeds drawn from /dev/urandom into DT35_SCRATCH and never printed. Runs in the Codex
 # sandbox when python3 with `cryptography` is present.
@@ -24,7 +25,7 @@ VECTOR_OUT="$SCRATCH/vector-files"
 RUN_JSON="$SCRATCH/run.json"
 rm -rf "$VECTOR_OUT" "$RUN_JSON"
 
-CHECKS=41
+CHECKS=46
 CARGO=(nice -n 10 cargo)
 fails=0
 pass() { printf 'PASS %s\n' "$1"; }

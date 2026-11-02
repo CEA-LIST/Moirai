@@ -7,7 +7,8 @@ path and none of it is changed here.
 
   python3 -I verify_history.py vectors <dir>    the L1 vector files (records.jsonl,
                                                 checkpoint-2.bin, checkpoint-2.sig)
-  python3 -I verify_history.py run <run.json>   dt-bob's history from the L2 run
+  python3 -I verify_history.py run <run.json>   dt-bob's history of the model from the L2 run,
+                                                and the other captured logs it lists (R-OTHERS)
 
 Every check prints `DT.35 CHECK PY <id> PASS|FAIL <detail>`; the exit code is 0 only when all
 pass. Spec: cea-cdrt-knowledge/spec/items/DT.35.md.
@@ -80,18 +81,47 @@ def vectors(d, directory):
     check("V-CAUSAL", got == "causal-ok", got)
 
 
+def others(d, cfg):
+    """R-OTHERS: every other captured log the run lists (dt-bob's and dt-alice's default logs)
+    passes steps 1 to 9 and step 12 over its final checkpoint, checkpoint-<expected_last>.bin,
+    pinned to its own recorder and log id and the run's session."""
+    listed = cfg.get("others") or []
+    bad = None if listed else "the run lists no other captured log"
+    for o in listed:
+        directory, last = o["history_dir"], o["expected_last"]
+        records = read(os.path.join(directory, "records.jsonl"))
+        cp = read(os.path.join(directory, "checkpoint-%d.bin" % last))
+        sig = read(os.path.join(directory, "checkpoint-%d.sig" % last))
+        if records is None or cp is None or sig is None:
+            listing = sorted(os.listdir(directory)) if os.path.isdir(directory) else "no directory"
+            bad = "records.jsonl or checkpoint-%d.bin/.sig missing in %s: %s" % (last, directory, listing)
+            break
+        pins = {
+            "checkpoint_digest": d.sha(cp),
+            "recorder": bytes.fromhex(o["recorder"]),
+            "log_id": o["log_id"],
+            "session": bytes.fromhex(cfg["session"]),
+        }
+        got = d.verify_through_step12(records, cp, sig, pins)
+        if got != "causal-ok":
+            bad = "%s: %s" % (o["log_id"], got)
+            break
+    check("R-OTHERS", bad is None, bad or "%s each verify through step 12" % [o["log_id"] for o in listed])
+
+
 def run(d, run_json):
-    """dt-bob's history: the final checkpoint is checkpoint-<expected_last>.bin, whose number
-    the L2 test registers from its own schedule; the pin is that file's SHA-256, the recorder,
-    log id and session are the ones the test minted."""
+    """dt-bob's history of the model: the final checkpoint is checkpoint-<expected_last>.bin,
+    whose number the L2 test registers from its own schedule; the pin is that file's SHA-256,
+    the recorder, log id and session are the ones the test minted."""
     ids = ("R-STRUCT", "R-CAUSAL", "R-JSON", "R-CKPTS")
     try:
         with open(run_json) as fh:
             cfg = json.load(fh)
     except (OSError, ValueError) as e:
-        for cid in ids:
+        for cid in ids + ("R-OTHERS",):
             check(cid, False, "no run description %s: %s" % (run_json, e))
         return
+    others(d, cfg)
     directory = cfg["history_dir"]
     last = cfg["expected_last"]
     records = read(os.path.join(directory, "records.jsonl"))

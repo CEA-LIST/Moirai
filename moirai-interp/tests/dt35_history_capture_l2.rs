@@ -1,21 +1,31 @@
 //! DT.35 oracle, part 2 (L2): history capture at a governed `model_node`
 //! (vault `spec/items/DT.35.md`, sections 2 and 3; note 28 revision 3,
-//! sections 5.2 to 5.4).
+//! sections 5.2 to 5.4; amended by the spec review's ruling of 2026-11-02).
 //!
 //! Four governed `model_node` processes on 127.0.0.1, kernel-chosen ports,
-//! `MOIRAI_TRANSPORT=tcp`, hosting the default log `DEFAULT_LOG` from
-//! creation: dt-alice, dt-bob, dt-carol (approved Members) and dt-jo
-//! (invited). Their seeds are 32 bytes from `/dev/urandom`, written to
+//! `MOIRAI_TRANSPORT=tcp`: dt-alice, dt-bob, dt-carol (approved Members) and
+//! dt-jo (invited). Their seeds are 32 bytes from `/dev/urandom`, written to
 //! scratch files of mode 0600 (`MOIRAI_GOV_SEED_FILE`) and never printed;
 //! dt-admin's seed stays in this process, which signs the genesis, the roster
 //! and `Approve(jo)` itself (no `gov-mint`). dt-carol's key is drawn below
 //! dt-alice's, so dt-bob's member table, which the plane fills in principal
 //! order, orders dt-carol before dt-alice (note 26 finding 2).
 //!
-//! Only dt-bob runs with `MOIRAI_HISTORY_DIR`. The schedule, each step
-//! awaited at dt-bob before the next:
+//! The logs follow Detune's path (`detune_json_crdt_client/src/ready.rs`):
+//! dt-bob creates the model with `POST /api/models` naming the JSON CRDT's
+//! digest, so the node mints its id and writes its `Install` (record 1), and
+//! dt-alice, dt-carol and dt-jo join it with `POST /api/models` naming the id
+//! and the digest. dt-bob, dt-alice and dt-carol start without `LOG_ID` and
+//! mint their own default logs; dt-jo starts with `LOG_ID` set, joining one.
 //!
-//! 1. `B-INSTALL`: dt-bob installs the JSON CRDT's rules on the log (local).
+//! Capture: dt-bob (`MOIRAI_HISTORY_DIR` on) captures its default log and the
+//! model it created; dt-alice (on) captures its default log and nothing of
+//! the model it joined; dt-jo (on) captures nothing, both its logs joined;
+//! dt-carol (off) captures nothing, its minted default log included. dt-bob,
+//! dt-alice and dt-carol each write `Install` and one key on their default
+//! logs. The model's schedule, each step awaited at dt-bob before the next:
+//!
+//! 1. dt-bob creates the model (its `Install`, local); the others join it.
 //! 2. `DT35-C1` by dt-carol, 3. `DT35-A1` by dt-alice (remote).
 //! 4. `DT35-C2` by dt-carol; a forger peer of dt-carol copies the frame
 //!    with the marker changed to `DT35-CX` (the signature left as it was) and
@@ -26,12 +36,14 @@
 //!    `DT35-JO` in the drain that follows (record 6).
 //! 8. `DT35-B2` by dt-bob (local, record 7), then 13 s idle.
 //! 9. 70 operations by dt-bob in one batch (records 8 to 77).
-//! 10. `DT35-BL` by dt-bob (record 78), then SIGTERM to dt-bob.
+//! 10. `DT35-BL` by dt-bob (record 78), then SIGTERM to dt-bob, then to
+//!     dt-alice.
 //!
-//! dt-bob's history directory is then read back and checked against the
-//! schedule, the node's own routes and the keys this test minted. The run's
-//! description is written to `DT35_RUN_JSON` for `tests/dt35/verify_history.py
-//! run`, note 28's own verifier.
+//! dt-bob's directory for the model is then read back and checked against
+//! the schedule, the node's own routes and the keys this test minted; the
+//! default logs' directories and the listing of every history root are
+//! checked too. The run's description is written to `DT35_RUN_JSON` for
+//! `tests/dt35/verify_history.py run`, note 28's own verifier.
 //!
 //! Every check prints `DT.35 CHECK RUN <id> PASS|FAIL <detail>`; the set of
 //! ids is fixed, a check a failed step keeps from running is failed as `not
@@ -51,18 +63,19 @@ use std::{
     fs,
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use base64::Engine as _;
-use dt14_common::{DEFAULT_LOG, Http, Json, Proc, Program, Spec, json_digest, launch, wait_for};
+use dt14_common::{DEFAULT_LOG, Http, Json, Proc, Program, Spec, json_digest, wait_for};
 use moirai_interp::ModelOp;
 use moirai_interp::testing::JSON_DESCRIPTOR;
 use moirai_network::governance::{
@@ -78,6 +91,8 @@ const BURST: usize = 70;
 /// Records at dt-bob when the run ends: install, C1, A1, C2, A2, JO, B2,
 /// the burst, BL.
 const TOTAL: usize = 7 + BURST + 1;
+/// Records on each default log a node writes: its `Install` and one key.
+const DEFAULT_RECORDS: u64 = 2;
 
 const REGISTERED: &[&str] = &[
     "C-FORGE",
@@ -101,6 +116,10 @@ const REGISTERED: &[&str] = &[
     "CKPT-FINAL",
     "CKPT-ALL",
     "OFF",
+    "DEF-BOB",
+    "DEF-ALICE",
+    "JOINED",
+    "FRESH",
 ];
 
 // -----------------------------------------------------------------------------
@@ -226,17 +245,19 @@ fn approve(who: &ReplicaKeypair, after: &SignedGovOp, admin: &ReplicaKeypair) ->
     )
 }
 
-fn install_op() -> ModelOp {
+/// The JSON CRDT's rules installed on `log` by a direct write (the default
+/// logs; the model's `Install` is written by the node that creates it).
+fn install_op(log: &str) -> ModelOp {
     ModelOp::Install {
-        model_id: DEFAULT_LOG.to_string(),
+        model_id: log.to_string(),
         metamodel_id: json_digest(),
         descriptor: JSON_DESCRIPTOR.to_string(),
     }
 }
 
 /// `GET /api/model/{log}/version`: principal to delivered count.
-fn version(http: &Http, p: &Proc) -> BTreeMap<String, u64> {
-    match http.get(&p.base, &format!("/api/model/{DEFAULT_LOG}/version")) {
+fn version(http: &Http, p: &Proc, log: &str) -> BTreeMap<String, u64> {
+    match http.get(&p.base, &format!("/api/model/{log}/version")) {
         Ok((200, Value::Object(map))) => map
             .into_iter()
             .filter_map(|(k, v)| v.as_u64().map(|n| (k, n)))
@@ -245,12 +266,12 @@ fn version(http: &Http, p: &Proc) -> BTreeMap<String, u64> {
     }
 }
 
-fn delivered(http: &Http, p: &Proc, who: &str, n: u64) -> bool {
-    version(http, p).get(who).copied().unwrap_or(0) >= n
+fn delivered(http: &Http, p: &Proc, log: &str, who: &str, n: u64) -> bool {
+    version(http, p, log).get(who).copied().unwrap_or(0) >= n
 }
 
-fn held_of(view: &Value, who: &str) -> u64 {
-    view["held"][DEFAULT_LOG]
+fn held_of(view: &Value, log: &str, who: &str) -> u64 {
+    view["held"][log]
         .as_array()
         .map(|rows| {
             rows.iter()
@@ -484,26 +505,97 @@ fn contains(hay: &[u8], needle: &str) -> bool {
     hay.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
-/// Every file named `records.jsonl` or `checkpoint-*` under `dir`, outside
-/// `except`.
-fn stray_history(dir: &Path, except: &Path, out: &mut Vec<String>) {
+/// Every file named `records.jsonl`, `checkpoint-*` or `capture-mismatch-*`
+/// under `dir`, outside the directories in `except`.
+fn stray_history(dir: &Path, except: &[PathBuf], out: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for e in entries.filter_map(Result::ok) {
         let path = e.path();
-        if path.starts_with(except) {
+        if except.iter().any(|x| path.starts_with(x)) {
             continue;
         }
         if path.is_dir() {
             stray_history(&path, except, out);
         } else {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name == "records.jsonl" || name.starts_with("checkpoint-") {
+            if name == "records.jsonl"
+                || name.starts_with("checkpoint-")
+                || name.starts_with("capture-mismatch-")
+            {
                 out.push(path.display().to_string());
             }
         }
     }
+}
+
+/// The names of `dir`'s entries, sorted; empty when `dir` does not exist.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// FRESH for one history root: it lists exactly `logs`, and each log's
+/// directory holds `records.jsonl` and `checkpoint-<n>.bin`/`.sig` pairs and
+/// nothing else, each a regular file (no symlink) with one link, modified no
+/// earlier than `since`. `Err` names the first entry that is not so.
+fn fresh_root(root: &Path, logs: &[&str], since: SystemTime) -> Result<usize, String> {
+    let mut want: Vec<String> = logs.iter().map(|l| l.to_string()).collect();
+    want.sort();
+    let got = listing(root);
+    if got != want {
+        return Err(format!(
+            "{} lists {got:?}, expected {want:?}",
+            root.display()
+        ));
+    }
+    let mut files = 0usize;
+    for log in logs {
+        let d = root.join(log);
+        let names = listing(&d);
+        if !names.iter().any(|n| n == "records.jsonl") {
+            return Err(format!("{}: no records.jsonl in {names:?}", d.display()));
+        }
+        for name in &names {
+            let pair = |ext: &str, other: &str| {
+                name.strip_prefix("checkpoint-")
+                    .and_then(|r| r.strip_suffix(ext))
+                    .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    .map(|n| names.contains(&format!("checkpoint-{n}{other}")))
+            };
+            let known = name == "records.jsonl"
+                || pair(".bin", ".sig") == Some(true)
+                || pair(".sig", ".bin") == Some(true);
+            if !known {
+                return Err(format!(
+                    "{}: unexpected or unpaired entry {name}",
+                    d.display()
+                ));
+            }
+            let meta = fs::symlink_metadata(d.join(name))
+                .map_err(|e| format!("{}/{name}: {e}", d.display()))?;
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if !meta.file_type().is_file() || meta.nlink() != 1 || modified < since {
+                return Err(format!(
+                    "{}/{name}: regular file {}, links {}, modified before the run {}",
+                    d.display(),
+                    meta.file_type().is_file(),
+                    meta.nlink(),
+                    modified < since
+                ));
+            }
+            files += 1;
+        }
+    }
+    Ok(files)
 }
 
 // -----------------------------------------------------------------------------
@@ -615,6 +707,208 @@ fn p(k: &ReplicaKeypair) -> String {
     k.public().display_id()
 }
 
+/// DT.14's `launch` (read only, `dt14_common`), except that a node named in
+/// `minting` starts without `LOG_ID` and so mints its own default log
+/// (`model_node.rs`, "Log identity"); the others join `DEFAULT_LOG`, as
+/// DT.14's nodes do. Every process is a `model_node`; ports are the kernel's,
+/// reported through `PORTS_FILE`; peers are written once every node reported.
+fn launch_minting(dir: &Path, specs: Vec<Spec>, minting: &[&str]) -> Vec<Proc> {
+    let mut started: Vec<(Spec, Proc, PathBuf, PathBuf)> = Vec::new();
+    for spec in specs {
+        let log = dir.join(format!("{}.log", spec.name));
+        let ports = dir.join(format!("{}.ports.json", spec.name));
+        let peers = dir.join(format!("{}.peers", spec.name));
+        let out = fs::File::create(&log).unwrap_or_else(|e| harness_error("log", e));
+        let err = out.try_clone().unwrap_or_else(|e| harness_error("log", e));
+        let mut command = Command::new(dt14_common::model_node());
+        command
+            .current_dir(dir)
+            .env("REPLICA_ID", &spec.id)
+            .env("LISTEN_PORT", "0")
+            .env("HTTP_PORT", "0")
+            .env("HTTP_BIND_ADDR", "127.0.0.1")
+            .env("PORTS_FILE", &ports)
+            .env("PEERS_FILE", &peers)
+            .env_remove("LOG_ID")
+            .env_remove(HISTORY_ENV)
+            .env_remove("PEERS")
+            .env_remove("BOOTNODE_URL")
+            .env_remove("DASHBOARD_URL")
+            .env_remove("METAMODEL_PATH")
+            .env_remove("METAMODEL_DIR")
+            .env_remove("ADVERTISE_ADDR")
+            .env_remove("GOV_GENESIS")
+            .env_remove("GOV_OPS")
+            .env_remove("MOIRAI_GOV_SEED");
+        if !minting.contains(&spec.name.as_str()) {
+            command.env("LOG_ID", DEFAULT_LOG);
+        }
+        let child = command
+            .envs(spec.env.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .unwrap_or_else(|e| harness_error("spawn", e));
+        let proc = Proc {
+            name: spec.name.clone(),
+            id: spec.id.clone(),
+            child,
+            log,
+            listen: 0,
+            http: 0,
+            base: String::new(),
+        };
+        started.push((spec, proc, ports, peers));
+    }
+    for (spec, proc, ports, _) in started.iter_mut() {
+        let pid = proc.child.id();
+        let got = wait_for(Duration::from_secs(30), || {
+            let text = fs::read_to_string(&*ports).ok()?;
+            let v: Value = serde_json::from_str(&text).ok()?;
+            if v["pid"].as_u64() != Some(u64::from(pid)) {
+                return None;
+            }
+            Some((
+                v["listen_port"].as_u64()? as u16,
+                v["http_port"].as_u64()? as u16,
+            ))
+        });
+        let Some((listen, http)) = got else {
+            harness_error(
+                "launch",
+                format!("{} reported no ports; log: {}", spec.name, proc.tail(20)),
+            );
+        };
+        proc.listen = listen;
+        proc.http = http;
+        proc.base = format!("http://127.0.0.1:{http}");
+    }
+    let names: Vec<String> = started.iter().map(|s| s.0.name.clone()).collect();
+    let ids: Vec<String> = started.iter().map(|s| s.0.id.clone()).collect();
+    let listens: Vec<u16> = started.iter().map(|s| s.1.listen).collect();
+    for (spec, _, _, peers) in &started {
+        let mut parts: Vec<String> = Vec::new();
+        for peer in &spec.peers {
+            let index = names
+                .iter()
+                .position(|n| n == peer)
+                .unwrap_or_else(|| harness_error("launch", format!("no peer {peer}")));
+            parts.push(format!("{}:127.0.0.1:{}", ids[index], listens[index]));
+        }
+        parts.extend(
+            spec.extra
+                .iter()
+                .map(|(id, port)| format!("{id}:127.0.0.1:{port}")),
+        );
+        let staging = peers.with_extension("staging");
+        fs::write(&staging, parts.join(",")).unwrap_or_else(|e| harness_error("peers", e));
+        fs::rename(&staging, peers).unwrap_or_else(|e| harness_error("peers", e));
+    }
+    started.into_iter().map(|(_, proc, _, _)| proc).collect()
+}
+
+/// The default log `p` hosts: the one model `GET /api/models` lists with no
+/// metamodel, asked before any model is registered.
+fn default_log_of(http: &Http, p: &Proc) -> String {
+    let listed = match http.get(&p.base, "/api/models") {
+        Ok((200, body)) => body["models"].as_array().cloned().unwrap_or_default(),
+        other => harness_error("models", format!("{}: {other:?}", p.name)),
+    };
+    let defaults: Vec<String> = listed
+        .iter()
+        .filter(|m| m["metamodel_id"].is_null())
+        .filter_map(|m| m["model_id"].as_str().map(str::to_owned))
+        .collect();
+    match <[String; 1]>::try_from(defaults) {
+        Ok([one]) => one,
+        Err(all) => harness_error("models", format!("{} lists default logs {all:?}", p.name)),
+    }
+}
+
+/// DEF-BOB and DEF-ALICE: the default log `log`, minted by the node whose
+/// public key is `who` and captured there, holds its two records (`Install`,
+/// then `marker`), both local and by `who`, attested, and `checkpoint-2`
+/// covers them, signed by `who`, after the node's clean stop.
+#[allow(clippy::too_many_arguments)]
+fn default_log_ok(
+    root: &Path,
+    log: &str,
+    who: &str,
+    key: &ReplicaKeypair,
+    marker: &str,
+    session: &str,
+    rules_digest: &str,
+) -> Result<String, String> {
+    let d = root.join(log);
+    let recs = read_records(&d)?;
+    let summary: Vec<(u64, String, String, String)> = recs
+        .iter()
+        .map(|r| {
+            (
+                r.index,
+                r.issue.clone(),
+                r.admission.clone(),
+                hex(&r.author),
+            )
+        })
+        .collect();
+    let markers = ["Install", marker];
+    let recs_ok = recs.len() as u64 == DEFAULT_RECORDS
+        && recs.iter().enumerate().all(|(i, r)| {
+            r.index == i as u64 + 1
+                && r.log_id == log
+                && hex(&r.author) == who
+                && r.issue == "local"
+                && r.admission == "local-ungated"
+                && contains(&r.preimage, markers[i])
+                && r.op_digest == sha(&r.preimage).to_vec()
+                && verifies(&r.author, &r.preimage, &r.signature)
+                && parse_pre(&r.preimage).is_some_and(|p| p.log_id == log && p.origin == who)
+        });
+    if !recs_ok {
+        return Err(format!("{}: records {summary:?}", d.display()));
+    }
+    let n = DEFAULT_RECORDS;
+    let bin = fs::read(d.join(format!("checkpoint-{n}.bin"))).map_err(|e| {
+        format!(
+            "checkpoint-{n}.bin: {e}; checkpoints {:?}",
+            checkpoint_numbers(&d)
+        )
+    })?;
+    let sig = fs::read(d.join(format!("checkpoint-{n}.sig")))
+        .map_err(|e| format!("checkpoint-{n}.sig: {e}"))?;
+    let cp = parse_ckpt(&bin)?;
+    let mut frontier = BTreeMap::new();
+    frontier.insert(who.to_owned(), n);
+    let fields = [
+        ("log id", cp.log_id == log),
+        ("recorder", hex(&cp.recorder) == who),
+        ("last", cp.last == n),
+        ("head", recs.last().is_some_and(|r| r.link == cp.head)),
+        ("frontier", cp.frontier == frontier),
+        ("rules digest", hex(&cp.rules) == rules_digest),
+        ("session", hex(&cp.session) == session),
+        ("signature", verifies(key.public().as_bytes(), &bin, &sig)),
+    ];
+    let bad: Vec<&str> = fields
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(f, _)| *f)
+        .collect();
+    if bad.is_empty() {
+        Ok(format!(
+            "{}: records {summary:?}, checkpoint-{n} signed by its recorder",
+            d.display()
+        ))
+    } else {
+        Err(format!(
+            "{}: checkpoint-{n} fields wrong: {bad:?}",
+            d.display()
+        ))
+    }
+}
+
 #[test]
 fn dt35_history_capture() {
     let mut c = Checks::new();
@@ -633,6 +927,9 @@ struct Want {
 fn run(c: &mut Checks) -> Option<String> {
     let http = Http::new();
     let dir = scratch();
+    // Every history file of the run is written after this instant; the
+    // second of slack covers the file system's coarser clock.
+    let run_started = SystemTime::now() - Duration::from_secs(1);
     let k = keys();
     let (ka, kb, kc, kj) = (p(&k.alice), p(&k.bob), p(&k.carol), p(&k.jo));
     println!(
@@ -668,9 +965,13 @@ fn run(c: &mut Checks) -> Option<String> {
     let roster = vec![a_carol, a_alice, a_bob, inv_jo];
 
     let rules = dt14_common::rules_dir(&dir, false);
-    let history_root = dir.join("history-bob");
-    let history = history_root.join(DEFAULT_LOG);
-    let env = |name: &str, history: bool| -> Vec<(String, String)> {
+    let rules_digest = json_digest();
+    // Capture on at dt-bob, dt-alice and dt-jo, each with its own root (not
+    // created here); off at dt-carol.
+    let root_bob = dir.join("history-bob");
+    let root_alice = dir.join("history-alice");
+    let root_jo = dir.join("history-jo");
+    let env = |name: &str, history: Option<&Path>| -> Vec<(String, String)> {
         let mut e = vec![
             (
                 "GOV_GENESIS".to_owned(),
@@ -687,31 +988,36 @@ fn run(c: &mut Checks) -> Option<String> {
             ("MOIRAI_TRANSPORT".to_owned(), "tcp".to_owned()),
             ("METAMODEL_DIR".to_owned(), rules.display().to_string()),
         ];
-        if history {
-            e.push((HISTORY_ENV.to_owned(), history_root.display().to_string()));
+        if let Some(root) = history {
+            e.push((HISTORY_ENV.to_owned(), root.display().to_string()));
         }
         e
     };
 
     let forger = Forger::start();
-    let procs = launch(
+    let procs = launch_minting(
         &dir,
         vec![
-            Spec::new("alice", &ka, Program::ModelNode, env("alice", false))
-                .peers(&["bob", "carol", "jo"]),
-            Spec::new("bob", &kb, Program::ModelNode, env("bob", true))
+            Spec::new(
+                "alice",
+                &ka,
+                Program::ModelNode,
+                env("alice", Some(&root_alice)),
+            )
+            .peers(&["bob", "carol", "jo"]),
+            Spec::new("bob", &kb, Program::ModelNode, env("bob", Some(&root_bob)))
                 .peers(&["alice", "carol", "jo"]),
-            Spec::new("carol", &kc, Program::ModelNode, env("carol", false))
+            Spec::new("carol", &kc, Program::ModelNode, env("carol", None))
                 .peers(&["alice", "bob", "jo"])
                 .extra("dt35-forger", forger.port),
-            Spec::new("jo", &kj, Program::ModelNode, env("jo", false))
+            Spec::new("jo", &kj, Program::ModelNode, env("jo", Some(&root_jo)))
                 .peers(&["alice", "bob", "carol"]),
         ],
-    )
-    .unwrap_or_else(|e| harness_error("launch", e));
+        &["alice", "bob", "carol"],
+    );
     let [alice, bob, carol, jo] = <[Proc; 4]>::try_from(procs)
         .unwrap_or_else(|_| harness_error("launch", "not four processes"));
-    let mut bob = bob;
+    let (mut alice, mut bob) = (alice, bob);
     *forger.bob_listen.lock().expect("bob port") = Some(bob.listen);
     let all = [&alice, &bob, &carol, &jo];
     if wait_for(Duration::from_secs(30), || {
@@ -727,6 +1033,19 @@ fn run(c: &mut Checks) -> Option<String> {
                 "not every node healthy and connected; bob: {}",
                 bob.tail(15)
             ),
+        );
+    }
+    let (d_alice, d_bob, d_carol, d_jo) = (
+        default_log_of(&http, &alice),
+        default_log_of(&http, &bob),
+        default_log_of(&http, &carol),
+        default_log_of(&http, &jo),
+    );
+    let minted: BTreeSet<&str> = [d_alice.as_str(), d_bob.as_str(), d_carol.as_str()].into();
+    if d_jo != DEFAULT_LOG || minted.len() != 3 || minted.contains(DEFAULT_LOG) {
+        harness_error(
+            "default logs",
+            format!("alice {d_alice}, bob {d_bob}, carol {d_carol}, jo {d_jo}"),
         );
     }
 
@@ -748,21 +1067,33 @@ fn run(c: &mut Checks) -> Option<String> {
             marker: marker.to_owned(),
         })
     };
-    let ok_write = |p: &Proc, op: &ModelOp| http.write(p, DEFAULT_LOG, op).is_ok();
-    let await_at_bob = |who: &str, n: u64| {
-        wait_for(Duration::from_secs(20), || {
-            delivered(&http, &bob, who, n).then_some(())
-        })
-        .is_some()
-    };
+    let ok_write = |p: &Proc, log: &str, op: &ModelOp| http.write(p, log, op).is_ok();
 
-    // 1 to 3: the install, then one write each by dt-carol and dt-alice.
+    // 1: dt-bob creates the model, as Detune's client does: `POST
+    // /api/models` with the digest, the node minting the id and writing the
+    // model's `Install`; the others join it by id and digest.
+    let model = match http.register(&bob, None, &rules_digest) {
+        Ok(model) => model,
+        Err(e) => return step(&format!("create ({e})"), false),
+    };
+    println!(
+        "DT.35 RUN model {model}; default logs: alice {d_alice}, bob {d_bob}, carol {d_carol}, \
+         jo {d_jo}"
+    );
+    if model == d_bob || minted.contains(model.as_str()) || model == DEFAULT_LOG {
+        harness_error("create", format!("model id {model} is a default log's"));
+    }
+    let history = root_bob.join(&model);
+    let joins: Vec<Result<String, String>> = [&alice, &carol, &jo]
+        .iter()
+        .map(|p| http.register(p, Some(&model), &rules_digest))
+        .collect();
     if let Some(b) = step(
-        "B-INSTALL",
-        ok_write(&bob, &install_op())
+        &format!("join {joins:?}"),
+        joins.iter().all(|j| j.as_ref() == Ok(&model))
             && all.iter().all(|p| {
                 wait_for(Duration::from_secs(20), || {
-                    delivered(&http, p, &kb, 1).then_some(())
+                    delivered(&http, p, &model, &kb, 1).then_some(())
                 })
                 .is_some()
             }),
@@ -770,27 +1101,55 @@ fn run(c: &mut Checks) -> Option<String> {
         return Some(b);
     }
     want(&kb, true, "Install");
+    let await_at_bob = |who: &str, n: u64| {
+        wait_for(Duration::from_secs(20), || {
+            delivered(&http, &bob, &model, who, n).then_some(())
+        })
+        .is_some()
+    };
+
+    // The minted default logs: each of dt-bob, dt-alice and dt-carol installs
+    // the rules on its own and writes one key there.
+    for (node, log, who, marker) in [
+        (&bob, &d_bob, &kb, "DT35-BD"),
+        (&alice, &d_alice, &ka, "DT35-AD"),
+        (&carol, &d_carol, &kc, "DT35-CD"),
+    ] {
+        if let Some(b) = step(
+            &format!("default log of {}", node.name),
+            ok_write(node, log, &install_op(log))
+                && ok_write(node, log, &put(marker, 'd'))
+                && wait_for(Duration::from_secs(20), || {
+                    delivered(&http, node, log, who, DEFAULT_RECORDS).then_some(())
+                })
+                .is_some(),
+        ) {
+            return Some(b);
+        }
+    }
+
+    // 2 and 3: one write each by dt-carol and dt-alice.
     if let Some(b) = step(
         "DT35-C1",
-        ok_write(&carol, &put("DT35-C1", 'c')) && await_at_bob(&kc, 1),
+        ok_write(&carol, &model, &put("DT35-C1", 'c')) && await_at_bob(&kc, 1),
     ) {
         return Some(b);
     }
     want(&kc, false, "DT35-C1");
     if let Some(b) = step(
         "DT35-A1",
-        ok_write(&alice, &put("DT35-A1", 'a')) && await_at_bob(&ka, 1),
+        ok_write(&alice, &model, &put("DT35-A1", 'a')) && await_at_bob(&ka, 1),
     ) {
         return Some(b);
     }
     want(&ka, false, "DT35-A1");
 
     // 4: dt-carol's second write, and the forged copy at dt-bob.
-    let refuted = |v: &Value| v["refuted"][DEFAULT_LOG].as_u64().unwrap_or(0);
+    let refuted = |v: &Value| v["refuted"][model.as_str()].as_u64().unwrap_or(0);
     let refuted_before = http.view(&bob).map(|v| refuted(&v)).unwrap_or(0);
     if let Some(b) = step(
         "DT35-C2",
-        ok_write(&carol, &put("DT35-C2", 'c')) && await_at_bob(&kc, 2),
+        ok_write(&carol, &model, &put("DT35-C2", 'c')) && await_at_bob(&kc, 2),
     ) {
         return Some(b);
     }
@@ -799,7 +1158,7 @@ fn run(c: &mut Checks) -> Option<String> {
         let n = http.view(&bob).map(|v| refuted(&v)).unwrap_or(0);
         (n > refuted_before && forger.sent.load(Ordering::SeqCst) >= 1).then_some(n)
     });
-    let forged_state = http.state_text(&bob, DEFAULT_LOG).unwrap_or_default();
+    let forged_state = http.state_text(&bob, &model).unwrap_or_default();
     c.check(
         "C-FORGE",
         refuted_after.is_some()
@@ -816,17 +1175,17 @@ fn run(c: &mut Checks) -> Option<String> {
 
     // 5 and 6: dt-jo's write before its approval, held at dt-bob; dt-alice
     // writes meanwhile.
-    if let Some(b) = step("DT35-JO", ok_write(&jo, &put("DT35-JO", 'j'))) {
+    if let Some(b) = step("DT35-JO", ok_write(&jo, &model, &put("DT35-JO", 'j'))) {
         return Some(b);
     }
     let held = wait_for(Duration::from_secs(20), || {
         http.view(&bob)
-            .filter(|v| held_of(v, &kj) == 1)
+            .filter(|v| held_of(v, &model, &kj) == 1)
             .map(|v| heads_of(&v))
     });
     c.check(
         "C-HELD",
-        held.as_ref() == Some(&vec![h_inv.clone()]) && !delivered(&http, &bob, &kj, 1),
+        held.as_ref() == Some(&vec![h_inv.clone()]) && !delivered(&http, &bob, &model, &kj, 1),
         format!(
             "dt-bob holds dt-jo's write: {}, heads {held:?}",
             held.is_some()
@@ -834,12 +1193,15 @@ fn run(c: &mut Checks) -> Option<String> {
     );
     if let Some(b) = step(
         "DT35-A2",
-        ok_write(&alice, &put("DT35-A2", 'a')) && await_at_bob(&ka, 2),
+        ok_write(&alice, &model, &put("DT35-A2", 'a')) && await_at_bob(&ka, 2),
     ) {
         return Some(b);
     }
     want(&ka, false, "DT35-A2");
-    let still_held = http.view(&bob).map(|v| held_of(&v, &kj)).unwrap_or(0);
+    let still_held = http
+        .view(&bob)
+        .map(|v| held_of(&v, &model, &kj))
+        .unwrap_or(0);
     let so_far = read_records(&history);
     c.check(
         "HELD",
@@ -877,7 +1239,7 @@ fn run(c: &mut Checks) -> Option<String> {
     // 8: a local write, then 13 s without deliveries.
     if let Some(b) = step(
         "DT35-B2",
-        ok_write(&bob, &put("DT35-B2", 'b')) && await_at_bob(&kb, 2),
+        ok_write(&bob, &model, &put("DT35-B2", 'b')) && await_at_bob(&kb, 2),
     ) {
         return Some(b);
     }
@@ -895,7 +1257,7 @@ fn run(c: &mut Checks) -> Option<String> {
         .map(|i| put(&format!("DT35-K{i:02}"), 'k'))
         .collect();
     let body = json!({ "ops": ops }).to_string();
-    let answer = http.post(&bob.base, &format!("/api/model/{DEFAULT_LOG}/ops"), &body);
+    let answer = http.post(&bob.base, &format!("/api/model/{model}/ops"), &body);
     let burst_at = Instant::now();
     if let Some(b) = step(
         "burst",
@@ -935,22 +1297,23 @@ fn run(c: &mut Checks) -> Option<String> {
         ),
     );
 
-    // 10: the last write, the node's own reading of it, then SIGTERM.
+    // 10: the last write, the node's own reading of it, then SIGTERM to
+    // dt-bob, then to dt-alice.
     if let Some(b) = step(
         "DT35-BL",
-        ok_write(&bob, &put("DT35-BL", 'b')) && await_at_bob(&kb, 3 + BURST as u64),
+        ok_write(&bob, &model, &put("DT35-BL", 'b')) && await_at_bob(&kb, 3 + BURST as u64),
     ) {
         return Some(b);
     }
     want(&kb, true, "DT35-BL");
-    let final_version = version(&http, &bob);
+    let final_version = version(&http, &bob, &model);
     let capture = http
-        .get(&bob.base, &format!("/api/model/{DEFAULT_LOG}/capture"))
+        .get(&bob.base, &format!("/api/model/{model}/capture"))
         .ok()
         .filter(|(s, _)| *s == 200)
         .and_then(|(_, v)| v["version_digest"].as_str().map(str::to_owned));
     let final_heads = http.view(&bob).map(|v| heads_of(&v)).unwrap_or_default();
-    let metrics = http.metrics(&bob, DEFAULT_LOG).unwrap_or(Value::Null);
+    let metrics = http.metrics(&bob, &model).unwrap_or(Value::Null);
     c.check(
         "METRIC",
         metrics["capture_invariant_broken"] == json!(false),
@@ -968,9 +1331,12 @@ fn run(c: &mut Checks) -> Option<String> {
         !before.contains(&(TOTAL as u64)),
         format!("before SIGTERM: checkpoints {before:?}"),
     );
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", &bob.child.id().to_string()])
-        .status();
+    let sigterm = |pid: u32| {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    };
+    sigterm(bob.child.id());
     let exited = wait_for(Duration::from_secs(10), || {
         bob.child.try_wait().ok().flatten()
     });
@@ -989,6 +1355,58 @@ fn run(c: &mut Checks) -> Option<String> {
         "STOP-CKPT",
         after.contains(&(TOTAL as u64)),
         format!("after the stop: checkpoints {after:?}"),
+    );
+    sigterm(alice.child.id());
+    let alice_exited = wait_for(Duration::from_secs(10), || {
+        alice.child.try_wait().ok().flatten()
+    });
+    if alice_exited.is_some() {
+        std::mem::forget(alice);
+    } else {
+        drop(alice);
+    }
+
+    // The captured default logs: dt-bob's (the model's creator) and
+    // dt-alice's (the model's joiner), each read after its node's clean stop.
+    let def_bob = default_log_ok(
+        &root_bob,
+        &d_bob,
+        &kb,
+        &k.bob,
+        "DT35-BD",
+        &session,
+        &rules_digest,
+    );
+    c.check("DEF-BOB", def_bob.is_ok(), def_bob.unwrap_or_else(|e| e));
+    let def_alice = default_log_ok(
+        &root_alice,
+        &d_alice,
+        &ka,
+        &k.alice,
+        "DT35-AD",
+        &session,
+        &rules_digest,
+    );
+    c.check(
+        "DEF-ALICE",
+        def_alice.is_ok() && alice_exited.is_some_and(|s| s.code() == Some(0)),
+        format!(
+            "after SIGTERM: {alice_exited:?}; {}",
+            def_alice.unwrap_or_else(|e| e)
+        ),
+    );
+
+    // Joined logs, capture on: dt-alice's root names her default log alone,
+    // nothing of the model she joined; dt-jo's, whose default log and model
+    // are both joined, names nothing.
+    let (alice_lists, jo_lists) = (listing(&root_alice), listing(&root_jo));
+    c.check(
+        "JOINED",
+        alice_lists == vec![d_alice.clone()] && jo_lists.is_empty(),
+        format!(
+            "dt-alice's history root lists {alice_lists:?} (her default log {d_alice}, the \
+             model {model}); dt-jo's lists {jo_lists:?}"
+        ),
     );
 
     // The history directory, read back.
@@ -1011,14 +1429,14 @@ fn run(c: &mut Checks) -> Option<String> {
         };
         let pre = parse_pre(&r.preimage);
         let ok = r.index == i as u64 + 1
-            && r.log_id == DEFAULT_LOG
+            && r.log_id == model
             && hex(&r.author) == w.author
             && r.issue == issue
             && r.admission == admission
             && contains(&r.preimage, &w.marker)
             && pre
                 .as_ref()
-                .is_some_and(|p| p.log_id == DEFAULT_LOG && p.origin == w.author);
+                .is_some_and(|p| p.log_id == model && p.origin == w.author);
         if !ok {
             order_bad = Some(format!(
                 "record {}: index {}, issue {}, admission {}, author {}, carries {}: {}; \
@@ -1132,7 +1550,6 @@ fn run(c: &mut Checks) -> Option<String> {
 
     // Checkpoints: the final one against the node's own routes, every one
     // against the records it covers.
-    let rules_digest = json_digest();
     let counts = |n: usize| -> BTreeMap<String, u64> {
         let mut m = BTreeMap::new();
         for r in recs.iter().take(n) {
@@ -1151,7 +1568,7 @@ fn run(c: &mut Checks) -> Option<String> {
     let final_ok = match read_ckpt(TOTAL as u64) {
         Ok((cp, signed)) => {
             let fields = [
-                ("log id", cp.log_id == DEFAULT_LOG),
+                ("log id", cp.log_id == model),
                 ("recorder", hex(&cp.recorder) == kb),
                 ("last", cp.last == TOTAL as u64),
                 (
@@ -1211,7 +1628,7 @@ fn run(c: &mut Checks) -> Option<String> {
                         .is_some_and(|r| r.link == cp.head)
                     && cp.frontier == counts(i)
                     && hex(&cp.recorder) == kb
-                    && cp.log_id == DEFAULT_LOG
+                    && cp.log_id == model
                     && hex(&cp.session) == session
                     && hex(&cp.rules) == rules_digest
                     && cp.gov_heads.iter().all(|h| *h == h_inv || *h == h_apv)
@@ -1231,13 +1648,34 @@ fn run(c: &mut Checks) -> Option<String> {
         all_bad.unwrap_or_else(|| format!("checkpoints {numbers:?} each cover their prefix")),
     );
 
-    // Capture off elsewhere: no history file outside dt-bob's directory.
+    // Capture off, and joined logs: no history file outside dt-bob's root
+    // and dt-alice's default-log directory, so none at dt-carol (capture
+    // off, her minted default log written) and none at dt-jo.
+    let captured = [root_bob.clone(), root_alice.join(&d_alice)];
     let mut stray = Vec::new();
-    stray_history(&dir, &history_root, &mut stray);
+    stray_history(&dir, &captured, &mut stray);
     c.check(
         "OFF",
         stray.is_empty(),
-        format!("history files outside dt-bob's: {stray:?}"),
+        format!("history files outside {captured:?}: {stray:?}"),
+    );
+
+    // Create-new, as far as the files show it: each root the run wrote
+    // lists exactly its captured logs, and each log's directory holds only
+    // the records file and paired checkpoint files, each a regular file with
+    // one link, written during this run.
+    let fresh = fresh_root(&root_bob, &[&d_bob, &model], run_started)
+        .and_then(|nb| fresh_root(&root_alice, &[&d_alice], run_started).map(|na| (nb, na)));
+    c.check(
+        "FRESH",
+        fresh.is_ok(),
+        match &fresh {
+            Ok((nb, na)) => format!(
+                "dt-bob's root: {nb} files under its default log and the model; dt-alice's: \
+                 {na} under her default log; each regular, one link, written in this run"
+            ),
+            Err(e) => e.clone(),
+        },
     );
 
     // The run, for note 28's own verifier.
@@ -1245,14 +1683,28 @@ fn run(c: &mut Checks) -> Option<String> {
         "history_dir": history.display().to_string(),
         "expected_last": TOTAL,
         "recorder": kb,
-        "log_id": DEFAULT_LOG,
+        "log_id": model,
         "session": session,
+        "others": [
+            {
+                "history_dir": root_bob.join(&d_bob).display().to_string(),
+                "expected_last": DEFAULT_RECORDS,
+                "recorder": kb,
+                "log_id": d_bob,
+            },
+            {
+                "history_dir": root_alice.join(&d_alice).display().to_string(),
+                "expected_last": DEFAULT_RECORDS,
+                "recorder": ka,
+                "log_id": d_alice,
+            },
+        ],
     });
     let path = std::env::var("DT35_RUN_JSON")
         .map(PathBuf::from)
         .unwrap_or_else(|_| dir.join("run.json"));
     fs::write(&path, run.to_string()).unwrap_or_else(|e| harness_error("run.json", e));
     println!("DT.35 RUN JSON {}", path.display());
-    drop((alice, carol, jo));
+    drop((carol, jo));
     None
 }
