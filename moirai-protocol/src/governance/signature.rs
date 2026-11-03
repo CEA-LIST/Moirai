@@ -186,6 +186,12 @@ pub struct Attestation {
 /// [`crate::governance::admission::AdmissionOracle`] gives: a `Tcsb` moves to
 /// its log's thread with its authenticator.
 pub trait EventAuthenticator<O>: Debug + Send + Sync {
+    /// Retain the signing bytes for a delivery observer, before translation.
+    /// Opt-in: ordinary authenticators allocate no capture data.
+    fn capture_preimage_for(&self, _log_id: &LogId, _event: &Event<O>) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Sign an outgoing event, or answer `None` for a replica that does not
     /// sign.
     ///

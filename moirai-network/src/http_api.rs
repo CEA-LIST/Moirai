@@ -1289,6 +1289,7 @@ impl<O: NetworkOp> Api<O> {
             Some(Err(refused @ RegisterRefused::AlreadyHosted(_))) => error(409, refused),
             Some(Err(refused @ RegisterRefused::UnknownMetamodel(_))) => error(422, refused),
             Some(Err(refused @ RegisterRefused::NotEnabled)) => error(501, refused),
+            Some(Err(refused @ RegisterRefused::History(_))) => error(500, refused),
             None => timeout(),
         }
     }

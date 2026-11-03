@@ -36,6 +36,8 @@ pub mod direct_transport;
 pub mod discovery;
 pub mod generic;
 mod governance_api;
+#[cfg(feature = "crypto")]
+pub mod history;
 pub mod http_api;
 pub mod query;
 pub mod relay_transport;

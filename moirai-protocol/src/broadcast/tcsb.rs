@@ -804,11 +804,15 @@ where
         if self.refuse_refuted(attestation.authorship) {
             return;
         }
+        let preimage = self
+            .authenticator
+            .capture_preimage_for(&self.log_id, message.event());
         self.follow_shared_interner();
         let event = self
             .internalize_event(message)
             .with_authorship(attestation.authorship)
-            .with_digest(attestation.digest);
+            .with_digest(attestation.digest)
+            .with_attested_preimage(preimage);
         if self.is_valid(&event) {
             self.admit_or_hold(event);
         }
@@ -829,8 +833,16 @@ where
         let attested = self
             .authenticator
             .attest_batch_for(&self.log_id, message.batch().events());
+        let preimages: Vec<_> = message
+            .batch()
+            .events()
+            .iter()
+            .map(|event| self.authenticator.capture_preimage_for(&self.log_id, event))
+            .collect();
         let batch = self.internalize_batch(message);
-        for (event, attestation) in batch.into_events().into_iter().zip(attested) {
+        for ((event, attestation), preimage) in
+            batch.into_events().into_iter().zip(attested).zip(preimages)
+        {
             // One refuted member refuses that member alone (note 28 section
             // 2.3); the genuine ones beside it go on.
             if self.refuse_refuted(attestation.authorship) {
@@ -838,7 +850,8 @@ where
             }
             let event = event
                 .with_authorship(attestation.authorship)
-                .with_digest(attestation.digest);
+                .with_digest(attestation.digest)
+                .with_attested_preimage(preimage);
             if self.is_valid(&event) {
                 self.admit_or_hold(event);
             }
@@ -867,6 +880,9 @@ where
         // unproven, as every ungoverned event is, when it has no key.
         let signature = self.authenticator.sign_for(&self.log_id, &event);
         let digest = self.authenticator.digest_for(&self.log_id, &event);
+        let preimage = self
+            .authenticator
+            .capture_preimage_for(&self.log_id, &event);
         let authorship = if signature.is_some() {
             Authorship::Proven
         } else {
@@ -875,7 +891,8 @@ where
         let event = event
             .with_signature(signature)
             .with_authorship(authorship)
-            .with_digest(digest);
+            .with_digest(digest)
+            .with_attested_preimage(preimage);
         // The new operation becomes this replica's whole frontier: its version
         // dominates everything delivered here.
         if let Some(digest) = digest {

@@ -66,6 +66,10 @@ pub struct Event<O> {
     /// The name this replica computed for the operation. Never on the wire.
     #[cfg_attr(feature = "serde", serde(skip))]
     digest: Option<Hash>,
+    /// Receiver-local signing bytes retained before index translation for
+    /// delivery capture. Never accepted from, or sent to, a peer.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    attested_preimage: Option<Vec<u8>>,
 }
 
 impl<O> Event<O> {
@@ -96,6 +100,7 @@ impl<O> Event<O> {
             signature: None,
             authorship: Authorship::Unproven,
             digest: None,
+            attested_preimage: None,
         }
     }
 
@@ -118,6 +123,16 @@ impl<O> Event<O> {
     pub fn with_digest(mut self, digest: Option<Hash>) -> Self {
         self.digest = digest;
         self
+    }
+
+    #[must_use]
+    pub fn with_attested_preimage(mut self, preimage: Option<Vec<u8>>) -> Self {
+        self.attested_preimage = preimage;
+        self
+    }
+
+    pub fn attested_preimage(&self) -> Option<&[u8]> {
+        self.attested_preimage.as_deref()
     }
 
     /// Re-wrap this event around a different operation. The gref and the

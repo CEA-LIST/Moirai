@@ -131,15 +131,28 @@ impl<R: Display> Display for IssueError<R> {
 
 impl<R: Debug + Display> std::error::Error for IssueError<R> {}
 
+/// An optional, synchronous observer at the last boundary before state effect.
+pub trait DeliveryObserver<O>: Debug + Send + Sync {
+    fn before_effect(&mut self, event: &Event<O>);
+}
+
+#[cfg(feature = "test_utils")]
+impl<O> deepsize::DeepSizeOf for Box<dyn DeliveryObserver<O>> {
+    fn deep_size_of_children(&self, _context: &mut deepsize::Context) -> usize {
+        0
+    }
+}
+
 #[derive(Debug)]
 #[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
-pub struct Replica<L, T> {
+pub struct Replica<L: IsLog, T> {
     /// Replica ID (must be unique across all replicas in the system)
     id: ReplicaIdOwned,
     /// Communication-layer
     tcsb: T,
     /// Replica state
     state: L,
+    observer: Option<Box<dyn DeliveryObserver<<L as IsLog>::Op>>>,
 }
 
 impl<L, T> IsReplica<L> for Replica<L, T>
@@ -233,6 +246,7 @@ where
             id,
             tcsb: T::new(idx, interner, log_id),
             state: L::new(),
+            observer: None,
         }
     }
 }
@@ -242,6 +256,10 @@ where
     L: IsLog,
     T: IsTcsb<L::Op>,
 {
+    pub fn set_delivery_observer(&mut self, observer: Box<dyn DeliveryObserver<L::Op>>) {
+        self.observer = Some(observer);
+    }
+
     /// Current causal-stability bookkeeping. See [`StabilitySnapshot`].
     ///
     /// Available without `test_utils` on purpose: this is what a running
@@ -400,6 +418,9 @@ where
     }
 
     fn deliver(&mut self, event: Event<L::Op>) {
+        if let Some(observer) = &mut self.observer {
+            observer.before_effect(&event);
+        }
         // The single point every delivery passes through, local and remote
         // alike, and therefore the only honest place to open a trace record.
         // A no-op unless someone has called `trace::set_enabled` — see the
@@ -455,6 +476,7 @@ where
             id,
             tcsb: T::new(idx, interner, log_id),
             state,
+            observer: None,
         }
     }
 }

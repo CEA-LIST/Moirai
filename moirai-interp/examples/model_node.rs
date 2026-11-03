@@ -846,6 +846,33 @@ fn start_zenoh(
     }
 }
 
+static HISTORY_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+fn history_stop_handler() -> std::io::Result<()> {
+    use std::sync::atomic::Ordering;
+    extern "C" fn stop(_: std::ffi::c_int) {
+        HISTORY_STOP.store(true, Ordering::Relaxed);
+    }
+    unsafe extern "C" {
+        fn signal(signum: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
+    }
+    // SAFETY: SIGTERM (15 on Unix) installs a process-lifetime C handler.
+    // The handler performs only a lock-free atomic store; all file I/O is
+    // done by the event loop after it observes the flag. No key is touched.
+    if unsafe { signal(15, stop) } == usize::MAX {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn history_stop_handler() -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "history SIGTERM capture requires Unix",
+    ))
+}
+
 fn main() {
     let replica_id = env::var("REPLICA_ID").unwrap_or_else(|_| "replica-a".to_string());
     let governance = governance_from_env().unwrap_or_else(|why| {
@@ -874,6 +901,7 @@ fn main() {
     // unset, a fresh id is minted and printed, which is right only for the
     // replica that creates the session — peers hosting a different log refuse
     // each other's events.
+    let minted_default = env::var("LOG_ID").is_err();
     let log_id = match env::var("LOG_ID") {
         Ok(raw) => LogId::parse(&raw).unwrap_or_else(|err| {
             eprintln!("[{replica_id}] invalid LOG_ID `{raw}`: {err}");
@@ -976,6 +1004,18 @@ fn main() {
         if let Some(admin) = &governance.admin_identity {
             node.set_governance_admin_key(admin.clone());
         }
+    }
+    let history_dir = env::var("MOIRAI_HISTORY_DIR")
+        .ok()
+        .filter(|dir| !dir.trim().is_empty());
+    let capture_on = governance.is_some() && history_dir.is_some();
+    if let (true, Some(dir)) = (capture_on, history_dir) {
+        node.enable_history(PathBuf::from(dir), minted_default)
+            .and_then(|()| history_stop_handler())
+            .unwrap_or_else(|err| {
+                eprintln!("[{replica_id}] cannot enable history capture: {err}");
+                std::process::exit(1);
+            });
     }
 
     // Metamodel discovery, on the same terms as everything below: no readable
@@ -1101,5 +1141,9 @@ fn main() {
         http_port.unwrap_or(0)
     );
 
-    node.run();
+    if capture_on {
+        node.run_until(&HISTORY_STOP);
+    } else {
+        node.run();
+    }
 }

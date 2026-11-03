@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Display};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
 #[cfg(feature = "test_utils")]
 use std::sync::Mutex;
@@ -370,6 +370,10 @@ where
     /// The plane's apply count as of this node's last drain of its logs. See
     /// [`GenericNode::follow_governance`].
     governance_seen: u64,
+    #[cfg(feature = "crypto")]
+    history_dir: Option<std::path::PathBuf>,
+    #[cfg(feature = "crypto")]
+    histories: BTreeMap<LogId, Arc<std::sync::Mutex<crate::history::HistoryWriter>>>,
 }
 
 /// One hosted log and the bookkeeping that belongs to it rather than to the
@@ -863,6 +867,8 @@ pub enum RegisterRefused {
     UnknownMetamodel(serde_json::Value),
     /// The node already hosts a log with this id.
     AlreadyHosted(LogId),
+    /// Capture could not be opened for a newly created model.
+    History(String),
 }
 
 impl Display for RegisterRefused {
@@ -873,6 +879,7 @@ impl Display for RegisterRefused {
                 write!(f, "this node holds no descriptor for metamodel {id}")
             }
             Self::AlreadyHosted(log_id) => write!(f, "model {log_id} is already hosted here"),
+            Self::History(reason) => write!(f, "cannot capture model history: {reason}"),
         }
     }
 }
@@ -1385,6 +1392,10 @@ where
             #[cfg(feature = "crypto")]
             governance_admin: None,
             governance_seen: 0,
+            #[cfg(feature = "crypto")]
+            history_dir: None,
+            #[cfg(feature = "crypto")]
+            histories: BTreeMap::new(),
         }
     }
 
@@ -1419,6 +1430,129 @@ where
     #[cfg(feature = "crypto")]
     pub fn set_governance_admin_key(&mut self, key: ReplicaKeypair) {
         self.governance_admin = Some(key);
+    }
+
+    /// Capture newly created logs, and the default log only if it was minted
+    /// here. Called after governance is installed and before any delivery.
+    #[cfg(feature = "crypto")]
+    pub fn enable_history(
+        &mut self,
+        dir: std::path::PathBuf,
+        minted_default: bool,
+    ) -> std::io::Result<()> {
+        if self.plane.is_none() || self.identity.is_none() {
+            return Err(std::io::Error::other(
+                "history requires a governed signing identity",
+            ));
+        }
+        self.history_dir = Some(dir);
+        if minted_default {
+            self.open_history(&self.default_log.clone())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "crypto")]
+    fn open_history(&mut self, log_id: &LogId) -> std::io::Result<()> {
+        use crate::history::{CaptureObserver, CapturingSigner, HistoryWriter};
+        let Some(dir) = &self.history_dir else {
+            return Ok(());
+        };
+        let identity = self
+            .identity
+            .clone()
+            .ok_or_else(|| std::io::Error::other("history has no signer"))?;
+        let plane = self
+            .plane
+            .clone()
+            .ok_or_else(|| std::io::Error::other("history has no plane"))?;
+        let writer = Arc::new(std::sync::Mutex::new(HistoryWriter::create(
+            &dir.join(log_id.as_str()),
+            log_id.as_str(),
+            identity.clone(),
+        )?));
+        let log = self
+            .logs
+            .get_mut(log_id)
+            .ok_or_else(|| std::io::Error::other("history log not hosted"))?;
+        log.replica
+            .set_authenticator(Box::new(CapturingSigner(ModelSigner::new(identity))));
+        log.replica.set_delivery_observer(Box::new(CaptureObserver {
+            writer: writer.clone(),
+            plane,
+            log_id: log_id.clone(),
+        }));
+        self.histories.insert(log_id.clone(), writer);
+        Ok(())
+    }
+
+    /// These reads all run after effects on the same event-loop thread; a
+    /// checkpoint never describes the pre-effect state of its final record.
+    #[cfg(feature = "crypto")]
+    fn history_context(
+        &self,
+        log_id: &LogId,
+    ) -> std::io::Result<crate::history::CheckpointContext> {
+        use crate::{history::CheckpointContext, version};
+        let bad = || std::io::Error::other("history checkpoint context unavailable");
+        let log = self.logs.get(log_id).ok_or_else(bad)?;
+        let rules = match self.bound_descriptor(log_id) {
+            Some(BoundDescriptor::Key(key)) => key_bytes_of(&key),
+            // A minted default log has no registration binding; its Install
+            // carries the descriptor, read through the existing header hook.
+            Some(BoundDescriptor::Unbound) => self
+                .transfer_header_fn
+                .and_then(|hook| hook(log.replica.log()).retained_rules_digest),
+            _ => None,
+        }
+        .ok_or_else(bad)?;
+        let state = self.state_read(log_id).ok_or_else(bad)?.state;
+        let frontier: Vec<_> = log
+            .replica
+            .delivered_frontier()
+            .into_iter()
+            .map(|(id, n)| (id, n as u64))
+            .collect();
+        let plane = self.plane.as_ref().ok_or_else(bad)?.read();
+        let session = *plane.session_id().as_hash().as_bytes();
+        let heads = plane.gref().heads().iter().map(|h| *h.as_bytes()).collect();
+        let payload = version::payload_v1(
+            log_id.as_str(),
+            &version::hex(&rules),
+            state.to_string().as_bytes(),
+            &frontier,
+            &version::hex(&session),
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let version_digest = key_bytes_of(&version::version_digest(&payload)).ok_or_else(bad)?;
+        let frontier = frontier
+            .into_iter()
+            .map(|(id, n)| Ok((key_bytes_of(&id).ok_or_else(bad)?, n)))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok(CheckpointContext {
+            frontier,
+            version_digest,
+            rules_digest: rules,
+            session,
+            gov_heads: heads,
+        })
+    }
+
+    #[cfg(feature = "crypto")]
+    fn checkpoint_histories(&self, stopping: bool) {
+        for (log_id, writer) in &self.histories {
+            let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+            if writer.is_broken() || (!stopping && !writer.due()) {
+                continue;
+            }
+            let result = self
+                .history_context(log_id)
+                .and_then(|context| writer.checkpoint(&context));
+            if let Err(error) = result {
+                writer.stop();
+                eprintln!("history {log_id}: checkpoint failed: {error}");
+            }
+        }
     }
 
     /// Put every log this node hosts, now and later, under one governance
@@ -2006,6 +2140,11 @@ where
             log.binding = Some(binding);
         }
         if let (true, Some(descriptor)) = (created, &descriptor) {
+            #[cfg(feature = "crypto")]
+            if let Err(error) = self.open_history(&log_id) {
+                self.logs.remove(&log_id);
+                return Err(RegisterRefused::History(error.to_string()));
+            }
             for op in register(&log_id, descriptor) {
                 let result = self.apply_op_to(&log_id, op);
                 if !result.success {
@@ -2881,9 +3020,16 @@ where
     #[cfg(feature = "crypto")]
     fn capture_read(&self, log_id: &LogId) -> Option<CaptureRead> {
         let read = self.state_read(log_id)?;
-        let frontier = self.logs.get(log_id)?.replica.delivered_frontier();
+        let log = self.logs.get(log_id)?;
+        let frontier = log.replica.delivered_frontier();
         let rules_digest = match self.bound_descriptor(log_id)? {
             BoundDescriptor::Key(key) => Some(key),
+            // A captured default log gets its rules from its Install rather
+            // than registration, exactly as its history checkpoint does.
+            BoundDescriptor::Unbound if self.histories.contains_key(log_id) => self
+                .transfer_header_fn
+                .and_then(|hook| hook(log.replica.log()).retained_rules_digest)
+                .map(|rules| crate::version::hex(&rules)),
             _ => None,
         };
         let (session, heads) = match &self.plane {
@@ -3712,6 +3858,12 @@ where
 
     /// Run the main event loop.
     pub fn run(&mut self) {
+        self.run_until(&AtomicBool::new(false));
+    }
+
+    /// Run until a host requests a clean stop. A history-enabled host uses
+    /// this for SIGTERM; the handler itself only sets the atomic flag.
+    pub fn run_until(&mut self, stop: &AtomicBool) {
         // The delivery trace is thread-local and delivery happens on this
         // thread, so it can only be switched on from here.
         if self.dashboard.is_some() {
@@ -3719,6 +3871,11 @@ where
         }
         eprintln!("[{}] Entering main event loop", self.replica_id);
         loop {
+            if stop.load(AtomicOrdering::Relaxed) {
+                #[cfg(feature = "crypto")]
+                self.checkpoint_histories(true);
+                return;
+            }
             // --- Adapter-submitted operations and batches ---
             //
             // A submission its adapter abandoned is skipped: its caller has
@@ -3779,6 +3936,9 @@ where
             // --- Monitoring, if anyone asked for it ---
             self.collect_deliveries();
             self.report_to_dashboard();
+
+            #[cfg(feature = "crypto")]
+            self.checkpoint_histories(false);
 
             thread::sleep(Duration::from_millis(10));
         }
@@ -4267,7 +4427,7 @@ where
             .iter()
             .map(|(id, seq)| (id.clone(), json!(seq)))
             .collect();
-        json!({
+        let metrics = json!({
             "replica_id": self.replica_id,
             "log_id": log.replica.log_id().as_str(),
             "stable_prefix": stability.stable_prefix,
@@ -4280,7 +4440,18 @@ where
             "foreign_log_refusals": log.replica.foreign_log_refusals(),
             "held_ops": stability.held,
             "transfer_refused": log.transfer_refused,
-        })
+        });
+        #[cfg(feature = "crypto")]
+        let metrics = {
+            let mut metrics = metrics;
+            let broken = self
+                .histories
+                .get(log.replica.log_id())
+                .is_some_and(|writer| writer.lock().unwrap_or_else(|e| e.into_inner()).is_broken());
+            metrics["capture_invariant_broken"] = json!(broken);
+            metrics
+        };
+        metrics
     }
 }
 
