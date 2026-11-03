@@ -145,6 +145,7 @@ pub(crate) fn lookup(plane: &GovPlane, hash: &Hash) -> Value {
             "receipt": "present",
             "authority": authority(plane, op),
             "effect": effect(plane, op),
+            "op": op,
         });
     }
     match plane.parked_missing(hash) {
@@ -155,6 +156,20 @@ pub(crate) fn lookup(plane: &GovPlane, hash: &Hash) -> Value {
         }),
         None => json!({ "receipt": "unknown" }),
     }
+}
+
+/// The entire admitted DAG in audit_replay's input form. Serialize the stored
+/// operations directly: going through `Value` would reorder their wire keys
+/// and lose byte identity with gov-mint's encoding. Parked operations are
+/// outside the DAG and are never read here.
+pub(crate) fn export(plane: &GovPlane) -> serde_json::Result<String> {
+    #[derive(Serialize)]
+    struct Export<'a> {
+        ops: Vec<&'a SignedGovOp>,
+    }
+    serde_json::to_string(&Export {
+        ops: plane.dag().operations_topological(),
+    })
 }
 
 /// `GET /api/governance`, less the per-log parts the node adds (`held`,

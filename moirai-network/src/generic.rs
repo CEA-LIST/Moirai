@@ -1187,6 +1187,10 @@ pub(crate) enum ControlCmd {
     GovernanceView {
         reply: Sender<Option<serde_json::Value>>,
     },
+    /// `GET /api/governance/export`; JSON text, or `None` without a plane.
+    GovernanceExport {
+        reply: Sender<Option<serde_json::Result<String>>>,
+    },
     /// `GET /api/governance/ops/{hash}`; `None` without a plane.
     GovernanceOp {
         hash: GovHash,
@@ -4321,6 +4325,13 @@ where
             }
             ControlCmd::GovernanceView { reply } => {
                 let _ = reply.send(self.governance_view());
+            }
+            ControlCmd::GovernanceExport { reply } => {
+                let answer = self
+                    .plane
+                    .as_ref()
+                    .map(|plane| governance_api::export(&plane.read()));
+                let _ = reply.send(answer);
             }
             ControlCmd::GovernanceOp { hash, reply } => {
                 let answer = self

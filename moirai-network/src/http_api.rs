@@ -131,7 +131,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   operations: 200 with one result per operation, `receipt`, `authority`
 ///   and `effect` apart; 400 when the body is not JSON or `ops` not an array
 /// - `GET  /api/governance`      the read-only governance view
-/// - `GET  /api/governance/ops/{hash}` `present`, `parked` or `unknown`
+/// - `GET  /api/governance/export` the whole admitted DAG as `{"ops":[...]}`,
+///   genesis first, in Kahn order with the lowest-hash ready operation first
+/// - `GET  /api/governance/ops/{hash}` `present` (with `op`), `parked` or `unknown`
 /// - `POST /api/governance/invite|approve|revoke` local admin decisions:
 ///   `{"principal": "<64 lowercase hex>", "role": "member"}`; role defaults
 ///   to member and is ignored for revoke. Requires a configured admin key
@@ -331,6 +333,8 @@ enum Route<'a> {
     },
     /// `GET /api/governance`.
     GovernanceView,
+    /// `GET /api/governance/export`.
+    GovernanceExport,
     /// `POST /api/governance`.
     GovernanceSubmit,
     /// A local decision signed with the optional admin key.
@@ -371,6 +375,7 @@ fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
         (&Method::Get, ["api", "metamodels"]) => Route::Metamodels,
         (&Method::Post, ["api", "metamodels"]) => Route::AddMetamodel,
         (&Method::Get, ["api", "governance"]) => Route::GovernanceView,
+        (&Method::Get, ["api", "governance", "export"]) => Route::GovernanceExport,
         (&Method::Post, ["api", "governance"]) => Route::GovernanceSubmit,
         (&Method::Post, ["api", "governance", verb @ ("invite" | "approve" | "revoke")]) => {
             Route::GovernanceAdmin(verb)
@@ -879,6 +884,14 @@ impl<O: NetworkOp> Api<O> {
                 Route::Model { id, leaf } => self.model(&mut request, id, leaf),
                 Route::GovernanceView => {
                     self.governed(self.ask(|reply| ControlCmd::GovernanceView { reply }))
+                }
+                Route::GovernanceExport => {
+                    match self.ask(|reply| ControlCmd::GovernanceExport { reply }) {
+                        Some(Some(Ok(text))) => json_text(200, text),
+                        Some(Some(Err(_))) => error(500, "could not serialize governance export"),
+                        Some(None) => not_governed(),
+                        None => timeout(),
+                    }
                 }
                 Route::GovernanceSubmit => self.submit_governance(&mut request),
                 Route::GovernanceAdmin(verb) => self.admin_governance(&mut request, verb),

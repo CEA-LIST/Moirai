@@ -164,6 +164,17 @@ impl GovDag {
         self.ops.get(hash)
     }
 
+    /// Every stored operation, genesis included, in Kahn order with the
+    /// lowest-hash ready operation first. Borrows the verified values; no
+    /// operation is reconstructed or signed.
+    pub fn operations_topological(&self) -> Vec<&SignedGovOp> {
+        let cut = self.ops.keys().copied().collect();
+        self.topological_order(&cut)
+            .into_iter()
+            .map(|hash| &self.ops[&hash])
+            .collect()
+    }
+
     /// How many operations this log holds.
     ///
     /// Never zero — a log always has its genesis — which is why there is no
