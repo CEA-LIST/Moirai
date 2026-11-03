@@ -65,6 +65,10 @@ zenoh = { version = "=1.10.1", default-features = false, features = ["transport_
 name = "model_node"
 required-features = ["network"]
 
+[[example]]
+name = "audit_replay"
+required-features = ["network"]
+
 # DT.15's oracle: dt-xavier's writer runs inside a container of the governed
 # image (bookworm, glibc 2.36). A test harness links `std::process`, whose
 # `pidfd_spawnp` needs glibc 2.39, so this one target has no harness; without
