@@ -3416,12 +3416,23 @@ where
                 }
             },
             TransportMessage::SyncRequest { since } => {
+                let log_id = since.log_id().clone();
                 let Some(log) = self.logs.get_mut(since.log_id()) else {
                     self.frames_not_hosted += 1;
-                    let log_id = since.log_id().clone();
                     self.note_not_hosted(&log_id);
                     return;
                 };
+                // Compare by replica id before pull consumes the request:
+                // the peer may hold a third party's events we have not delivered.
+                let frontier: BTreeMap<_, _> =
+                    log.replica.delivered_frontier().into_iter().collect();
+                let version = since.since().version();
+                let needs_sync = version.iter().any(|(idx, seq)| {
+                    version
+                        .resolver()
+                        .resolve(idx)
+                        .is_some_and(|id| seq > frontier.get(id).copied().unwrap_or(0))
+                });
                 let batch = log.replica.pull(since);
                 let response = TransportMessage::Batch { batch };
                 if let Err(e) = self.transport.send(&from, response) {
@@ -3429,6 +3440,11 @@ where
                         "[{}] Failed to send batch to {}: {}",
                         self.replica_id, from, e
                     );
+                }
+                // Send the batch first so the peer catches up before deciding
+                // whether it needs to ask back; equal frontiers end the exchange.
+                if needs_sync {
+                    self.request_delta_sync(&log_id, &from);
                 }
             }
             TransportMessage::StateRequest { id, log_id, nonce } => {
