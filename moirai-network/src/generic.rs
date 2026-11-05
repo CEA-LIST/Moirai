@@ -390,6 +390,9 @@ struct HostedLog<L: IsLog> {
     /// Separate from `operation_log`, which counts deliveries. This one is
     /// exact, so `/api/metrics` can be trusted as a test oracle.
     local_ops: usize,
+    /// Highest advertised sequences already asked back from each peer.
+    /// An unchanged, undeliverable lead must not keep a sync exchange alive.
+    ask_back_frontiers: BTreeMap<PeerId, BTreeMap<String, usize>>,
     /// Where this log stands with state transfer. Per log rather than per
     /// node, or a joiner of four models would ask one donor for one of them.
     transfer: TransferState,
@@ -504,6 +507,7 @@ where
             replica,
             operation_log: Vec::new(),
             local_ops: 0,
+            ask_back_frontiers: BTreeMap::new(),
             transfer: TransferState::default(),
             transfer_refused: BTreeMap::new(),
             binding: None,
@@ -587,6 +591,7 @@ mod cost {
             self.replica.id().len()
                 + self.replica.tcsb().deep_size_of_children(context)
                 + self.operation_log.deep_size_of_children(context)
+                + self.ask_back_frontiers.deep_size_of_children(context)
                 + self.transfer.deep_size_of_children(context)
                 + self
                     .binding
@@ -3424,15 +3429,27 @@ where
                 };
                 // Compare by replica id before pull consumes the request:
                 // the peer may hold a third party's events we have not delivered.
-                let frontier: BTreeMap<_, _> =
-                    log.replica.delivered_frontier().into_iter().collect();
-                let version = since.since().version();
-                let needs_sync = version.iter().any(|(idx, seq)| {
-                    version
-                        .resolver()
-                        .resolve(idx)
-                        .is_some_and(|id| seq > frontier.get(id).copied().unwrap_or(0))
-                });
+                let mut needs_sync = false;
+                // Fresh joiners leave the choice of donor to state transfer,
+                // just as request_sync does, instead of importing a delta.
+                if self.import_log.is_none() || !log.has_no_history() {
+                    let frontier: BTreeMap<_, _> =
+                        log.replica.delivered_frontier().into_iter().collect();
+                    let version = since.since().version();
+                    for (idx, seq) in version.iter() {
+                        let Some(id) = version.resolver().resolve(idx) else {
+                            continue;
+                        };
+                        if seq > frontier.get(id).copied().unwrap_or(0) {
+                            let asked = log.ask_back_frontiers.entry(from.clone()).or_default();
+                            let last = asked.entry(id.to_owned()).or_default();
+                            if seq > *last {
+                                *last = seq;
+                                needs_sync = true;
+                            }
+                        }
+                    }
+                }
                 let batch = log.replica.pull(since);
                 let response = TransportMessage::Batch { batch };
                 if let Err(e) = self.transport.send(&from, response) {
@@ -3442,7 +3459,8 @@ where
                     );
                 }
                 // Send the batch first so the peer catches up before deciding
-                // whether it needs to ask back; equal frontiers end the exchange.
+                // whether it needs to ask back. Remembered leads also end the
+                // exchange if pruned or held events cannot close the gap.
                 if needs_sync {
                     self.request_delta_sync(&log_id, &from);
                 }
