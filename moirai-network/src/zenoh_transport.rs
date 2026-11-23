@@ -113,10 +113,13 @@ where
     /// [`dialer`]: ZenohTransport::dialer
     dialed_publishers: HashMap<PeerId, Publisher<'static>>,
     /// The sender every subscriber of either session hands its sample to, so
-    /// the [`dialer`] joins the one channel.
+    /// the [`dialer`] joins the one channel. Dropped once the dialer's
+    /// subscribers are declared, and by [`close`], so the channel can
+    /// disconnect.
     ///
     /// [`dialer`]: ZenohTransport::dialer
-    tx: Sender<Inbound<O>>,
+    /// [`close`]: ZenohTransport::close
+    tx: Option<Sender<Inbound<O>>>,
     incoming: Receiver<Inbound<O>>,
     /// The `PEERS` ids, and every id seen by token since.
     known: BTreeSet<PeerId>,
@@ -200,6 +203,12 @@ where
             .allowed_origin(Locality::Remote)
             .callback(move |sample: Sample| {
                 let from = last_chunk(sample.key_expr().as_str()).to_string();
+                // A second session of the same node is remote to the first,
+                // so its own frame would loop back and the replica would
+                // refuse an event from its own replica.
+                if from == me {
+                    return;
+                }
                 match crate::json_decode::decode::<TransportMessage<O>>(
                     &sample.payload().to_bytes(),
                 ) {
@@ -335,7 +344,7 @@ where
             dialed_all_publisher: None,
             publishers: HashMap::default(),
             dialed_publishers: HashMap::default(),
-            tx,
+            tx: Some(tx),
             incoming,
             known,
             live: BTreeSet::new(),
@@ -372,13 +381,17 @@ where
         let session = zenoh::open(config)
             .wait()
             .map_err(|e| zenoh_error("open the session that dials the peers", e))?;
-        let mut subscribers =
-            subscribe_frames(&session, &self.session_id, &self.local_id, &self.tx)?;
+        let tx = self.tx.clone().ok_or_else(|| {
+            TransportError::Other(
+                "the transport was closed before it dialled its peers".to_string(),
+            )
+        })?;
+        let mut subscribers = subscribe_frames(&session, &self.session_id, &self.local_id, &tx)?;
         subscribers.push(subscribe_presence(
             &session,
             &self.session_id,
             &self.local_id,
-            &self.tx,
+            &tx,
         )?);
         let all_publisher = declare_publisher(
             &session,
@@ -396,24 +409,34 @@ where
             self.local_id, self.session_id
         );
         self.dialer = Some(session);
+        self.tx = None;
         Ok(())
     }
 
-    /// Close the session now: its tokens go, and every later put fails with
-    /// an error. The transport still answers every call, with an error
+    /// Close the sessions now: their tokens go, and every later put fails
+    /// with an error. The transport still answers every call, with an error
     /// where a put is needed; dropping it afterwards closes nothing more.
     /// The session that dialled the peers closes with it, so their tokens go
-    /// too and a peer reads the node gone.
-    pub fn close(&self) -> TransportResult<()> {
-        self.session
+    /// too and a peer reads the node gone. The subscribers and the sender go
+    /// with them, so the inbound channel disconnects.
+    pub fn close(&mut self) -> TransportResult<()> {
+        let main = self
+            .session
             .close()
             .wait()
-            .map_err(|e| zenoh_error("close the session", e))?;
-        if let Some(dialer) = &self.dialer {
+            .map_err(|e| zenoh_error("close the session", e));
+        let dialer = self.dialer.as_ref().map(|dialer| {
             dialer
                 .close()
                 .wait()
-                .map_err(|e| zenoh_error("close the session that dialled the peers", e))?;
+                .map_err(|e| zenoh_error("close the session that dialled the peers", e))
+        });
+        self._subscribers.clear();
+        self._tokens.clear();
+        self.tx = None;
+        main?;
+        if let Some(dialer) = dialer {
+            dialer?;
         }
         Ok(())
     }
@@ -678,17 +701,26 @@ impl<O> Drop for ZenohTransport<O>
 where
     O: Serialize + DeserializeOwned,
 {
-    /// Close the session, so the tokens go now, unless [`close`] already
-    /// did. Nothing else holds the session: the callbacks hold only the
+    /// Close both sessions, so the tokens go now, unless [`close`] already
+    /// did. Nothing else holds a session: the callbacks hold only the
     /// channel's sender.
     ///
     /// [`close`]: ZenohTransport::close
     fn drop(&mut self) {
-        if self.session.is_closed() {
-            return;
+        if !self.session.is_closed() {
+            if let Err(e) = self.session.close().wait() {
+                eprintln!("[{}] Closing the Zenoh session: {e}", self.local_id);
+            }
         }
-        if let Err(e) = self.session.close().wait() {
-            eprintln!("[{}] Closing the Zenoh session: {e}", self.local_id);
+        if let Some(dialer) = &self.dialer {
+            if !dialer.is_closed() {
+                if let Err(e) = dialer.close().wait() {
+                    eprintln!(
+                        "[{}] Closing the session that dialled the peers: {e}",
+                        self.local_id
+                    );
+                }
+            }
         }
     }
 }

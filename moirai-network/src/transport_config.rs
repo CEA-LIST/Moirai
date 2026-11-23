@@ -225,7 +225,7 @@ impl TransportConfig {
         listen_port: u16,
         peer_addresses: &crate::HashMap<crate::transport::PeerId, String>,
     ) -> Result<zenoh::Config, TransportConfigError> {
-        self.config(Some(listen_port), peer_addresses)
+        self.config(Some(listen_port), peer_addresses, false)
     }
 
     /// [`zenoh_config`] for a session that listens on nothing and dials the
@@ -239,7 +239,7 @@ impl TransportConfig {
         &self,
         peer_addresses: &crate::HashMap<crate::transport::PeerId, String>,
     ) -> Result<zenoh::Config, TransportConfigError> {
-        self.config(None, peer_addresses)
+        self.config(None, peer_addresses, true)
     }
 
     /// Whether `ZENOH_MODE=client`: the node listens on no replication port.
@@ -247,11 +247,19 @@ impl TransportConfig {
         self.client
     }
 
+    /// Whether `ZENOH_CONFIG` was given: the file is used as is, so the
+    /// second session a port-0 node would dial its peers with cannot be
+    /// configured without copying the file's listen endpoints.
+    pub fn uses_config_file(&self) -> bool {
+        self.config_file.is_some()
+    }
+
     #[cfg(feature = "zenoh")]
     fn config(
         &self,
         listen_port: Option<u16>,
         peer_addresses: &crate::HashMap<crate::transport::PeerId, String>,
+        dialing: bool,
     ) -> Result<zenoh::Config, TransportConfigError> {
         if let Some(path) = &self.config_file {
             return zenoh::Config::from_file(path).or_else(|e| {
@@ -269,7 +277,13 @@ impl TransportConfig {
             );
         }
 
-        let mut connect: Vec<String> = self.router.iter().cloned().collect();
+        // The dialer only dials the peers named after the first session opened;
+        // the first session already carries the router and scouting.
+        let mut connect: Vec<String> = if dialing {
+            Vec::new()
+        } else {
+            self.router.iter().cloned().collect()
+        };
         let listen: Vec<String>;
         let mode;
         if self.client {
@@ -299,11 +313,14 @@ impl TransportConfig {
         set("mode", json(&mode))?;
         set("listen/endpoints", json(&listen))?;
         set("connect/endpoints", json(&connect))?;
-        set("scouting/multicast/enabled", json(&self.multicast))?;
-        if self.multicast {
+        set(
+            "scouting/multicast/enabled",
+            json(&(self.multicast && !dialing)),
+        )?;
+        if self.multicast && !dialing {
             set("scouting/multicast/address", json(&MOIRAI_SCOUTING_ADDRESS))?;
         }
-        let gossip = self.router.is_some();
+        let gossip = self.router.is_some() && !dialing;
         set("scouting/gossip/enabled", json(&gossip))?;
         if gossip {
             set("scouting/gossip/multihop", json(&false))?;

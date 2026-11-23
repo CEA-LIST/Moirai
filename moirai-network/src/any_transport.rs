@@ -93,6 +93,12 @@ where
                 }
                 let config = TransportConfig::from_env()
                     .map_err(|e| crate::transport::TransportError::Other(e.to_string()))?;
+                // A file is used as is: copying it into a second session would
+                // bind its listen endpoints again. The first session already
+                // opened from it, as at 15f96db.
+                if config.uses_config_file() {
+                    return Ok(());
+                }
                 let zenoh_config = config
                     .zenoh_config_dialing(&peer_addresses)
                     .map_err(|e| crate::transport::TransportError::Other(e.to_string()))?;
