@@ -1,5 +1,7 @@
 //! One Zenoh session per node: the transport of the NW.14 note (vault
-//! `spec/Zenoh transport, peer-to-peer and router.md`, section 5).
+//! `spec/Zenoh transport, peer-to-peer and router.md`, section 5). A node
+//! that must hold a kernel's port before its peers are known adds a second,
+//! listening-less session once it reads them (NW.30, `dial_peers`).
 //!
 //! Keys, under `<session>` = `SESSION_ID`:
 //!
@@ -77,7 +79,8 @@ where
     Down(PeerId, Option<String>),
 }
 
-/// A `CrdtTransport` over one Zenoh session.
+/// A `CrdtTransport` over one Zenoh session, and a second listening-less one
+/// once it dials the peers named after its first opened.
 pub struct ZenohTransport<O>
 where
     O: Serialize + DeserializeOwned,
@@ -85,15 +88,35 @@ where
     local_id: PeerId,
     session_id: String,
     session: Session,
-    /// Held so the declarations live as long as the transport.
+    /// The listening-less session that dials the peers named after this one
+    /// opened, when there is one (NW.30): it carries frames both ways, so a
+    /// peer this session never dialled is reached and reaches back.
+    dialer: Option<Session>,
+    /// Held so the declarations live as long as the transport, on both
+    /// sessions.
     _subscribers: Vec<Subscriber<()>>,
     _tokens: Vec<LivelinessToken>,
     /// Puts every broadcast made while no peer is paused, on
     /// `moirai/<session>/all/<local>`.
     all_publisher: Publisher<'static>,
+    /// The same publisher on [`dialer`], once there is one: every put goes on
+    /// both sessions, so the frame is seen at the port reported in
+    /// `PORTS_FILE` and reaches a peer whose session this one never dialled.
+    ///
+    /// [`dialer`]: ZenohTransport::dialer
+    dialed_all_publisher: Option<Publisher<'static>>,
     /// Puts every frame for one peer, on its `to_key`: declared on the first
     /// frame for it, dropped (undeclared) when its last token goes.
     publishers: HashMap<PeerId, Publisher<'static>>,
+    /// The same, on [`dialer`].
+    ///
+    /// [`dialer`]: ZenohTransport::dialer
+    dialed_publishers: HashMap<PeerId, Publisher<'static>>,
+    /// The sender every subscriber of either session hands its sample to, so
+    /// the [`dialer`] joins the one channel.
+    ///
+    /// [`dialer`]: ZenohTransport::dialer
+    tx: Sender<Inbound<O>>,
     incoming: Receiver<Inbound<O>>,
     /// The `PEERS` ids, and every id seen by token since.
     known: BTreeSet<PeerId>,
@@ -154,6 +177,106 @@ fn publish(publisher: &Publisher<'_>, payload: ZBytes) -> TransportResult<()> {
         .map_err(|e| zenoh_error(&format!("put on {}", publisher.key_expr()), e))
 }
 
+/// The subscribers of one session that hand frames to `tx`: the broadcast key
+/// and the frames addressed to `local_id`.
+fn subscribe_frames<O>(
+    session: &Session,
+    session_id: &str,
+    local_id: &str,
+    tx: &Sender<Inbound<O>>,
+) -> TransportResult<Vec<Subscriber<()>>>
+where
+    O: Serialize + DeserializeOwned + Send + 'static,
+{
+    let mut subscribers = Vec::new();
+    for key in [
+        format!("moirai/{session_id}/all/*"),
+        format!("moirai/{session_id}/to/{local_id}/*"),
+    ] {
+        let tx: Sender<Inbound<O>> = tx.clone();
+        let me = local_id.to_string();
+        let subscriber = session
+            .declare_subscriber(&key)
+            .allowed_origin(Locality::Remote)
+            .callback(move |sample: Sample| {
+                let from = last_chunk(sample.key_expr().as_str()).to_string();
+                match crate::json_decode::decode::<TransportMessage<O>>(
+                    &sample.payload().to_bytes(),
+                ) {
+                    Ok(frame) => {
+                        let _ = tx.send(Inbound::Frame(from, frame));
+                    }
+                    Err(e) => eprintln!(
+                        "[{me}] Dropping an unparseable frame on {} ({} bytes): {e}",
+                        sample.key_expr(),
+                        sample.payload().len()
+                    ),
+                }
+            })
+            .wait()
+            .map_err(|e| zenoh_error(&format!("subscribe to {key}"), e))?;
+        subscribers.push(subscriber);
+    }
+    Ok(subscribers)
+}
+
+/// The subscriber of one session that turns a peer token appearing or going
+/// into an [`Inbound::Up`] or [`Inbound::Down`].
+fn subscribe_presence<O>(
+    session: &Session,
+    session_id: &str,
+    local_id: &str,
+    tx: &Sender<Inbound<O>>,
+) -> TransportResult<Subscriber<()>>
+where
+    O: Serialize + DeserializeOwned + Send + 'static,
+{
+    let node_prefix = format!("moirai/{session_id}/node/");
+    let presence = format!("{node_prefix}**");
+    let tx: Sender<Inbound<O>> = tx.clone();
+    let me = local_id.to_string();
+    session
+        .liveliness()
+        .declare_subscriber(&presence)
+        .history(true)
+        .callback(move |sample: Sample| {
+            let Some((peer, zid)) = token_owner(sample.key_expr().as_str(), &node_prefix) else {
+                return;
+            };
+            if peer == me {
+                return;
+            }
+            let _ = tx.send(match sample.kind() {
+                SampleKind::Put => Inbound::Up(peer, zid),
+                SampleKind::Delete => Inbound::Down(peer, zid),
+            });
+        })
+        .wait()
+        .map_err(|e| zenoh_error(&format!("subscribe to the tokens {presence}"), e))
+}
+
+/// The node's liveliness tokens on one session: this session's own, then the
+/// node's, so that a peer answering them reaches the presence subscriber.
+fn declare_tokens(
+    session: &Session,
+    session_id: &str,
+    local_id: &str,
+) -> TransportResult<Vec<LivelinessToken>> {
+    let mut tokens = Vec::new();
+    for key in [
+        format!("moirai/{session_id}/node/{local_id}/{}", session.zid()),
+        format!("moirai/{session_id}/node/{local_id}"),
+    ] {
+        let token = session
+            .liveliness()
+            .declare_token(&key)
+            .wait()
+            .map_err(|e| zenoh_error(&format!("declare the token {key}"), e))?;
+        tokens.push(token);
+    }
+    Ok(tokens)
+}
+
 impl<O> ZenohTransport<O>
 where
     O: Serialize + DeserializeOwned + Clone + Send + 'static,
@@ -187,77 +310,15 @@ where
             .map_err(|e| zenoh_error("open a session", e))?;
         let (tx, incoming) = mpsc::channel();
 
-        let mut subscribers = Vec::new();
-        for key in [
-            format!("moirai/{session_id}/all/*"),
-            format!("moirai/{session_id}/to/{local_id}/*"),
-        ] {
-            let tx: Sender<Inbound<O>> = tx.clone();
-            let me = local_id.clone();
-            let subscriber = session
-                .declare_subscriber(&key)
-                .allowed_origin(Locality::Remote)
-                .callback(move |sample: Sample| {
-                    let from = last_chunk(sample.key_expr().as_str()).to_string();
-                    match crate::json_decode::decode::<TransportMessage<O>>(
-                        &sample.payload().to_bytes(),
-                    ) {
-                        Ok(frame) => {
-                            let _ = tx.send(Inbound::Frame(from, frame));
-                        }
-                        Err(e) => eprintln!(
-                            "[{me}] Dropping an unparseable frame on {} ({} bytes): {e}",
-                            sample.key_expr(),
-                            sample.payload().len()
-                        ),
-                    }
-                })
-                .wait()
-                .map_err(|e| zenoh_error(&format!("subscribe to {key}"), e))?;
-            subscribers.push(subscriber);
-        }
-
-        let node_prefix = format!("moirai/{session_id}/node/");
-        let presence = format!("{node_prefix}**");
-        let me = local_id.clone();
-        let subscriber = session
-            .liveliness()
-            .declare_subscriber(&presence)
-            .history(true)
-            .callback(move |sample: Sample| {
-                let Some((peer, zid)) = token_owner(sample.key_expr().as_str(), &node_prefix)
-                else {
-                    return;
-                };
-                if peer == me {
-                    return;
-                }
-                let _ = tx.send(match sample.kind() {
-                    SampleKind::Put => Inbound::Up(peer, zid),
-                    SampleKind::Delete => Inbound::Down(peer, zid),
-                });
-            })
-            .wait()
-            .map_err(|e| zenoh_error(&format!("subscribe to the tokens {presence}"), e))?;
-        subscribers.push(subscriber);
+        let mut subscribers = subscribe_frames(&session, session_id, &local_id, &tx)?;
+        subscribers.push(subscribe_presence(&session, session_id, &local_id, &tx)?);
 
         let all_publisher =
             declare_publisher(&session, format!("moirai/{session_id}/all/{local_id}"))?;
 
         // Last, so that a peer answering these tokens reaches the
         // subscribers: this session's own, then the node's.
-        let mut tokens = Vec::new();
-        for key in [
-            format!("moirai/{session_id}/node/{local_id}/{}", session.zid()),
-            format!("moirai/{session_id}/node/{local_id}"),
-        ] {
-            let token = session
-                .liveliness()
-                .declare_token(&key)
-                .wait()
-                .map_err(|e| zenoh_error(&format!("declare the token {key}"), e))?;
-            tokens.push(token);
-        }
+        let tokens = declare_tokens(&session, session_id, &local_id)?;
 
         let known = known_peers
             .into_iter()
@@ -267,10 +328,14 @@ where
             local_id,
             session_id: session_id.to_string(),
             session,
+            dialer: None,
             _subscribers: subscribers,
             _tokens: tokens,
             all_publisher,
+            dialed_all_publisher: None,
             publishers: HashMap::default(),
+            dialed_publishers: HashMap::default(),
+            tx,
             incoming,
             known,
             live: BTreeSet::new(),
@@ -286,14 +351,71 @@ where
         Ok(transport)
     }
 
+    /// Dial the peers named after [`open`] returned, in a second,
+    /// listening-less session: Zenoh 1.10.1 dials no peer after a session
+    /// opens, and the node may have to report the kernel's port before its
+    /// peers are known (NW.30).
+    ///
+    /// Both sessions feed the one inbound channel and both put every frame, so
+    /// a frame is seen at the reported port and reaches a peer whose session
+    /// this one never dialled; both also declare the node's tokens, so a peer
+    /// that only accepted this one knows the node. The receiver's replica
+    /// discards the duplicate, as it does one from a relay.
+    ///
+    /// [`open`]: ZenohTransport::open
+    pub fn dial_peers(&mut self, config: Config, known_peers: Vec<PeerId>) -> TransportResult<()> {
+        if self.dialer.is_some() {
+            return Err(TransportError::Other(
+                "the peers were already dialled".to_string(),
+            ));
+        }
+        let session = zenoh::open(config)
+            .wait()
+            .map_err(|e| zenoh_error("open the session that dials the peers", e))?;
+        let mut subscribers =
+            subscribe_frames(&session, &self.session_id, &self.local_id, &self.tx)?;
+        subscribers.push(subscribe_presence(
+            &session,
+            &self.session_id,
+            &self.local_id,
+            &self.tx,
+        )?);
+        let all_publisher = declare_publisher(
+            &session,
+            format!("moirai/{}/all/{}", self.session_id, self.local_id),
+        )?;
+        let tokens = declare_tokens(&session, &self.session_id, &self.local_id)?;
+        self._subscribers.extend(subscribers);
+        self._tokens.extend(tokens);
+        let me = self.local_id.clone();
+        self.known
+            .extend(known_peers.into_iter().filter(|peer| *peer != me));
+        self.dialed_all_publisher = Some(all_publisher);
+        eprintln!(
+            "[{}] Zenoh transport in session `{}`, dialling the peers it was told",
+            self.local_id, self.session_id
+        );
+        self.dialer = Some(session);
+        Ok(())
+    }
+
     /// Close the session now: its tokens go, and every later put fails with
     /// an error. The transport still answers every call, with an error
     /// where a put is needed; dropping it afterwards closes nothing more.
+    /// The session that dialled the peers closes with it, so their tokens go
+    /// too and a peer reads the node gone.
     pub fn close(&self) -> TransportResult<()> {
         self.session
             .close()
             .wait()
-            .map_err(|e| zenoh_error("close the session", e))
+            .map_err(|e| zenoh_error("close the session", e))?;
+        if let Some(dialer) = &self.dialer {
+            dialer
+                .close()
+                .wait()
+                .map_err(|e| zenoh_error("close the session that dialled the peers", e))?;
+        }
+        Ok(())
     }
 
     /// The session's listening locators as Zenoh reports them, with the real
@@ -333,14 +455,26 @@ where
         format!("moirai/{}/to/{peer}/{}", self.session_id, self.local_id)
     }
 
-    /// Put a frame for `peer` alone through its Publisher, declared now if
-    /// this is the first frame for it since its arrival.
+    /// Put a frame for `peer` alone through its Publishers, declared now if
+    /// this is the first frame for it since its arrival: on the first session
+    /// and, when there is one, on the dialer.
     fn put_to(&mut self, peer: &PeerId, payload: ZBytes) -> TransportResult<()> {
+        let key = self.to_key(peer);
         if !self.publishers.contains_key(peer) {
-            let publisher = declare_publisher(&self.session, self.to_key(peer))?;
+            let publisher = declare_publisher(&self.session, key.clone())?;
             self.publishers.insert(peer.clone(), publisher);
         }
-        publish(&self.publishers[peer], payload)
+        if !self.dialed_publishers.contains_key(peer) {
+            if let Some(session) = &self.dialer {
+                let publisher = declare_publisher(session, key)?;
+                self.dialed_publishers.insert(peer.clone(), publisher);
+            }
+        }
+        publish(&self.publishers[peer], payload.clone())?;
+        if let Some(publisher) = self.dialed_publishers.get(peer) {
+            publish(publisher, payload)?;
+        }
+        Ok(())
     }
 
     fn encode(msg: &TransportMessage<O>) -> TransportResult<ZBytes> {
@@ -379,6 +513,7 @@ where
         }
         self.tokens.remove(peer);
         self.publishers.remove(peer);
+        self.dialed_publishers.remove(peer);
         self.live.remove(peer)
     }
 }
@@ -406,7 +541,11 @@ where
     fn broadcast(&mut self, msg: TransportMessage<O>) -> TransportResult<()> {
         let payload = Self::encode(&msg)?;
         if self.paused.is_empty() {
-            return publish(&self.all_publisher, payload);
+            publish(&self.all_publisher, payload.clone())?;
+            if let Some(publisher) = &self.dialed_all_publisher {
+                publish(publisher, payload)?;
+            }
+            return Ok(());
         }
         // Every live unpaused peer is tried; the first failure is answered.
         let peers: Vec<PeerId> = self.live.difference(&self.paused).cloned().collect();

@@ -76,6 +76,32 @@ where
         }
     }
 
+    /// Dial the peers named after this transport was built, on Zenoh: a
+    /// second, listening-less session of the same transport, which carries
+    /// its frames (Zenoh 1.10.1 dials no peer after a session opens). The
+    /// session already open keeps the replication port it holds.
+    ///
+    /// Under TCP the transports dial their peers themselves, and nothing is
+    /// done here.
+    pub fn dial_peers(&mut self, peer_addresses: HashMap<PeerId, String>) -> TransportResult<()> {
+        match self {
+            AnyTransport::Tcp(_) => Ok(()),
+            #[cfg(feature = "zenoh")]
+            AnyTransport::Zenoh(t) => {
+                if peer_addresses.is_empty() {
+                    return Ok(());
+                }
+                let config = TransportConfig::from_env()
+                    .map_err(|e| crate::transport::TransportError::Other(e.to_string()))?;
+                let zenoh_config = config
+                    .zenoh_config_dialing(&peer_addresses)
+                    .map_err(|e| crate::transport::TransportError::Other(e.to_string()))?;
+                let known = peer_addresses.into_keys().collect();
+                t.dial_peers(zenoh_config, known)
+            }
+        }
+    }
+
     fn build(
         local_id: PeerId,
         listen: Listen,

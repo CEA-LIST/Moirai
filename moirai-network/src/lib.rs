@@ -20,8 +20,10 @@
 //! - `relay_transport.rs` - one multiplexed session to a relay, for peers that
 //!   cannot be dialled at all
 //! - `tcp_transport.rs` - deprecated shim for the old name of `DirectTransport`
-//! - `zenoh_transport.rs` - one Zenoh session per node, keys and presence of
-//!   the NW.14 note (feature `zenoh`, on by default)
+//! - `zenoh_transport.rs` - one Zenoh session per node (a second,
+//!   listening-less one when it holds a kernel's port before it knows its
+//!   peers, NW.30), keys and presence of the NW.14 note (feature `zenoh`, on
+//!   by default)
 //! - `any_transport.rs` - TCP or Zenoh, what a `Node` is built with
 //! - `transport_config.rs` - `MOIRAI_TRANSPORT` and the Zenoh session's
 //!   configuration

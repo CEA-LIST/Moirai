@@ -25,10 +25,10 @@
 //! # Ports chosen by the kernel, for test harnesses
 //!
 //! `LISTEN_PORT=0` and `HTTP_PORT=0` bind whatever port the kernel gives, in
-//! the bind that keeps it, so no other process can take it in between (NW.02;
-//! under Zenoh, one exception below). Two variables let a harness learn those
-//! ports and mesh the nodes; the docker stack sets neither, and a node with
-//! fixed ports and neither set behaves exactly as it always has.
+//! the bind that keeps it, so no other process can take it in between (NW.02,
+//! and NW.30 under Zenoh too). Two variables let a harness learn those ports
+//! and mesh the nodes; the docker stack sets neither, and a node with fixed
+//! ports and neither set behaves exactly as it always has.
 //!
 //! - `PORTS_FILE` — once the replication listener and, with `HTTP_PORT`, the
 //!   HTTP API are bound, and under TCP before any peer is read or dialled, the
@@ -42,17 +42,19 @@
 //!   appear and exits non-zero naming the path if it does not
 //!
 //! Under `MOIRAI_TRANSPORT=zenoh` the Zenoh session binds the replication
-//! port itself, and Zenoh dials no peer after its session opens. With `PEERS`
-//! the session binds `LISTEN_PORT` and dials the peers in one open, and
-//! `PORTS_FILE` reports the port it listens on. With a fixed `LISTEN_PORT`
-//! and `PEERS_FILE`, the port is reported as configured and bound by the
-//! session once the peers are read. Only `LISTEN_PORT=0` with `PEERS_FILE`
-//! reserves the kernel's port, reports it, and releases it to the session;
-//! if the session cannot bind it again the node exits non-zero naming it.
-//! The port after a bind to 0 is read from the session's locators; in a
-//! namespace whose only address is loopback the session lists none, and the
-//! node then exits non-zero if it must report the port (`PORTS_FILE`), and
-//! runs otherwise.
+//! port itself. With `PEERS` the session binds `LISTEN_PORT` and dials the
+//! peers in one open, and `PORTS_FILE` reports the port it listens on. With a
+//! fixed `LISTEN_PORT` and `PEERS_FILE`, the port is reported as configured
+//! and bound by the session once the peers are read. With `LISTEN_PORT=0`
+//! and `PEERS_FILE` the session binds the kernel's port at start, holds it,
+//! and is reported; once the peers are read a second, listening-less session
+//! of the node dials them and carries every frame, because Zenoh 1.10.1 dials
+//! no peer after a session opens. A fixed `LISTEN_PORT` with `PEERS_FILE` and
+//! `LISTEN_PORT=0` with `ZENOH_MODE=client` still report and bind as at
+//! 15f96db. The port after a bind to 0 is read from the session's locators;
+//! in a namespace whose only address is loopback the session lists none, and
+//! the node then exits non-zero if it must report the port (`PORTS_FILE`),
+//! and runs otherwise.
 //!
 //! `ZENOH_ROUTER` names a router (`moirai-router`) that introduces the node
 //! to its peers; `PEERS` may then be empty. With `ZENOH_MODE=client` beside
@@ -599,11 +601,14 @@ fn zenoh_or_exit(
 /// - A fixed `LISTEN_PORT` with `PEERS_FILE`: the port is reported as
 ///   configured, nothing is bound on it, and the session binds it once the
 ///   peers are read.
-/// - `LISTEN_PORT=0` with `PEERS_FILE` (NW.02's test launcher): the port must
-///   be reported before the peers are known, and Zenoh 1.10.1 dials no peer
-///   after its session opens, so the kernel's choice is reserved, reported,
-///   released and bound again by the session. A port taken in between ends
-///   the process, naming it (a known limit of that protocol only).
+/// - `LISTEN_PORT=0` with `PEERS_FILE` (NW.02's test launcher): the session
+///   binds the kernel's port before the peers are known and keeps it, and
+///   that session is reported. Once the peers are read, a second,
+///   listening-less session of the node dials them and carries every frame,
+///   because Zenoh 1.10.1 dials no peer after a session opens (NW.30).
+/// - `ZENOH_MODE=client` listens on no port, so with `LISTEN_PORT=0` and
+///   `PEERS_FILE` the port is reserved with a listener, reported, and
+///   released, as before.
 fn start_zenoh(
     replica_id: &str,
     listen_port: u16,
@@ -614,6 +619,7 @@ fn start_zenoh(
     log_id: LogId,
 ) -> Started {
     let id = replica_id.to_string();
+    let client = TransportConfig::from_env().is_ok_and(|config| config.is_client());
     let (transport, members, listen_port, http_listener, http_port) = match peers_file {
         None => {
             let Peers { addresses, members } = read_peers(replica_id, None);
@@ -646,6 +652,41 @@ fn start_zenoh(
             let Peers { addresses, members } = read_peers(replica_id, Some(path));
             let opened = AnyTransport::from_env(id.clone(), listen_port, addresses);
             let transport = zenoh_or_exit(replica_id, listen_port, opened);
+            (transport, members, listen_port, http_listener, http_port)
+        }
+        Some(path) if !client => {
+            // The session binds the kernel's port here and keeps it, so the
+            // port it reports is never released; a second, listening-less
+            // session dials the peers PEERS_FILE names, because Zenoh 1.10.1
+            // dials no peer after a session opens.
+            let opened = AnyTransport::from_env(id.clone(), listen_port, HashMap::default());
+            let mut transport = zenoh_or_exit(replica_id, listen_port, opened);
+            // A session on 0.0.0.0 lists no locator in a namespace whose only
+            // address is loopback. Without `PORTS_FILE` nobody reads the port,
+            // so the node runs; with it, the port it must report is unknown.
+            let listen_port = match transport.session_port() {
+                Some(port) => port,
+                None if ports_file.is_none() => listen_port,
+                None => {
+                    eprintln!(
+                        "[{replica_id}] the Zenoh session lists no locator, so the port the \
+                         kernel chose for LISTEN_PORT=0 is unknown and cannot be written to \
+                         PORTS_FILE; give a fixed LISTEN_PORT"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let (http_listener, http_port) =
+                bind_http_early(replica_id, http_bind, http_port, ports_file);
+            report_ports(ports_file, replica_id, listen_port, http_port);
+            let Peers { addresses, members } = read_peers(replica_id, Some(path));
+            if let Err(err) = transport.dial_peers(addresses) {
+                eprintln!(
+                    "[{replica_id}] cannot dial the peers named in PEERS_FILE `{}`: {err}",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
             (transport, members, listen_port, http_listener, http_port)
         }
         Some(path) => {
