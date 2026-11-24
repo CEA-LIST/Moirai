@@ -35,6 +35,7 @@ pub mod refs;
 pub mod simple_counter;
 #[cfg(feature = "test_utils")]
 pub mod testing;
+pub mod validate;
 
 pub use leaf::{LeafLog, LeafMismatch, LeafOp, Scalar};
 pub use log::{ModelHeader, ModelLog};
