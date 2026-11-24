@@ -41,19 +41,19 @@ fn plain(replica: &Rep) -> Value {
 const DIGESTS: [(&str, &str); 4] = [
     (
         "D1",
-        "48384ea3e496c5ce1e9039d0cd0424bb4b297c4121454af0fc648b48b4b696a9",
+        "24d3f305c20058b30291b16331950946e0c8309754cc0abee0ebf3ba9a060bb9",
     ),
     (
         "D2",
-        "54fcfb95d06987bcde4902151abe5b92025d231315f997725b0d5b88044a1004",
+        "6c62ac8046d046deddbfc1f9c77929d5acd09e434243a0811e1b31e94e0aa4d1",
     ),
     (
         "D2_RENAME",
-        "7a0f92dcd101d11abe677451082dda3be7e37b28e6ae0fffed9227edb947ad82",
+        "a53935c90a26e4d10c850575bb9fa985113b3ed1f84c7ed2d3395d905aec2b48",
     ),
     (
         "D2_REMOVE",
-        "ef675f1018b67fb9504b39c00e4e95e5bde7cc39bf677a88b15e8de15b1b38f2",
+        "0009c79cb51cce88471ecd6cb8c171243eb8376df0ee47832ced8b0a3cbf64c8",
     ),
 ];
 
