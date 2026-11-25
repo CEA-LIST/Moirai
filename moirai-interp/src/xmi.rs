@@ -316,7 +316,9 @@ impl Xmi<'_> {
             match feature.merge {
                 MergeRule::IdentityReference { .. } => {}
                 MergeRule::Reference { .. } => {
-                    // The generated path writes no attribute for a descriptor `reference`.
+                    // XM.01's known gap: a descriptor `reference` (an eOpposite)
+                    // is skipped here, though the generated path writes every
+                    // non-containment EReference through its reference index.
                     continue;
                 }
                 _ => continue,
@@ -724,7 +726,9 @@ fn members(document: &Value) -> Vec<&Value> {
     }
 }
 
-/// A store identity as an XML NCName, as Arachne's path ids are: hex bytes.
+/// A store identity as hex bytes, the spelling this writer puts after `#`.
+/// Not an XML NCName (every printable ASCII byte's hex starts with a digit),
+/// unlike Arachne's `arachne_`-prefixed path ids; comparison renumbers ids.
 fn hex(value: &str) -> String {
     value.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
