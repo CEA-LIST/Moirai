@@ -1822,6 +1822,7 @@ dependencies = [
  "moirai-network",
  "moirai-protocol",
  "moirai-semantics",
+ "quick-xml",
  "rand 0.10.3",
  "rand_chacha 0.10.0",
  "reqwest",
@@ -2401,6 +2402,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "200b9ff220857e53e184257720a14553b2f4aa02577d2ed9842d45d4b9654810"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
