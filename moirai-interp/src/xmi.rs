@@ -30,7 +30,7 @@ use quick_xml::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::eval::read_identified;
+use crate::eval::{CONFLICT, ECLASS, ID, read_identified};
 use crate::log::ModelLog;
 use crate::node::{LeafSite, Shaped, Site, Target, shaped};
 
@@ -180,7 +180,26 @@ impl Xmi<'_> {
                 }
             }
         }
+        for value in members(document) {
+            let class = class_of(value).ok_or_else(|| "an element without eClass".to_string())?;
+            if !self.root_writes(class) {
+                return Err(format!(
+                    "a root object of class `{class}` falls under no profile root"
+                ));
+            }
+        }
         Ok(())
+    }
+
+    fn root_writes(&self, class: &str) -> bool {
+        self.profile
+            .roots
+            .iter()
+            .any(|root| match self.profile.classes.get(&root.class) {
+                Some(root_class) if root_class.variants.is_empty() => class == root.class,
+                Some(_) => self.descends(class, &root.class),
+                None => false,
+            })
     }
 
     fn write_class(
@@ -191,9 +210,10 @@ impl Xmi<'_> {
         xmi_type: Option<&str>,
     ) -> Result<(), String> {
         let id = fields
-            .and_then(|fields| fields.get("__id"))
+            .and_then(|fields| fields.get(ID))
             .and_then(Value::as_str)
-            .map_or_else(|| self.id(), ToString::to_string);
+            .map(hex)
+            .unwrap_or_else(|| self.id());
         let mut attrs = Attributes::default();
         attrs.push_value("xmi:id", id);
         if let Some(xmi_type) = xmi_type {
@@ -219,7 +239,7 @@ impl Xmi<'_> {
             .ok_or_else(|| format!("no class at slot {}", target.0))?
             .name
             .to_string();
-        if let Some(conflict) = value.get("__conflict").and_then(Value::as_array) {
+        if let Some(conflict) = value.get(CONFLICT).and_then(Value::as_array) {
             let mut values: Vec<&Value> = conflict.iter().collect();
             values.sort_by(|left, right| {
                 let left = self.rank(&family, class_of(left).unwrap_or(""));
@@ -272,7 +292,9 @@ impl Xmi<'_> {
             } else {
                 self.attribute_values(shape, ecore_type, value)?
             };
-            let force = scalar || self.lower(class_name, &feature.name) > 0;
+            let force = scalar
+                || matches!(shape, Shaped::Optional(_)) && value.is_some()
+                || self.lower(class_name, &feature.name) > 0;
             attrs.push_values(&feature.name, values, force);
         }
         self.references(class_name, fields, attrs)?;
@@ -291,23 +313,38 @@ impl Xmi<'_> {
             return Ok(());
         };
         for feature in &class.declared {
-            if !matches!(feature.merge, MergeRule::IdentityReference { .. }) {
-                continue;
+            match feature.merge {
+                MergeRule::IdentityReference { .. } => {}
+                MergeRule::Reference { .. } => {
+                    // The generated path writes no attribute for a descriptor `reference`.
+                    continue;
+                }
+                _ => continue,
             }
             let Some(value) = fields.and_then(|fields| fields.get(&*feature.name)) else {
                 continue;
             };
             let mut targets = Vec::new();
             match value {
-                Value::String(identity) => targets.push(format!("#{identity}")),
+                Value::String(identity) => targets.push(format!("#{}", hex(identity))),
                 Value::Array(items) => {
                     for item in items {
-                        if let Some(identity) = item.as_str() {
-                            targets.push(format!("#{identity}"));
-                        }
+                        let identity = item.as_str().ok_or_else(|| {
+                            format!(
+                                "`{class_name}.{}` holds a non-string reference",
+                                feature.name
+                            )
+                        })?;
+                        targets.push(format!("#{}", hex(identity)));
                     }
                 }
-                _ => {}
+                Value::Null => {}
+                _ => {
+                    return Err(format!(
+                        "`{class_name}.{}` holds a reference value the profile does not describe",
+                        feature.name
+                    ));
+                }
             }
             attrs.push_values(&*feature.name, targets, false);
         }
@@ -327,16 +364,20 @@ impl Xmi<'_> {
                 self.map(class_name, feature, &map, fields)?;
                 continue;
             }
-            let shape = {
-                let rule = self.rule(class_name, &feature.name)?;
-                shaped(rule).map_err(|reason| {
-                    format!(
-                        "`{class_name}.{}` is unsupported: {}",
-                        feature.name,
-                        reason.as_str()
-                    )
-                })?
-            };
+            let rule = self.rule(class_name, &feature.name)?;
+            if matches!(
+                rule,
+                MergeRule::Reference { .. } | MergeRule::IdentityReference { .. }
+            ) {
+                continue;
+            }
+            let shape = shaped(rule).map_err(|reason| {
+                format!(
+                    "`{class_name}.{}` is unsupported: {}",
+                    feature.name,
+                    reason.as_str()
+                )
+            })?;
             let value = fields.and_then(|fields| fields.get(&feature.name));
             match (shape, value) {
                 (Shaped::Bare(Site::Object(target)), Some(value)) => {
@@ -363,12 +404,25 @@ impl Xmi<'_> {
                 (Shaped::Optional(Site::Object(target)), Some(value)) => {
                     self.write_slot(&feature.name, target, value)?;
                 }
+                (Shaped::Optional(Site::Object(_)), None) => {}
                 (Shaped::Sequence(Site::Object(target)), Some(Value::Array(items))) => {
                     for item in items {
                         self.write_slot(&feature.name, target, item)?;
                     }
                 }
-                _ => {}
+                (Shaped::Sequence(Site::Object(_)), None) => {}
+                (Shaped::Sequence(Site::Object(_)), Some(_)) => {
+                    return Err(format!(
+                        "`{class_name}.{}` is a sequence whose value is not an array",
+                        feature.name
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "`{class_name}.{}` is not a containment the profile describes",
+                        feature.name
+                    ));
+                }
             }
         }
         Ok(())
@@ -431,6 +485,7 @@ impl Xmi<'_> {
                 };
                 let values = self.attribute_values(shape, ecore_type, Some(value))?;
                 let force = matches!(shape, Shaped::Bare(Site::Leaf(LeafSite::Scalar(_))))
+                    || matches!(shape, Shaped::Optional(_))
                     || self.lower(&map.entry, &map.value) > 0;
                 attrs.push_values(&map.value, values, force);
             }
@@ -468,12 +523,24 @@ impl Xmi<'_> {
             return Ok(Vec::new());
         };
         match shape {
-            Shaped::Sequence(_) | Shaped::Bare(Site::Leaf(LeafSite::OrderedSet)) => match value {
+            Shaped::Sequence(_) => match value {
+                Value::Array(items) => {
+                    let mut values = Vec::new();
+                    for item in items {
+                        values.extend(self.one_value(item, ecore_type)?);
+                    }
+                    Ok(values)
+                }
+                _ => Err(format!("a sequence attribute holds {value}, not an array")),
+            },
+            Shaped::Bare(Site::Leaf(LeafSite::OrderedSet)) => match value {
                 Value::Array(items) => Ok(items
                     .iter()
                     .map(|item| self.scalar(item, ecore_type))
                     .collect()),
-                _ => Ok(vec![self.scalar(value, ecore_type)]),
+                _ => Err(format!(
+                    "an ordered set attribute holds {value}, not an array"
+                )),
             },
             Shaped::Bare(Site::Leaf(LeafSite::Set(_)))
             | Shaped::Bare(Site::Leaf(LeafSite::Bag)) => {
@@ -487,20 +554,44 @@ impl Xmi<'_> {
                 values.sort();
                 Ok(values)
             }
-            _ => {
-                if let Some(conflict) = value.get("__conflict").and_then(Value::as_array) {
-                    let mut values: Vec<String> = conflict
+            // A keyed optional attribute reads as an array; the generated path
+            // writes its value, not the array.
+            Shaped::Optional(_) => match value {
+                Value::Array(items) => {
+                    let mut values: Vec<String> = items
                         .iter()
+                        .filter(|item| !item.is_null())
                         .map(|item| self.scalar(item, ecore_type))
                         .collect();
                     values.sort();
                     Ok(values)
-                } else if value.is_null() {
-                    Ok(Vec::new())
-                } else {
-                    Ok(vec![self.scalar(value, ecore_type)])
                 }
-            }
+                _ => self.one_value(value, ecore_type),
+            },
+            _ => self.one_value(value, ecore_type),
+        }
+    }
+
+    /// One value as `primitive_value_to_values` reads it: a conflict's members
+    /// flattened and sorted, a null absent, an array refused, anything else a
+    /// single scalar.
+    fn one_value(&self, value: &Value, ecore_type: &str) -> Result<Vec<String>, String> {
+        if let Some(conflict) = value.get(CONFLICT).and_then(Value::as_array) {
+            let mut values: Vec<String> = conflict
+                .iter()
+                .map(|item| self.scalar(item, ecore_type))
+                .collect();
+            values.sort();
+            Ok(values)
+        } else if value.is_null() {
+            Ok(Vec::new())
+        } else if value.is_array() {
+            Err(
+                "an attribute holds an array where the profile describes a single value"
+                    .to_string(),
+            )
+        } else {
+            Ok(vec![self.scalar(value, ecore_type)])
         }
     }
 
@@ -571,7 +662,7 @@ impl Xmi<'_> {
 
     fn id(&mut self) -> String {
         self.next += 1;
-        format!("xm02_{}", self.next)
+        format!("id{}", self.next)
     }
 
     fn descends(&self, class: &str, ancestor: &str) -> bool {
@@ -596,11 +687,17 @@ impl Xmi<'_> {
             if union.variants.is_empty() {
                 break;
             }
-            let Some((index, variant)) = union
-                .variants
-                .iter()
-                .enumerate()
-                .find(|(_, variant)| *variant == class || self.descends(class, variant))
+            let Some((index, variant)) =
+                union
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, variant)| *variant == class)
+                    .or_else(|| {
+                        union.variants.iter().enumerate().find(|(_, variant)| {
+                            *variant != current && self.descends(class, variant)
+                        })
+                    })
             else {
                 break;
             };
@@ -615,16 +712,21 @@ impl Xmi<'_> {
 }
 
 fn class_of(value: &Value) -> Option<&str> {
-    value.get("eClass").and_then(Value::as_str)
+    value.get(ECLASS).and_then(Value::as_str)
 }
 
 /// Every element a document names: a conflict's members, or the object itself.
 fn members(document: &Value) -> Vec<&Value> {
-    match document.get("__conflict").and_then(Value::as_array) {
+    match document.get(CONFLICT).and_then(Value::as_array) {
         Some(conflict) => conflict.iter().collect(),
         None if class_of(document).is_some() => vec![document],
         None => Vec::new(),
     }
+}
+
+/// A store identity as an XML NCName, as Arachne's path ids are: hex bytes.
+fn hex(value: &str) -> String {
+    value.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn text(value: &Value) -> String {
