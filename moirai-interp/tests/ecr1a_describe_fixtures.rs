@@ -189,6 +189,11 @@ const KEPT: [(&str, &str, &str); 7] = [
     ),
 ];
 
+/// Folders whose descriptors another item pins by its own checksums, not listed here: XM.02's
+/// are what `arachne describe` wrote at Arachne f3f94bb for sources outside this repository,
+/// pinned by `moirai-interp/tests/fixtures/xm02/SHA256SUMS` and rewritten only by its `regen.sh`.
+const PINNED_ELSEWHERE: [&str; 1] = ["moirai-interp/tests/fixtures/xm02"];
+
 /// The keys EC.05, EC.06 and EC.09 add to a descriptor: top level, per class, per feature
 /// (EC.09's literal and datatype annotations go with `enumLiterals` and `datatypes`).
 const ADDED_TOP: [&str; 6] = [
@@ -223,7 +228,10 @@ fn descriptors(dir: &Path, found: &mut BTreeSet<String>) {
     for entry in fs::read_dir(dir).unwrap().map(Result::unwrap) {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() && name != "target" && !name.starts_with('.') {
+        let pinned = path
+            .strip_prefix(root())
+            .is_ok_and(|rel| PINNED_ELSEWHERE.iter().any(|p| rel == Path::new(p)));
+        if path.is_dir() && name != "target" && !name.starts_with('.') && !pinned {
             descriptors(&path, found);
         } else if name.ends_with(".json")
             && serde_json::from_slice::<Value>(&fs::read(&path).unwrap())
