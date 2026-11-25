@@ -46,7 +46,10 @@ fn check(model: &str) {
         play.sync();
         for (seat, replica) in ["a", "b"].iter().enumerate() {
             let read = match read_xmi(play.state(seat), &profile) {
-                Ok(xmi) => renumber(&xmi),
+                Ok(xmi) => {
+                    let xmi: String = xmi;
+                    renumber(&xmi)
+                }
                 Err(why) => Err(format!("read_xmi refused: {why:?}")),
             };
             match read {
