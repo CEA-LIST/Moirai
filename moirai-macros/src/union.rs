@@ -1,3 +1,18 @@
+/////////////////////////////////////////////////////////////////////////////
+//  Copyright (c) 2025, 2026 CEA LIST.
+//
+//  This program and the accompanying materials
+//  are made available under the terms of the Apache License, Version 2.0
+//  which accompanies this distribution, and is available at
+//  https://www.apache.org/licenses/LICENSE-2.0
+//
+//  SPDX-License-Identifier: Apache-2.0
+//
+//  Contributors:
+// Léo Olivier -  (CEA LIST) - Initial implementation
+//
+/////////////////////////////////////////////////////////////////////////////
+
 #[macro_export]
 macro_rules! union {
     (
@@ -37,6 +52,7 @@ macro_rules! union {
 
             /// Set of Union CRDT child logs, one for each variant
             #[derive(Clone, Debug)]
+            #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
             pub enum [<$union Child>] {
                 $(
                     $variant($log),
@@ -82,7 +98,7 @@ macro_rules! union {
             }
 
             /// Value returned by the union log, which may be a single value, a conflict of values, or unset.
-            #[derive(Clone, Debug, Default, PartialEq)]
+            #[derive(Clone, Debug, Default, PartialEq, Eq)]
             #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
             #[cfg_attr(feature = "test_utils", derive(::deepsize::DeepSizeOf))]
             pub enum [<$union Value>] {
@@ -94,6 +110,7 @@ macro_rules! union {
 
             /// Internal Union log state
             #[derive(Clone, Debug, Default)]
+            #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
             #[cfg_attr(feature = "test_utils", derive(::deepsize::DeepSizeOf))]
             pub enum [<$union Container>] {
                 #[default]
@@ -110,6 +127,7 @@ macro_rules! union {
             /// counts for reads nor for enabling operations, but its log is kept, so that a
             /// concurrent update delivered later applies to the history the reset saw.
             #[derive(Clone, Debug, Default)]
+            #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
             #[cfg_attr(feature = "test_utils", derive(::deepsize::DeepSizeOf))]
             pub struct [<$union Log>] {
                 /// Present children
@@ -156,6 +174,19 @@ macro_rules! union {
                         $(
                             [<$union Child>]::$variant(log) => {
                                 <$log as $crate::moirai_protocol::state::log::IsLog>::redundant_by_parent(log, version, conservative);
+                            }
+                        )*
+                    }
+                }
+
+                fn adopt_child(
+                    child: &mut [<$union Child>],
+                    donor: &$crate::moirai_protocol::clock::version_vector::Version,
+                ) {
+                    match child {
+                        $(
+                            [<$union Child>]::$variant(log) => {
+                                <$log as $crate::moirai_protocol::state::log::IsLog>::adopted_from(log, donor);
                             }
                         )*
                     }
@@ -447,6 +478,24 @@ macro_rules! union {
                     }
                 }
 
+                fn adopted_from(&mut self, donor: &$crate::moirai_protocol::clock::version_vector::Version) {
+                    match &mut self.child {
+                        [<$union Container>]::Unset => {}
+                        [<$union Container>]::Value(union_child) => Self::adopt_child(union_child, donor),
+                        [<$union Container>]::Conflicts(union_childs) => {
+                            for union_child in union_childs {
+                                Self::adopt_child(union_child, donor);
+                            }
+                        }
+                    }
+                    for union_child in &mut self.removed {
+                        Self::adopt_child(union_child, donor);
+                    }
+                    for (_, uncovered) in &mut self.uncovered {
+                        *uncovered = uncovered.rebind(donor.resolver());
+                    }
+                }
+
                 fn stabilize(&mut self, frontier: &$crate::moirai_protocol::clock::causal_frontier::CausalFrontier) {
                     match &mut self.child {
                         [<$union Container>]::Unset => {}
@@ -513,10 +562,10 @@ macro_rules! union {
                 }
             }
 
-            impl $crate::moirai_protocol::crdt::eval::EvalNested<$crate::moirai_protocol::crdt::query::Read<[<$union Value>]>> for [<$union Log>] {
+            impl $crate::moirai_protocol::state::log::EvalNested<$crate::moirai_protocol::data_type::query::Read<[<$union Value>]>> for [<$union Log>] {
                 fn execute_query(
                     &self,
-                    _q: &$crate::moirai_protocol::crdt::query::Read<[<$union Value>]>,
+                    _q: &$crate::moirai_protocol::data_type::query::Read<[<$union Value>]>,
                 ) -> [<$union Value>] {
                     match &self.child {
                         [<$union Container>]::Unset => [<$union Value>]::Unset,
@@ -524,9 +573,9 @@ macro_rules! union {
                             match child.as_ref() {
                                 $(
                                     [<$union Child>]::$variant(log) => {
-                                        let value = $crate::moirai_protocol::crdt::eval::EvalNested::execute_query(
+                                        let value = $crate::moirai_protocol::state::log::EvalNested::execute_query(
                                             log,
-                                            &$crate::moirai_protocol::crdt::query::Read::<$value>::new(),
+                                            &$crate::moirai_protocol::data_type::query::Read::<$value>::new(),
                                         );
                                         [<$union Value>]::Value(::std::boxed::Box::new([<$union ChildValue>]::$variant(value)))
                                     }
@@ -539,9 +588,9 @@ macro_rules! union {
                                 let value = match child {
                                     $(
                                         [<$union Child>]::$variant(log) => {
-                                            let v = $crate::moirai_protocol::crdt::eval::EvalNested::execute_query(
+                                            let v = $crate::moirai_protocol::state::log::EvalNested::execute_query(
                                                 log,
-                                                &$crate::moirai_protocol::crdt::query::Read::<$value>::new(),
+                                                &$crate::moirai_protocol::data_type::query::Read::<$value>::new(),
                                             );
                                             [<$union ChildValue>]::$variant(v)
                                         }
@@ -663,7 +712,7 @@ macro_rules! union {
 pub mod held_by_optional {
     use moirai_protocol::{
         clock::version_vector::Version,
-        crdt::replicated_data_type::ReplicatedDataType,
+        data_type::replicated::ReplicatedDataType,
         state::{log::IsLog, po_log::POLog},
     };
 

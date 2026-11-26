@@ -9,13 +9,12 @@ use std::{convert::Infallible, marker::PhantomData};
 
 use moirai_crdt::counter::{CounterValue, update::CounterUpdate};
 use moirai_protocol::{
-    crdt::{
-        eval::Eval,
+    data_type::{
         query::Read,
-        replicated_data_type::{
-            CausalCompaction, CausalReset, CausalStabilize, Precondition, ReplicatedDataType,
-            Sequential,
+        replicated::{
+            CausalCompaction, CausalReset, CausalStabilize, Eval, Precondition, ReplicatedDataType,
         },
+        sequential::SequentialDataType,
     },
     state::unstable_state::IsUnstableCore,
 };
@@ -30,11 +29,16 @@ pub struct SimpleCounter<V>(PhantomData<V>);
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SimpleStable<V>(V);
 
-impl<V: CounterValue> Sequential for SimpleStable<V> {
+impl<V: CounterValue> SequentialDataType for SimpleStable<V> {
     type Update = CounterUpdate<V>;
+    type Rejection = Infallible;
 
     fn apply(&mut self, update: &Self::Update) {
         step(&mut self.0, update);
+    }
+
+    fn is_enabled(&self, _update: &Self::Update) -> Result<(), Infallible> {
+        Ok(())
     }
 
     fn is_default(&self) -> bool {
@@ -74,9 +78,7 @@ impl<V: CounterValue, U> CausalStabilize<U> for SimpleCounter<V> {}
 
 impl<V: CounterValue, U> CausalReset<U> for SimpleCounter<V> {}
 
-impl<V: CounterValue, U: IsUnstableCore<CounterUpdate<V>>> Eval<SimpleStable<V>, U, Read<V>>
-    for SimpleCounter<V>
-{
+impl<V: CounterValue, U: IsUnstableCore<CounterUpdate<V>>> Eval<U, Read<V>> for SimpleCounter<V> {
     fn execute_query(stable: &SimpleStable<V>, unstable: &U, _q: &Read<V>) -> V {
         let mut sum = stable.0;
         for op in unstable.iter() {

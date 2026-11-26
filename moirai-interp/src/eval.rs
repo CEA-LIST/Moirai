@@ -61,7 +61,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use moirai_protocol::crdt::{eval::EvalNested, query::Read};
+use moirai_protocol::{data_type::query::Read, state::log::EvalNested};
 use moirai_semantics::{ClassSlot, FeatureSlot, MetamodelSemantics};
 use serde_json::{Map, Value};
 
@@ -558,7 +558,7 @@ mod tests {
     //! two properties the equivalence oracle of step 5 will rest on: keys are
     //! sorted, and a conflict is ordered by class name and then by bytes.
 
-    use moirai_protocol::{crdt::query::Read, replica::IsReplica};
+    use moirai_protocol::{data_type::query::Read, replica::IsReplica};
     use serde_json::{Value, json};
 
     use crate::leaf::{LeafOp, Scalar};

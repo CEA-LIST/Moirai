@@ -70,8 +70,8 @@ impl<L: IsLog> LogReplica<L> {
 
     pub fn query<Q>(&self, query: &Q) -> Q::Response
     where
-        Q: moirai_protocol::crdt::query::QueryOperation,
-        L: moirai_protocol::crdt::eval::EvalNested<Q>,
+        Q: moirai_protocol::data_type::query::QueryOperation,
+        L: moirai_protocol::state::log::EvalNested<Q>,
     {
         self.inner.query(query)
     }

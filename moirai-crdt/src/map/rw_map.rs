@@ -1,3 +1,18 @@
+/////////////////////////////////////////////////////////////////////////////
+//  Copyright (c) 2025, 2026 CEA LIST.
+//  
+//  This program and the accompanying materials
+//  are made available under the terms of the Apache License, Version 2.0
+//  which accompanies this distribution, and is available at
+//  https://www.apache.org/licenses/LICENSE-2.0
+// 
+//  SPDX-License-Identifier: Apache-2.0
+//  
+//  Contributors:
+// Léo Olivier -  (CEA LIST) - Initial implementation
+//
+/////////////////////////////////////////////////////////////////////////////
+
 use std::{
     fmt::{Debug, Display, Formatter},
     hash::Hash,
@@ -12,12 +27,13 @@ use moirai_fuzz::{
 };
 use moirai_protocol::{
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
-    crdt::{
-        eval::EvalNested,
-        query::{Contains, Get, QueryOperation, Read},
-    },
+    data_type::query::{Contains, Get, QueryOperation, Read},
     event::Event,
-    state::{effect_context::EffectContext, log::IsLog, po_log::VecLog},
+    state::{
+        effect_context::EffectContext,
+        log::{EvalNested, IsLog},
+        po_log::VecLog,
+    },
 };
 #[cfg(feature = "fuzz")]
 use rand::Rng;
@@ -30,12 +46,21 @@ use crate::{
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "test_utils", derive(deepsize::DeepSizeOf))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(bound(
+        serialize = "K: serde::Serialize, L: serde::Serialize",
+        deserialize = "K: serde::Deserialize<'de>, L: serde::Deserialize<'de>"
+    ))
+)]
 pub struct RWMapLog<K, L>
 where
     K: Clone + Debug + Eq + Hash,
     L: IsLog,
 {
     set: VecLog<RWSet<K>>,
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_entries"))]
     children: FxHashMap<K, L>,
 }
 
@@ -157,6 +182,13 @@ where
                     child.redundant_by_parent(event.version(), true);
                 }
             }
+        }
+    }
+
+    fn adopted_from(&mut self, donor: &Version) {
+        self.set.adopted_from(donor);
+        for child in self.children.values_mut() {
+            child.adopted_from(donor);
         }
     }
 
@@ -300,7 +332,7 @@ where
 #[cfg(test)]
 mod tests {
     use moirai_protocol::{
-        crdt::query::{Get, Read},
+        data_type::query::{Get, Read},
         replica::IsReplica,
         state::po_log::{GraphLog, VecLog},
     };

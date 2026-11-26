@@ -4154,7 +4154,7 @@ mod tests {
     use crate::workload::Rng;
     use moirai_crdt::set::ewflag_set::EWFlagSetLog;
     use moirai_crdt::set::update::SetUpdate as EWFlagSet;
-    use moirai_protocol::crdt::query::Read;
+    use moirai_protocol::data_type::query::Read;
 
     type Op = EWFlagSet<String>;
     type Log = EWFlagSetLog<String>;

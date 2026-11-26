@@ -12,10 +12,19 @@ members = [
     "moirai-semantics",
     "moirai-interp",
     "moirai-dashboard",
+    "moirai-netstack",
+    "moirai-netstack-testkit",
+    "moirai-netstack-transport",
+    "adapters/crdt",
+    "moirai-netstack-node",
+    "moirai-netstack-http",
+    "moirai-netstack-router",
+    "moirai-netstack-start",
 ]
 exclude = ["vendor"]
 
 [workspace.package]
+version = "0.8.3"
 license = "Apache-2.0"
 authors = ["Léo Olivier <leo.olivier@cea.fr>"]
 repository = "https://github.com/CEA-LIST/Moirai.git"

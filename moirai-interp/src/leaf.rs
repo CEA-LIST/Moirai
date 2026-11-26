@@ -59,15 +59,14 @@ use moirai_crdt::{
 };
 use moirai_protocol::{
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
-    crdt::{
-        eval::EvalNested,
+    data_type::{
         policy::{FairPolicy, LwwPolicy, Policy},
         query::Read,
     },
     event::{Event, tag::Tag},
     state::{
         effect_context::EffectContext,
-        log::IsLog,
+        log::{EvalNested, IsLog},
         po_log::{GraphLog, VecLog},
     },
 };
@@ -1225,10 +1224,13 @@ mod tests {
     use moirai_crdt::utils::bootstrap::twins_log;
     use moirai_protocol::{
         clock::{causal_frontier::CausalFrontier, version_vector::Version},
-        crdt::{eval::EvalNested, query::Read},
+        data_type::query::Read,
         event::Event,
         replica::IsReplica,
-        state::{effect_context::EffectContext, log::IsLog},
+        state::{
+            effect_context::EffectContext,
+            log::{EvalNested, IsLog},
+        },
     };
     use moirai_semantics::{ClassSlot, FlagWins, LeafRule, NumKind, SetTie, TieBreak};
     use serde_json::{Value, json};

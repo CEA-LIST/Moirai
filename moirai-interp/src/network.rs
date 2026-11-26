@@ -30,7 +30,7 @@
 
 use moirai_network::query::QueryableLog;
 use moirai_protocol::broadcast::tcsb::Tcsb;
-use moirai_protocol::crdt::query::Read;
+use moirai_protocol::data_type::query::Read;
 use moirai_protocol::replica::{IsReplica, Replica};
 use serde_json::Value;
 
