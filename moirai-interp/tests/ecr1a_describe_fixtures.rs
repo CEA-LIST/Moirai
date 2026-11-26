@@ -2,11 +2,12 @@
 //! is the bytes `arachne describe` writes for its source `.ecore` ([`REGENERATED`]), or is listed in
 //! [`KEPT`], unchanged since 684f817, with the reason it is not; and each regenerated one reads,
 //! through `from_descriptor` (the reader `moirai-interp` installs a log with), to the table its
-//! 684f817 bytes read to, the digest aside.
+//! 684f817 bytes read to, the digest aside, once the keys EC.05, EC.06 and EC.09 add are removed.
 //!
 //! `describe_writes_every_fixture` runs the binary `ARACHNE_BIN` names (Arachne
-//! `akira/interpreter-modelstore` 8cf29f5 or later). Without it the test writes `ECR1A-SKIP` and
-//! the reason to stderr and returns: a skip is not a pass.
+//! `akira/interpreter-modelstore` 359af97 or later: EC.R2a regenerated the ten SimpleUML fixtures
+//! with it). Without it the test writes `ECR1A-SKIP` and the reason to stderr and returns: a skip
+//! is not a pass.
 //!
 //! ```bash
 //! ARACHNE_BIN=<arachne-model-plane's target>/debug/arachne \
@@ -188,16 +189,34 @@ const KEPT: [(&str, &str, &str); 7] = [
     ),
 ];
 
-/// The keys EC.05 and EC.06 add to a descriptor: top level, per class, per feature.
-const ADDED_TOP: [&str; 3] = ["nsPrefix", "enumLiterals", "datatypes"];
-const ADDED_CLASS: [&str; 2] = ["interface", "superTypeOrder"];
-const ADDED_FEATURE: [&str; 6] = [
+/// Folders whose descriptors another item pins by its own checksums, not listed here: XM.02's
+/// are what `arachne describe` wrote at Arachne f3f94bb for sources outside this repository,
+/// pinned by `moirai-interp/tests/fixtures/xm02/SHA256SUMS` and rewritten only by its `regen.sh`;
+/// XM.03's likewise, by `moirai-interp/tests/fixtures/xm03/SHA256SUMS` and its `regen.sh`.
+const PINNED_ELSEWHERE: [&str; 2] = [
+    "moirai-interp/tests/fixtures/xm02",
+    "moirai-interp/tests/fixtures/xm03",
+];
+
+/// The keys EC.05, EC.06 and EC.09 add to a descriptor: top level, per class, per feature
+/// (EC.09's literal and datatype annotations go with `enumLiterals` and `datatypes`).
+const ADDED_TOP: [&str; 6] = [
+    "nsPrefix",
+    "enumLiterals",
+    "datatypes",
+    "eAnnotations",
+    "enumAnnotations",
+    "subpackageAnnotations",
+];
+const ADDED_CLASS: [&str; 4] = ["interface", "superTypeOrder", "operations", "eAnnotations"];
+const ADDED_FEATURE: [&str; 7] = [
     "lowerBound",
     "upperBound",
     "default",
     "changeable",
     "unsettable",
     "eKeys",
+    "eAnnotations",
 ];
 
 fn root() -> PathBuf {
@@ -215,7 +234,10 @@ fn descriptors(dir: &Path, found: &mut BTreeSet<String>) {
         let name = entry.file_name().to_string_lossy().into_owned();
         // R's DT.16 corpus (388715b) holds version-signing cases, not describe fixtures (T-D7).
         let dt16_corpus = path == root().join("tests/dt16/corpus");
-        if path.is_dir() && name != "target" && !name.starts_with('.') && !dt16_corpus {
+        let pinned = path
+            .strip_prefix(root())
+            .is_ok_and(|rel| PINNED_ELSEWHERE.iter().any(|p| rel == Path::new(p)));
+        if path.is_dir() && name != "target" && !name.starts_with('.') && !dt16_corpus && !pinned {
             descriptors(&path, found);
         } else if name.ends_with(".json")
             && serde_json::from_slice::<Value>(&fs::read(&path).unwrap())
@@ -307,7 +329,7 @@ fn describe_writes_every_fixture() {
     );
 }
 
-/// `d` without the keys EC.05 and EC.06 add.
+/// `d` without the keys EC.05, EC.06 and EC.09 add.
 fn without_added(d: &Value) -> Value {
     let mut d = d.clone();
     let top = d.as_object_mut().unwrap();
@@ -343,7 +365,7 @@ fn regenerated_fixtures_read_to_their_684f817_tables() {
         let old = without_added(&now);
         if metamodel_digest(&old) != before {
             failures.push(format!(
-                "{fixture}: without EC.05's and EC.06's keys it is not its 684f817 descriptor"
+                "{fixture}: without the EC.05, EC.06 and EC.09 keys it is not its 684f817 descriptor"
             ));
             continue;
         }
