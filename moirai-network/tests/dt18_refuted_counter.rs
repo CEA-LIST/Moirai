@@ -16,13 +16,15 @@
 //! ```
 
 mod dt18_lines;
+// DT.164a5b: the port design's shim (section 2.4), S8; `dt18_lines` reads it as `super::side`.
+#[path = "dt164/side.rs"]
+mod side;
 
 use dt18_lines::*;
 use moirai_governance::{GovOp, SignedGovOp};
 use moirai_network::transport::TransportMessage;
-use moirai_protocol::{
-    broadcast::message::EventMessage, governance::signature::EventSignature, replica::IsReplica,
-};
+use moirai_network::message::EventMessage;
+use moirai_protocol::{governance::signature::EventSignature, replica::IsReplica};
 use serde_json::Value;
 
 /// dt-bob's refuted refusals in F1 and in F2.
@@ -105,7 +107,7 @@ fn dt18_refuted_counter_by_path() {
     let a8 = w.write(A, 108);
     let a9 = w.write(A, 109);
     let request = line_of(&TransportMessage::SyncRequest {
-        since: w.bob.r(B).since(),
+        since: side::since_envelope(&w.bob.r(B).since(), w.bob.log_id(B)),
     });
     let TransportMessage::SyncRequest { since } = read_line(&retarget(&request, &f2(), &f1()))
     else {
@@ -115,7 +117,7 @@ fn dt18_refuted_counter_by_path() {
         );
     };
     let answer = line_of(&TransportMessage::Batch {
-        batch: w.alice.r_mut(A).pull(since),
+        batch: side::batch_envelope(&w.alice.r_mut(A).pull(side::opened_since(&since)), w.alice.log_id(A)),
     });
     let decoded = read_line(&retarget(&answer, &f1(), &f2()));
     let mut ops = ops_in(&decoded);

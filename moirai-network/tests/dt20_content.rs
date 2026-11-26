@@ -487,7 +487,7 @@ fn dt20_s15_a_join_after_compaction() {
     signed_by(&a, ALICE, "s15");
     let install = install_value(&f1());
     let suffix_ops: Vec<i64> = snapshot_of_line(&a.line())
-        .suffix()
+        .outbox()
         .iter()
         .map(|e| e.op().0)
         .collect();

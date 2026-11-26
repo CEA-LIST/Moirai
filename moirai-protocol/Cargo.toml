@@ -1,6 +1,6 @@
 [package]
 name = "moirai-protocol"
-version = "0.7.0"
+version = "0.8.2"
 edition = "2024"
 authors.workspace = true
 license.workspace = true
@@ -18,12 +18,7 @@ petgraph = { version = "0.8.3", features = ["serde-1"] }
 # SERDE FEATURES
 serde = { version = "1.0", features = ["derive", "rc"], optional = true }
 serde_json = { version = "1.0.128", optional = true }
-tsify = { version = "0.5.5", optional = true }
-wasm-bindgen = { version = "0.2.100", optional = true }
-# The governance vocabulary's wire codecs (`governance::hash`, `::signature`):
-# a hash or a signature travels as base64 rather than as an array of JSON
-# numbers. Already in the workspace through `moirai-network`, pure Rust, and no
-# cryptography.
+# The governance wire codecs (`governance::hash`, `::signature`) carry bytes as base64.
 base64 = { version = "0.22", optional = true }
 # TEST UTILS FEATURES
 deepsize = { git = "https://github.com/leo-olivier/deepsize.git", optional = true, features = [
@@ -34,7 +29,7 @@ deepsize = { git = "https://github.com/leo-olivier/deepsize.git", optional = tru
 castaway = "0.2.4"
 
 [features]
-default = ["test_utils"]
-serde = ["dep:serde", "dep:serde_json", "dep:tsify", "dep:wasm-bindgen", "dep:base64"]
+default = []
+serde = ["dep:serde", "dep:serde_json", "dep:base64"]
 sink = []
 test_utils = ["dep:deepsize"]

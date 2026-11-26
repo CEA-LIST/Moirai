@@ -5,7 +5,7 @@
 #
 #   moirai-interp/tests/nw16a/p6.sh <tcp|zenoh> <out-dir>
 #
-# tcp:   MOIRAI_TRANSPORT=tcp (NW.20 pin P-11; the default until NW.20),
+# tcp:   MOIRAI_TRANSPORT=tcp (NW.19 pin P-10; the default until NW.19),
 #        model_node as built.
 # zenoh: MOIRAI_TRANSPORT=zenoh, inherited by every node (no launcher of
 #        this crate clears the environment), and model_node reached through
@@ -74,7 +74,7 @@ for s in "${SUITES[@]}"; do
             > "$W/run.log" 2>&1
         rc=$?
     else
-        # NW.20 pin P-11 (vault spec/items/NW.20.md, section 4): the TCP half
+        # NW.19 pin P-10 (vault spec/items/NW.19.md, section 4): the TCP half
         # of the pair names TCP, no longer the default.
         env MOIRAI_TRANSPORT=tcp MOIRAI_E2E_INTERP_NODE_BIN="$NODE" \
             CARGO_BUILD_JOBS=2 flock "$L" /usr/bin/time -v -o "$W/time.txt" nice -n 10 \

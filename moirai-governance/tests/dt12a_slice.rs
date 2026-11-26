@@ -30,7 +30,7 @@ use dt12a_common::*;
 use moirai_protocol::{
     broadcast::{
         message::EventMessage,
-        tcsb::{IsTcsbTest, IssueRefused, IssueWitness},
+        tcsb::{IssueRefused, IssueWitness},
     },
     event::Event,
     governance::signature::{Authorship, EventSignature},
@@ -259,7 +259,6 @@ fn dt12a_i_tampered_signature_is_not_delivered() {
     let forged = EventMessage::new(
         event.with_signature(Some(EventSignature::from_parts(*signature.author(), bytes))),
         w1.resolver().clone(),
-        w1.log_id().clone(),
     );
     deliver(&mut w.alice, A, &forged);
     c.check(
@@ -301,7 +300,7 @@ fn dt12a_i_altered_operation_is_not_delivered() {
         event.predecessors().to_vec(),
     )
     .with_signature(event.signature().copied());
-    let forged = EventMessage::new(altered, w1.resolver().clone(), w1.log_id().clone());
+    let forged = EventMessage::new(altered, w1.resolver().clone());
     deliver(&mut w.alice, A, &forged);
     c.check(
         "IA-1",
@@ -465,21 +464,11 @@ fn dt12a_iii_readdressed_operation_is_not_delivered() {
         );
     }
 
-    let before_delivered = delivered_values(&bob, B);
     let before_value = value(&bob, B);
-    let readdressed = EventMessage::new(a2.event().clone(), a2.resolver().clone(), f2());
-    deliver(&mut bob, B, &readdressed);
-    c.check(
-        "III-1",
-        !has_delivered(&bob, B, 102)
-            && delivered_values(&bob, B) == before_delivered
-            && value(&bob, B) == before_value,
-        format!(
-            "F2 at dt-bob after the re-addressed frame: delivered {:?}, value {:?}",
-            delivered_values(&bob, B),
-            value(&bob, B)
-        ),
-    );
+    // T-D1 (DT.164a port design, section 3.3): III-1 re-addressed a2 to F2 with
+    // the protocol message's log id, which model-store's protocol message no
+    // longer carries; III-1 moves to a network test with the network envelope
+    // (DT.164a5a).
     deliver(&mut bob, A, &a2);
     c.check(
         "III-2",
@@ -525,7 +514,7 @@ fn dt12a_iv_join_by_transfer_beside_a_sibling_log() {
         sync(&mut alice, B, &mut bob, B);
         sync(&mut bob, B, &mut alice, B);
     }
-    if alice.r(A).stability().stable_prefix == 0 {
+    if alice.r(A).tcsb().stability().stable_prefix == 0 {
         harness_error("iv", "F1 at dt-alice has no folded prefix before the join");
     }
 
@@ -553,7 +542,10 @@ fn dt12a_iv_join_by_transfer_beside_a_sibling_log() {
     let mut state = Rec::from_state(wire(&alice.r(A).log().inner));
     // V6 at the joiner is read against the donor's stable version from the
     // moment of adoption.
-    state.stable = Some(by_ids(snapshot.last_stable_version()));
+    state.stable = Some(by_ids(&moirai_protocol::clock::version_vector::Version::from((
+        snapshot.stable(),
+        moirai_protocol::replica::ReplicaIdx(0),
+    ))));
     let donor_value = value(&alice, A);
     c.report(
         "IV-transfer",
@@ -561,7 +553,7 @@ fn dt12a_iv_join_by_transfer_beside_a_sibling_log() {
     );
     {
         let joiner = jo.r_mut(A);
-        let _ = joiner.adopt(snapshot, state);
+        let _ = joiner.try_adopt(snapshot, state);
     }
     c.check(
         "IV-1-adopted",
@@ -697,11 +689,11 @@ fn dt12a_iv_join_by_transfer_beside_a_sibling_log() {
         "IV-frontiers",
         format!(
             "stable prefix F1: alice {}, bob {}, jo {}; F2: alice {}, bob {}",
-            alice.r(A).stability().stable_prefix,
-            bob.r(A).stability().stable_prefix,
-            jo.r(A).stability().stable_prefix,
-            alice.r(B).stability().stable_prefix,
-            bob.r(B).stability().stable_prefix
+            alice.r(A).tcsb().stability().stable_prefix,
+            bob.r(A).tcsb().stability().stable_prefix,
+            jo.r(A).tcsb().stability().stable_prefix,
+            alice.r(B).tcsb().stability().stable_prefix,
+            bob.r(B).tcsb().stability().stable_prefix
         ),
     );
     c.finish();
@@ -711,7 +703,7 @@ fn dt12a_iv_join_by_transfer_beside_a_sibling_log() {
 /// interns the requester into the node-wide member table before it answers
 /// (`moirai-network/src/generic.rs:1973@425602e`).
 fn lock_interner_intern(node: &Node, phrase: &str) {
-    moirai_protocol::broadcast::internalizer::lock_interner(&node.interner).intern(&pid(phrase));
+    moirai_protocol::broadcast::internalizer::lock_interner(&node.interner).intern(&moirai_protocol::replica::ReplicaId::from(pid(phrase)));
 }
 
 // -----------------------------------------------------------------------------
@@ -1160,7 +1152,7 @@ fn dt12a_vii_bs1_unsigned_operation_claiming_an_inherited_identity() {
         .unwrap_or_else(|e| harness_error("vii", format!("the unsigned forgery must issue: {e}")));
     let event = unsigned.event();
     if event.signature().is_some()
-        || event.id().origin_id() != pid(XAVIER)
+        || event.id().origin_id().as_ref() != pid(XAVIER)
         || event.id().seq() != 1
         || by_ids(event.version()) != std::collections::BTreeMap::from([(pid(XAVIER), 1usize)])
     {

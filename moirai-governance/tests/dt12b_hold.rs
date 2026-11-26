@@ -15,7 +15,6 @@
 mod dt12b_common;
 
 use dt12b_common::*;
-use moirai_protocol::broadcast::tcsb::IsTcsbTest;
 
 const A: &str = "F1";
 
@@ -26,7 +25,7 @@ fn held_values(alice: &Node) -> Vec<i64> {
         .r(A)
         .tcsb()
         .held()
-        .filter(|e| e.id().origin_id() == id)
+        .filter(|e| e.id().origin_id().as_ref() == id)
         .map(|e| e.op().0)
         .collect();
     values.sort_unstable();
@@ -40,7 +39,7 @@ fn dt12b_c1_unapproved_writes_are_held_by_every_door() {
         let d = door.name();
         let mut c = Checks::new(&format!("c1-hold-{d}"));
         let mut w = door_world(door);
-        let s = w.alice.r(A).stability();
+        let s = w.alice.r(A).tcsb().stability();
         let held = held_values(&w.alice);
         c.check(
             &format!("C1H-{d}-held"),
@@ -61,7 +60,7 @@ fn dt12b_c1_unapproved_writes_are_held_by_every_door() {
             ),
         );
         w.rounds_and_drain();
-        let s = w.alice.r(A).stability();
+        let s = w.alice.r(A).tcsb().stability();
         let held = held_values(&w.alice);
         c.check(
             &format!("C1H-{d}-still-held"),

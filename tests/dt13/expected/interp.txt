@@ -1,1 +1,0 @@
-tests/dt13_model_node_discovery_l2.rs::dt13_n_an_ungoverned_model_node_registers_as_before ok

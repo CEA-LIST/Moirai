@@ -88,7 +88,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -240,16 +240,58 @@ trait Backend {
 /// Per-run counter, so concurrent test binaries do not share scratch dirs.
 static RUN_SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// Asks the OS for an unused TCP port and hands it back.
+// BEGIN NW.19 round 3: the port allocator
+/// Every port [`free_ports`] has handed out in this test process. No port is
+/// handed out twice, so no two endpoints of one process share a port: not a
+/// replica's replication and HTTP ports, not two replicas, not a replica and
+/// a bootnode, not two scenarios, one after another or at once.
+static PORTS_HANDED_OUT: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+/// How many binds one call of [`free_ports`] may make before it gives up.
+const FREE_PORT_BINDS: usize = 1024;
+
+/// Asks the OS for `N` unused TCP ports and hands them back, pairwise
+/// distinct and distinct from every port handed out before in this process.
 ///
-/// There is an unavoidable window between releasing the listener and the child
-/// binding the port, but the kernel does not hand out the same ephemeral port
-/// twice in quick succession, which is enough in practice. It is still far
-/// better than hardcoding 8081/9001, which makes repeated runs collide.
-fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).context("bind ephemeral port")?;
-    Ok(listener.local_addr()?.port())
+/// Two binds of `127.0.0.1:0`, each listener released at once, can return
+/// the same port: in NW.19's round 2, `reserve` gave J4's first replica 41063
+/// for both its replication and its HTTP port, the replication listener took
+/// it and the HTTP server failed with `AddrInUse`. So every listener stays
+/// bound until all `N` ports are chosen, and a port this process handed out
+/// before is skipped. What remains is the window between the release here
+/// and the child's own bind, in which another process may take the port. It
+/// is still far better than hardcoding 8081/9001, which makes repeated runs
+/// collide.
+fn free_ports<const N: usize>() -> Result<[u16; N]> {
+    let mut handed_out = PORTS_HANDED_OUT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut ports = [0; N];
+    let mut chosen = 0;
+    // Every listener of this call, the skipped ones too, stays bound until
+    // the call returns, so the kernel cannot return one port twice in it.
+    let mut held = Vec::new();
+    while chosen < N {
+        if held.len() == FREE_PORT_BINDS {
+            bail!("{FREE_PORT_BINDS} binds of 127.0.0.1:0 returned only ports handed out before");
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).context("bind ephemeral port")?;
+        let port = listener.local_addr()?.port();
+        if handed_out.insert(port) {
+            ports[chosen] = port;
+            chosen += 1;
+        }
+        held.push(listener);
+    }
+    Ok(ports)
 }
+
+/// One port from [`free_ports`]: never one this process handed out before.
+fn free_port() -> Result<u16> {
+    let [port] = free_ports::<1>()?;
+    Ok(port)
+}
+// END NW.19 round 3: the port allocator
 
 /// Runs replicas as child processes of the test binary.
 struct ProcessBackend {
@@ -287,8 +329,9 @@ impl Backend for ProcessBackend {
     }
 
     fn reserve(&mut self, _id: &str) -> Result<Endpoint> {
-        let listen_port = free_port()?;
-        let http_port = free_port()?;
+        // One call for both ports: distinct from each other and from every
+        // port handed out before in this process (NW.19 round 3).
+        let [listen_port, http_port] = free_ports::<2>()?;
         Ok(Endpoint {
             sync_addr: format!("127.0.0.1:{listen_port}"),
             listen_port,
@@ -856,6 +899,81 @@ struct Cluster {
     /// backend's own variables, so a scenario can pin another `LOG_ID` or
     /// point `METAMODEL_DIR` somewhere. See [`Cluster::with_env`].
     extra_env: Pairs,
+    /// NW.19: one sampler per replica whose replication network is cut, which
+    /// reads every other running replica's `/api/peers` every 100 ms until the
+    /// network is restored. See [`CutSampler`].
+    cut_samplers: BTreeMap<String, CutSampler>,
+}
+
+/// NW.19 (vault `spec/items/NW.19.md`, section 6): while one replica's
+/// replication network is cut, which of the others read it `Disconnected`, and
+/// how long after the cut each first did. Under Zenoh a link cut without a
+/// crash reads `Disconnected` once the 10 s lease runs out; a cut shorter than
+/// that may heal on the same link. Recorded, printed as one `E2E-CUT` line at
+/// the restore; C5 is the scenario that asserts it.
+struct CutSampler {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<BTreeMap<String, u128>>>,
+    started: Instant,
+}
+
+impl CutSampler {
+    fn start(cut: &str, watchers: Vec<(String, String)>) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let cut = cut.to_string();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let mut first: BTreeMap<String, u128> = BTreeMap::new();
+            while !flag.load(Ordering::Relaxed) {
+                for (id, base) in &watchers {
+                    if first.contains_key(id) {
+                        continue;
+                    }
+                    let status = client()
+                        .get(format!("{base}/api/peers"))
+                        .send()
+                        .and_then(|r| r.text())
+                        .ok()
+                        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+                        .and_then(|peers| {
+                            peers
+                                .get("peers")
+                                .and_then(Value::as_array)
+                                .and_then(|list| {
+                                    list.iter()
+                                        .find(|p| p.get("id").and_then(Value::as_str) == Some(&cut))
+                                        .and_then(|p| p.get("status").and_then(Value::as_str))
+                                        .map(str::to_string)
+                                })
+                        });
+                    if status.as_deref() == Some("Disconnected") {
+                        first.insert(id.clone(), started.elapsed().as_millis());
+                    }
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            first
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+            started,
+        }
+    }
+
+    /// Stops the sampler; answers how long the cut lasted and, per replica
+    /// that read the cut one `Disconnected`, the first time it did, in ms.
+    fn finish(mut self) -> (u128, BTreeMap<String, u128>) {
+        let held = self.started.elapsed().as_millis();
+        self.stop.store(true, Ordering::Relaxed);
+        let first = self
+            .handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        (held, first)
+    }
 }
 
 impl Cluster {
@@ -868,6 +986,7 @@ impl Cluster {
             running: BTreeMap::new(),
             bootnode: None,
             extra_env: Vec::new(),
+            cut_samplers: BTreeMap::new(),
         };
         for id in ids {
             let endpoint = cluster.backend.reserve(id)?;
@@ -915,6 +1034,10 @@ impl Cluster {
                 Vec::new(),
                 vec![
                     ("BOOTNODE_URL".into(), bootnode.base_url.clone()),
+                    // NW.19 pin P-01 (vault spec/items/NW.19.md, section 4):
+                    // discovery through the bootnode is TCP's; a node under
+                    // Zenoh refuses BOOTNODE_URL.
+                    ("MOIRAI_TRANSPORT".into(), "tcp".into()),
                     ("SESSION_ID".into(), bootnode.session.clone()),
                     ("ADVERTISE_ADDR".into(), endpoint.sync_addr.clone()),
                     // Faster than the 5 s default so a scenario is not gated
@@ -1018,11 +1141,36 @@ impl Cluster {
     }
 
     fn cut_network(&mut self, id: &str) -> Result<()> {
-        self.backend.cut_network(id)
+        self.backend.cut_network(id)?;
+        let watchers = self
+            .running
+            .iter()
+            .filter(|(other, _)| other.as_str() != id)
+            .map(|(other, node)| (other.clone(), node.http_base().to_string()))
+            .collect();
+        self.cut_samplers
+            .insert(id.to_string(), CutSampler::start(id, watchers));
+        Ok(())
     }
 
     fn restore_network(&mut self, id: &str) -> Result<()> {
+        if let Some(sampler) = self.cut_samplers.remove(id) {
+            let (held, first) = sampler.finish();
+            eprintln!(
+                "E2E-CUT {} {id} held_ms={held} disconnected_first_ms={}",
+                std::thread::current().name().unwrap_or("unnamed"),
+                serde_json::to_string(&first).unwrap_or_default()
+            );
+        }
         self.backend.restore_network(id)
+    }
+
+    /// NW.19's C5: how long `id` has been cut so far, in ms, without stopping
+    /// its sampler; `None` when it is not cut.
+    fn cut_held_ms(&self, id: &str) -> Option<u128> {
+        self.cut_samplers
+            .get(id)
+            .map(|sampler| sampler.started.elapsed().as_millis())
     }
 }
 
@@ -1205,6 +1353,9 @@ fn await_mesh(nodes: &[&dyn Node], timeout: Duration) -> Result<()> {
         Ok(Some(()))
     });
 
+    if result.is_ok() {
+        report_routes(nodes);
+    }
     result.map_err(|last_err| {
         let mut report = format!("mesh did not form within {timeout:?}");
         if let Some(e) = last_err {
@@ -1223,6 +1374,25 @@ fn await_mesh(nodes: &[&dyn Node], timeout: Duration) -> Result<()> {
         }
         anyhow!(report)
     })
+}
+
+/// NW.19's route witness (vault `spec/items/NW.19.md`, section 6): once a mesh
+/// has formed, one line per node with the routes its `/api/metrics` reports,
+/// `zenoh` for a peer reached through a Zenoh session, `direct` or `relayed`
+/// under TCP. Printed only (run with `--nocapture`); `tests/nw19/containers.sh`
+/// reads the lines of the container scenarios. A node that does not answer is
+/// printed as such and never fails the scenario here.
+fn report_routes(nodes: &[&dyn Node]) {
+    let scenario = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    for node in nodes {
+        let routes = metrics_of(*node)
+            .map(|m| m.get("routes").cloned().unwrap_or(Value::Null).to_string())
+            .unwrap_or_else(|e| format!("<{e:#}>"));
+        eprintln!("E2E-ROUTES {scenario} {} {routes}", node.id());
+    }
 }
 
 /// Polls `/api/state` until every node reports a structurally identical value,
@@ -2277,9 +2447,12 @@ fn t5_a_severed_donor_does_not_strand_the_joiner() {
 /// known one is refused.
 #[test]
 fn t6_a_returning_member_is_refused_a_state_transfer() {
-    let Some(mut cluster) = process_cluster("T6", &["a", "b"]) else {
+    let Some(cluster) = process_cluster("T6", &["a", "b"]) else {
         return;
     };
+    // NW.19 pin P-02 (vault spec/items/NW.19.md, section 4): the test speaks
+    // the newline-JSON wire to `a`'s replication port, which only TCP serves.
+    let mut cluster = cluster.with_env(vec![("MOIRAI_TRANSPORT".into(), "tcp".into())]);
     cluster.start_all().expect("T6: start cluster");
     await_mesh(&cluster.nodes(), MESH_TIMEOUT).expect("T6: mesh");
 
@@ -2319,9 +2492,12 @@ fn t6_a_returning_member_is_refused_a_state_transfer() {
 /// other side.
 #[test]
 fn t9_a_state_request_for_a_foreign_log_is_refused_naming_both_ids() {
-    let Some(mut cluster) = process_cluster("T9", &["a"]) else {
+    let Some(cluster) = process_cluster("T9", &["a"]) else {
         return;
     };
+    // NW.19 pin P-03 (vault spec/items/NW.19.md, section 4): as T6, the
+    // newline-JSON wire, which only TCP serves.
+    let mut cluster = cluster.with_env(vec![("MOIRAI_TRANSPORT".into(), "tcp".into())]);
     cluster.start_all().expect("T9: start cluster");
 
     let foreign = "ffffffffffffffffffffffffffffffff";
@@ -2984,6 +3160,76 @@ fn c4_update_wins_over_a_concurrent_remove() {
         "update-wins violated: the concurrent increment must survive the remove, \
          and the causally-prior one must not; state: {state}"
     );
+}
+
+/// **C5** (NW.19, vault `spec/items/NW.19.md`, section 6) — a cut held past
+/// Zenoh's lease: the link is lost, read `Disconnected`, dialled again after
+/// the restore, and the replicas converge.
+///
+/// Every other cut of this suite is shorter than the 10 s lease, so under Zenoh
+/// it may heal on the link it never lost. Here `c`'s replication network is cut
+/// for 15 s while all three write: `a` and `b` must each read `c`
+/// `Disconnected` before the restore (a 100 ms sampler on their `/api/peers`),
+/// then `Connected` again, and every write must reach every replica.
+#[test]
+fn c5_a_cut_held_past_the_lease_reads_disconnected_then_heals() {
+    const HELD: Duration = Duration::from_secs(15);
+    let Some(mut cluster) = started_container_cluster("C5", &["a", "b", "c"]) else {
+        return;
+    };
+    apply_ok(
+        cluster.node("a"),
+        ops::object_update("seed", ops::string_insert('S', 0)),
+    );
+    assert_converged(&cluster.nodes(), CONVERGE_TIMEOUT);
+
+    cluster.cut_network("c").expect("C5: sever c");
+    apply_ok(
+        cluster.node("a"),
+        ops::object_update("alpha", ops::string_insert('A', 0)),
+    );
+    apply_ok(
+        cluster.node("b"),
+        ops::object_update("beta", ops::string_insert('B', 0)),
+    );
+    apply_ok(
+        cluster.node("c"),
+        ops::object_update("gamma", ops::string_insert('C', 0)),
+    );
+    assert_diverged(cluster.node("a"), cluster.node("c"), CONVERGE_TIMEOUT);
+    while cluster.cut_held_ms("c").unwrap_or(u128::MAX) < HELD.as_millis() {
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    let sampler = cluster
+        .cut_samplers
+        .remove("c")
+        .expect("C5: the cut of c has a sampler");
+    let (held, first) = sampler.finish();
+    eprintln!(
+        "E2E-CUT c5_a_cut_held_past_the_lease_reads_disconnected_then_heals c held_ms={held} \
+         disconnected_first_ms={}",
+        serde_json::to_string(&first).unwrap_or_default()
+    );
+    for watcher in ["a", "b"] {
+        assert!(
+            first.contains_key(watcher),
+            "C5: `{watcher}` never read `c` Disconnected during a cut held {held} ms, past \
+             Zenoh's 10 s lease; first readings: {first:?}; {watcher}'s peers now: {:?}",
+            get_json(cluster.node(watcher), "/api/peers").map(|v| v.to_string())
+        );
+    }
+
+    cluster.restore_network("c").expect("C5: reconnect c");
+    await_mesh(&cluster.nodes(), MESH_TIMEOUT).expect("C5: Connected again after the restore");
+
+    let state = assert_converged(&cluster.nodes(), CONVERGE_TIMEOUT);
+    for (key, value) in [("seed", "S"), ("alpha", "A"), ("beta", "B"), ("gamma", "C")] {
+        assert_eq!(
+            read_string(&state, key).unwrap(),
+            value,
+            "C5: {key}; state: {state}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4392,6 +4638,10 @@ impl RelayRig {
             // other's events, which converges to nothing over any route.
             .with_env_var("LOG_ID", E2E_LOG_ID)
             .with_env_var("BOOTNODE_URL", format!("http://bootnode:{BOOTNODE_PORT}"))
+            // NW.19 pin P-04 (vault spec/items/NW.19.md, section 4): the rig's
+            // claim is the bootnode, the relay and routes `direct` or
+            // `relayed`, all TCP's; the image's default does not decide it.
+            .with_env_var("MOIRAI_TRANSPORT", "tcp")
             .with_env_var("SESSION_ID", &self.session)
             .with_env_var("ADVERTISE_ADDR", format!("{alias}:{CONTAINER_LISTEN_PORT}"))
             .with_env_var("RECONCILE_SECS", "1")
@@ -4866,16 +5116,39 @@ fn ceiling_refusals(node: &dyn Node) -> usize {
 /// stable state, so a kilobyte of key is worth six more inserts, and reaching
 /// 768 KiB in single characters means four thousand HTTP round trips and two
 /// more minutes of suite for the same log size.
+///
+/// Amended by SI.13 round 2 (A1). The ceiling is no longer 768 KiB: once a
+/// relay session carried any message as chunk frames under the relay's bound
+/// (SI.13 D2), `state_response_for` measures the serialised log against
+/// `MAX_STATE_TRANSFER_LOG_BYTES`, 128 MiB (`generic.rs`, a bound on memory),
+/// and the 1.1 MB log this scenario used to write is served, not refused. The
+/// scenario keeps its claim, a transfer over the ceiling refused and the relay
+/// alive through the refusal, with a log over the new ceiling: keys of
+/// `KEY_PAD` characters, so that the HTTP round trips stay in the low
+/// thousands. The ceiling is private to `generic.rs`, so it is restated as
+/// `CEILING` and read back: the joiner's refusal quotes the donor's
+/// measured size and its ceiling, and the scenario checks that the ceiling
+/// quoted is the one restated and that the log refused is over it, so a
+/// raised ceiling fails here by name instead of turning the scenario into a
+/// transfer that is served.
 #[test]
 fn p3_an_oversized_transfer_is_refused_and_the_relay_survives() {
+    /// `MAX_STATE_TRANSFER_LOG_BYTES` in `moirai-network/src/generic.rs`.
+    const CEILING: u64 = 128 * 1024 * 1024;
     /// Inserts applied before the joiner arrives, split between the two donors.
-    /// Measured at roughly 1.4 kB of exported log per operation at the padding
-    /// below, so this is about 1.1 MB against a 768 KiB ceiling — enough margin
-    /// that a change in the log's shape moves the number without moving the
-    /// verdict.
-    const APPLIED: usize = 800;
+    /// Measured at about 100.5 kB of exported log per operation at the padding
+    /// below (SI.13 round 2's probe at `6f334fa`, on host processes: 2,000
+    /// inserts made a log of 201,070,867 bytes, refused 13.6 s after the
+    /// joiner asked, the busiest donor peaking at 825 MB), so this is about
+    /// 201 MB against the 128 MiB ceiling.
+    const APPLIED: usize = 2000;
     /// Characters of padding on every key.
-    const KEY_PAD: usize = 1000;
+    const KEY_PAD: usize = 100_000;
+    /// How long the donors may take to deliver every insert, and the joiner to
+    /// be refused: a donor serialises the whole log to measure it each time
+    /// the joiner asks (every two seconds while it holds no history), and at
+    /// this size a debug build takes seconds to do it.
+    const LARGE_TIMEOUT: Duration = Duration::from_secs(600);
     /// Replicas that hold the session before the joiner arrives.
     const DONORS: [&str; 2] = ["a", "b"];
 
@@ -4900,7 +5173,7 @@ fn p3_an_oversized_transfer_is_refused_and_the_relay_survives() {
     // Nothing here waits on the rendered state: at this key size it is most of a
     // megabyte per replica, and the count is what the ceiling is about anyway.
     for node in rig.nodes() {
-        poll_until(CONVERGE_TIMEOUT, || {
+        poll_until(LARGE_TIMEOUT, || {
             Ok((metric(node, "delivered_ops")? == APPLIED as u64).then_some(()))
         })
         .unwrap_or_else(|e| {
@@ -4915,15 +5188,24 @@ fn p3_an_oversized_transfer_is_refused_and_the_relay_survives() {
 
     // --- the joiner, reachable only over the relay ---
     rig.start_replica("c", &["right"]).expect("P3-5: start c");
-    for (node, peer) in [("c", "a"), ("c", "b"), ("a", "c"), ("b", "c")] {
+    // The routes are read from the joiner's side alone (SI.13 round 3). Each
+    // time `c` asks, a donor serialises its whole log on its event loop to
+    // measure it against the ceiling, and SI.13 round 2 saw a donor's HTTP API
+    // answer 504 for the whole minute it was polled after `c` started (SI.15,
+    // not this scenario's claim), so from here on nothing reads a donor. The
+    // refusal can reach `c` only from a donor and only through the relay: the
+    // islands share no network (P3-1's relay-stopped control), and the relay's
+    // three sessions are counted at the end.
+    for (node, peer) in [("c", "a"), ("c", "b")] {
         await_route(rig.node(node), peer, "relayed", MESH_TIMEOUT)
             .unwrap_or_else(|e| panic!("P3-5: {e:#}"));
     }
 
     let c = rig.node("c");
-    poll_until(CONVERGE_TIMEOUT, || {
-        Ok((ceiling_refusals(c) > 0).then_some(()))
-    })
+    poll_until(
+        LARGE_TIMEOUT,
+        || Ok((ceiling_refusals(c) > 0).then_some(())),
+    )
     .unwrap_or_else(|e| {
         panic!(
             "the joiner was never refused a transfer it cannot be sent{}. Either a \
@@ -4943,6 +5225,28 @@ fn p3_an_oversized_transfer_is_refused_and_the_relay_survives() {
          suffix — a correct answer to the wrong question, and it cannot make a \
          replica with no history causally ready; metrics: {:?}",
         metrics_of(c)
+    );
+    // The ceiling read back (SI.13 round 2, A1): the refusal quotes the donor's
+    // measured size and its ceiling, `this replica's log is <n> bytes, above
+    // the <ceiling> byte ceiling on one state transfer`.
+    let quoted: Vec<(u64, u64)> = c
+        .log_tail(usize::MAX)
+        .lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once("this replica's log is ")?;
+            let (size, rest) = rest.split_once(" bytes, above the ")?;
+            let (ceiling, _) = rest.split_once(" byte ceiling on one state transfer")?;
+            Some((size.trim().parse().ok()?, ceiling.trim().parse().ok()?))
+        })
+        .collect();
+    assert!(
+        !quoted.is_empty()
+            && quoted
+                .iter()
+                .all(|(size, ceiling)| *ceiling == CEILING && size > ceiling),
+        "the joiner's refusals must quote the {CEILING} byte ceiling and a log over \
+         it; they quote (size, ceiling) {quoted:?}\n--- c ---\n{}",
+        c.log_tail(LOG_TAIL_LINES)
     );
 
     // --- the relay ---

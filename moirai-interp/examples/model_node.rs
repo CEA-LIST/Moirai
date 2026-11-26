@@ -1,7 +1,8 @@
 //! Network node for the interpreted model plane: **one** binary, hosting a
 //! model of any metamodel it holds a descriptor for.
 //!
-//! Runs one replica with TCP peer-to-peer sync and an HTTP API, hosting one
+//! Runs one replica with peer-to-peer sync (Zenoh by default, TCP under
+//! `MOIRAI_TRANSPORT=tcp`) and an HTTP API, hosting one
 //! [`ModelLog`] per model it is asked to. Its generated twin,
 //! `arachne/generated/json_crdt/examples/network_node.rs`, is the same file
 //! for the same `GenericNode`; everything below is written against that one,
@@ -24,10 +25,10 @@
 //! # Ports chosen by the kernel, for test harnesses
 //!
 //! `LISTEN_PORT=0` and `HTTP_PORT=0` bind whatever port the kernel gives, in
-//! the bind that keeps it, so no other process can take it in between (NW.02;
-//! under Zenoh, one exception below). Two variables let a harness learn those
-//! ports and mesh the nodes; the docker stack sets neither, and a node with
-//! fixed ports and neither set behaves exactly as it always has.
+//! the bind that keeps it, so no other process can take it in between (NW.02,
+//! and NW.30 under Zenoh too). Two variables let a harness learn those ports
+//! and mesh the nodes; the docker stack sets neither, and a node with fixed
+//! ports and neither set behaves exactly as it always has.
 //!
 //! - `PORTS_FILE` — once the replication listener and, with `HTTP_PORT`, the
 //!   HTTP API are bound, and under TCP before any peer is read or dialled, the
@@ -41,17 +42,19 @@
 //!   appear and exits non-zero naming the path if it does not
 //!
 //! Under `MOIRAI_TRANSPORT=zenoh` the Zenoh session binds the replication
-//! port itself, and Zenoh dials no peer after its session opens. With `PEERS`
-//! the session binds `LISTEN_PORT` and dials the peers in one open, and
-//! `PORTS_FILE` reports the port it listens on. With a fixed `LISTEN_PORT`
-//! and `PEERS_FILE`, the port is reported as configured and bound by the
-//! session once the peers are read. Only `LISTEN_PORT=0` with `PEERS_FILE`
-//! reserves the kernel's port, reports it, and releases it to the session;
-//! if the session cannot bind it again the node exits non-zero naming it.
-//! The port after a bind to 0 is read from the session's locators; in a
-//! namespace whose only address is loopback the session lists none, and the
-//! node then exits non-zero if it must report the port (`PORTS_FILE`), and
-//! runs otherwise.
+//! port itself. With `PEERS` the session binds `LISTEN_PORT` and dials the
+//! peers in one open, and `PORTS_FILE` reports the port it listens on. With a
+//! fixed `LISTEN_PORT` and `PEERS_FILE`, the port is reported as configured
+//! and bound by the session once the peers are read. With `LISTEN_PORT=0`
+//! and `PEERS_FILE` the session binds the kernel's port at start, holds it,
+//! and is reported; once the peers are read a second, listening-less session
+//! of the node dials them and carries every frame, because Zenoh 1.10.1 dials
+//! no peer after a session opens. A fixed `LISTEN_PORT` with `PEERS_FILE` and
+//! `LISTEN_PORT=0` with `ZENOH_MODE=client` still report and bind as at
+//! 15f96db. The port after a bind to 0 is read from the session's locators;
+//! in a namespace whose only address is loopback the session lists none, and
+//! the node then exits non-zero if it must report the port (`PORTS_FILE`),
+//! and runs otherwise.
 //!
 //! `ZENOH_ROUTER` names a router (`moirai-router`) that introduces the node
 //! to its peers; `PEERS` may then be empty. With `ZENOH_MODE=client` beside
@@ -85,10 +88,13 @@
 //!
 //! # Peer discovery
 //!
-//! Set `BOOTNODE_URL` to have the replica register with a bootnode session
-//! directory every `RECONCILE_SECS` and dial whatever the roster returns. When
-//! it is unset the replica behaves exactly as it always has: `PEERS` only,
-//! dialled once. `PEERS` keeps working when both are set, as a static override.
+//! Under TCP (`MOIRAI_TRANSPORT=tcp`), set `BOOTNODE_URL` to have the replica
+//! register with a bootnode session directory every `RECONCILE_SECS` and dial
+//! whatever the roster returns. When it is unset the replica behaves exactly
+//! as it always has: `PEERS` only, dialled once. `PEERS` keeps working when
+//! both are set, as a static override. Under Zenoh, the default, a node finds
+//! its peers without a bootnode and refuses `BOOTNODE_URL` at start, naming
+//! `MOIRAI_TRANSPORT=tcp`.
 //!
 //! - `BOOTNODE_URL`   — unset means no discovery at all
 //! - `SESSION_ID`     — session to join, default `default`
@@ -154,6 +160,28 @@
 //! descriptor's top-level `package` with everything but ASCII letters and
 //! digits dropped (`<hex>_simpleuml`), or the bare `<32 hex>` when nothing is
 //! left; the whole string is the model's identity.
+//!
+//! # Migration (SI.12)
+//!
+//! `POST /api/model/{id}/migrate` with `{"metamodel_id": <digest>}` copies the
+//! model into a new one under that descriptor, a revision of the model's own
+//! metamodel, through [`moirai_interp::migrate::migrate`]: the source is cut
+//! (read-only, frozen at the cut on every replica that delivers it) and the
+//! new model's id is answered under `model_id`. `GET /api/model/{id}/migration`
+//! answers `ModelLog::migration`. A cut, or a link target in the plan's
+//! own-event form `@<seq>.<step>`, posted on any op route is refused
+//! (`moirai_interp::migrate::adapter_refusal`): a migration writes them, and
+//! nothing else does.
+//!
+//! With `"strategy": "rebase"` (SI.14) the model is put under the revision in
+//! place instead, through [`moirai_interp::migrate::rebase`], and `drops`
+//! names what the revision removes: the answer names the model itself, the
+//! rebase travels on the model's own log carrying the revision's text, and
+//! every node, one that held no copy of the revision included, lists the
+//! model under the revision once it has delivered it and serves the revision
+//! on the model's metamodel route (`ModelLog::descriptor_generation` says
+//! when to look again). A rebase posted on an op route is refused as a cut
+//! is.
 //!
 //! # Conformance: there is no guard here
 //!
@@ -265,6 +293,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use moirai_interp::migrate::{adapter_refusal, migrate, rebase};
 use moirai_interp::network::transfer_header;
 use moirai_interp::{ModelLog, ModelOp};
 use moirai_network::HashMap;
@@ -274,9 +303,9 @@ use moirai_network::discovery::DiscoveryConfig;
 use moirai_network::generic::{LogReplica, Node, ServedDescriptor};
 use moirai_network::governance::key::{SEED_ENV, SEED_FILE_ENV};
 use moirai_network::governance::{GenesisCertificate, ReplicaKeypair, SharedPlane, SignedGovOp};
+use moirai_network::log_id::LogId;
 use moirai_network::transport::TransportError;
 use moirai_network::transport_config::{TransportConfig, TransportKind};
-use moirai_protocol::log_id::LogId;
 use moirai_semantics::{from_descriptor, metamodel_digest};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -369,7 +398,17 @@ fn descriptor_key(metamodel_id: &Value) -> Option<String> {
 /// and so re-describes it through [`describe_descriptor`] above — which
 /// recomputes the digest from the bytes, so a peer cannot make this node
 /// serve a descriptor under a digest it does not hash to.
+///
+/// The descriptor the log was opened with, which is what a key names: a
+/// rebase since (SI.14) is followed through [`descriptor_in_force`].
 fn adopt_descriptor(replica: &LogReplica<ModelLog>) -> Option<String> {
+    replica.state().opened_descriptor().map(str::to_string)
+}
+
+/// The descriptor a hosted model is under now, which a rebase changes
+/// (SI.14): what the node lists the model under and serves on its metamodel
+/// route.
+fn descriptor_in_force(replica: &LogReplica<ModelLog>) -> Option<String> {
     replica.state().descriptor().map(str::to_string)
 }
 
@@ -392,6 +431,40 @@ fn install_ops(model_id: &LogId, descriptor: &ServedDescriptor) -> Vec<ModelOp> 
         metamodel_id: descriptor.key.clone(),
         descriptor: descriptor.text.clone(),
     }]
+}
+
+/// The migration hook: the cut and the successor's operations, planned on
+/// this node's replica of the model; see [`moirai_interp::migrate`].
+fn migrate_model(
+    replica: &LogReplica<ModelLog>,
+    successor: &LogId,
+    descriptor: &ServedDescriptor,
+) -> Result<(ModelOp, Vec<ModelOp>), String> {
+    migrate(replica.state(), successor.as_str(), &descriptor.text)
+        .map(|migration| (migration.cut, migration.ops))
+        .map_err(|why| why.to_string())
+}
+
+/// The rebase of a hosted model onto `descriptor`, removing what `drops`
+/// names, planned against this node's replica of the model (SI.14); see
+/// [`moirai_interp::migrate::rebase`].
+fn rebase_model(
+    replica: &LogReplica<ModelLog>,
+    descriptor: &ServedDescriptor,
+    drops: &[String],
+) -> Result<ModelOp, String> {
+    rebase(replica.state(), &descriptor.text, drops).map_err(|why| why.to_string())
+}
+
+/// How many times the descriptor a hosted model is under has changed:
+/// [`ModelLog::descriptor_generation`].
+fn descriptor_generation(replica: &LogReplica<ModelLog>) -> u64 {
+    replica.state().descriptor_generation()
+}
+
+/// The migration status a hosted model reads: [`ModelLog::migration`].
+fn migration_status(replica: &LogReplica<ModelLog>) -> Value {
+    replica.state().migration()
 }
 
 /// This process's governance: the one plane every hosted log reads, and the
@@ -685,17 +758,6 @@ struct Peers {
     members: Vec<String>,
 }
 
-/// The log's bootstrap members, this node first. A governed log's only
-/// bootstrap member is this replica: every remote writer signs (note 28
-/// section 4.1). The peers stay addresses of the transport, on TCP and on
-/// Zenoh alike, and never become members of a governed log.
-fn bootstrap_members(mut members: Vec<String>, governed: bool) -> Vec<String> {
-    if governed {
-        members.truncate(1);
-    }
-    members
-}
-
 /// The members as the node constructors take them.
 fn member_refs(members: &[String]) -> Vec<&str> {
     members.iter().map(String::as_str).collect()
@@ -732,19 +794,20 @@ fn read_peers(replica_id: &str, peers_file: Option<&Path>) -> Peers {
     Peers { addresses, members }
 }
 
+/// The log's bootstrap members, this node first. A governed log's only
+/// bootstrap member is this replica: every remote writer signs (note 28
+/// section 4.1). The peers stay addresses of the transport, on TCP and on
+/// Zenoh alike, and never become members of a governed log.
+fn bootstrap_members(mut members: Vec<String>, governed: bool) -> Vec<String> {
+    if governed {
+        members.truncate(1);
+    }
+    members
+}
+
 /// What the transport set-up hands the rest of `main`.
 struct Started {
     node: Node<ModelLog>,
-    listen_port: u16,
-    http_listener: Option<TcpListener>,
-    http_port: Option<u16>,
-}
-
-/// What the Zenoh set-up hands `main`: the open session, the members the
-/// peers name (this node first), and the ports as for [`Started`].
-struct ZenohStarted {
-    transport: AnyTransport<ModelOp>,
-    members: Vec<String>,
     listen_port: u16,
     http_listener: Option<TcpListener>,
     http_port: Option<u16>,
@@ -765,6 +828,16 @@ fn zenoh_or_exit(
     })
 }
 
+/// What the Zenoh set-up hands `main`: the open session, the members the
+/// peers name (this node first), and the ports as for [`Started`].
+struct ZenohStarted {
+    transport: AnyTransport<ModelOp>,
+    members: Vec<String>,
+    listen_port: u16,
+    http_listener: Option<TcpListener>,
+    http_port: Option<u16>,
+}
+
 /// The Zenoh session, which binds the replication port itself, and the
 /// members its peers name; `main` builds the node on it.
 ///
@@ -774,11 +847,14 @@ fn zenoh_or_exit(
 /// - A fixed `LISTEN_PORT` with `PEERS_FILE`: the port is reported as
 ///   configured, nothing is bound on it, and the session binds it once the
 ///   peers are read.
-/// - `LISTEN_PORT=0` with `PEERS_FILE` (NW.02's test launcher): the port must
-///   be reported before the peers are known, and Zenoh 1.10.1 dials no peer
-///   after its session opens, so the kernel's choice is reserved, reported,
-///   released and bound again by the session. A port taken in between ends
-///   the process, naming it (a known limit of that protocol only).
+/// - `LISTEN_PORT=0` with `PEERS_FILE` (NW.02's test launcher): the session
+///   binds the kernel's port before the peers are known and keeps it, and
+///   that session is reported. Once the peers are read, a second,
+///   listening-less session of the node dials them and carries every frame,
+///   because Zenoh 1.10.1 dials no peer after a session opens (NW.30).
+/// - `ZENOH_MODE=client` listens on no port, so with `LISTEN_PORT=0` and
+///   `PEERS_FILE` the port is reserved with a listener, reported, and
+///   released, as before.
 fn start_zenoh(
     replica_id: &str,
     listen_port: u16,
@@ -787,10 +863,12 @@ fn start_zenoh(
     ports_file: Option<&Path>,
     peers_file: Option<&Path>,
 ) -> ZenohStarted {
+    let id = replica_id.to_string();
+    let client = TransportConfig::from_env().is_ok_and(|config| config.is_client());
     let (transport, members, listen_port, http_listener, http_port) = match peers_file {
         None => {
             let Peers { addresses, members } = read_peers(replica_id, None);
-            let opened = AnyTransport::from_env(replica_id.to_string(), listen_port, addresses);
+            let opened = AnyTransport::from_env(id.clone(), listen_port, addresses);
             let transport = zenoh_or_exit(replica_id, listen_port, opened);
             // A session on 0.0.0.0 lists no locator in a namespace whose only
             // address is loopback. Without `PORTS_FILE` nobody reads the port,
@@ -817,8 +895,43 @@ fn start_zenoh(
                 bind_http_early(replica_id, http_bind, http_port, ports_file);
             report_ports(ports_file, replica_id, listen_port, http_port);
             let Peers { addresses, members } = read_peers(replica_id, Some(path));
-            let opened = AnyTransport::from_env(replica_id.to_string(), listen_port, addresses);
+            let opened = AnyTransport::from_env(id.clone(), listen_port, addresses);
             let transport = zenoh_or_exit(replica_id, listen_port, opened);
+            (transport, members, listen_port, http_listener, http_port)
+        }
+        Some(path) if !client => {
+            // The session binds the kernel's port here and keeps it, so the
+            // port it reports is never released; a second, listening-less
+            // session dials the peers PEERS_FILE names, because Zenoh 1.10.1
+            // dials no peer after a session opens.
+            let opened = AnyTransport::from_env(id.clone(), listen_port, HashMap::default());
+            let mut transport = zenoh_or_exit(replica_id, listen_port, opened);
+            // A session on 0.0.0.0 lists no locator in a namespace whose only
+            // address is loopback. Without `PORTS_FILE` nobody reads the port,
+            // so the node runs; with it, the port it must report is unknown.
+            let listen_port = match transport.session_port() {
+                Some(port) => port,
+                None if ports_file.is_none() => listen_port,
+                None => {
+                    eprintln!(
+                        "[{replica_id}] the Zenoh session lists no locator, so the port the \
+                         kernel chose for LISTEN_PORT=0 is unknown and cannot be written to \
+                         PORTS_FILE; give a fixed LISTEN_PORT"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let (http_listener, http_port) =
+                bind_http_early(replica_id, http_bind, http_port, ports_file);
+            report_ports(ports_file, replica_id, listen_port, http_port);
+            let Peers { addresses, members } = read_peers(replica_id, Some(path));
+            if let Err(err) = transport.dial_peers(addresses) {
+                eprintln!(
+                    "[{replica_id}] cannot dial the peers named in PEERS_FILE `{}`: {err}",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
             (transport, members, listen_port, http_listener, http_port)
         }
         Some(path) => {
@@ -831,8 +944,7 @@ fn start_zenoh(
                 bind_http_early(replica_id, http_bind, http_port, ports_file);
             report_ports(ports_file, replica_id, listen_port, http_port);
             let Peers { addresses, members } = read_peers(replica_id, Some(path));
-            let opened =
-                AnyTransport::from_env_with_listener(replica_id.to_string(), listener, addresses);
+            let opened = AnyTransport::from_env_with_listener(id.clone(), listener, addresses);
             let transport = zenoh_or_exit(replica_id, listen_port, opened);
             (transport, members, listen_port, http_listener, http_port)
         }
@@ -875,6 +987,10 @@ fn history_stop_handler() -> std::io::Result<()> {
 
 fn main() {
     let replica_id = env::var("REPLICA_ID").unwrap_or_else(|_| "replica-a".to_string());
+    if let Err(error) = moirai_protocol::replica::validate_replica_id(&replica_id) {
+        eprintln!("Invalid REPLICA_ID: {error}");
+        std::process::exit(1);
+    }
     let governance = governance_from_env().unwrap_or_else(|why| {
         eprintln!("[{replica_id}] {why}");
         std::process::exit(1);
@@ -1095,6 +1211,11 @@ fn main() {
     // its first operation carries is served from the moment it lands. Needs
     // the upload hook above, because that is what re-derives the digest.
     node.enable_descriptor_adoption(adopt_descriptor);
+    // SI.12: copy-migration to a revised descriptor this node serves.
+    // A cut, or a link in the plan's own-event form, is refused from every
+    // adapter: only `POST /api/model/{id}/migrate` writes them.
+    node.enable_migration(migrate_model, migration_status, adapter_refusal);
+    node.enable_rebase(rebase_model, descriptor_generation, descriptor_in_force);
     // No `enable_op_guard`: `ModelLog::is_enabled` is the structural check.
     // See the header.
 

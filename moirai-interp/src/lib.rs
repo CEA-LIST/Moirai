@@ -25,10 +25,14 @@ pub mod leaf;
 pub mod log;
 #[cfg(feature = "test_utils")]
 pub mod matrix;
+pub mod migrate;
 #[cfg(feature = "network")]
 pub mod network;
 pub mod node;
 pub mod op;
+pub(crate) mod rebase;
+pub mod refs;
+pub mod simple_counter;
 #[cfg(feature = "test_utils")]
 pub mod testing;
 
@@ -36,3 +40,4 @@ pub use leaf::{LeafLog, LeafMismatch, LeafOp, Scalar};
 pub use log::{ModelHeader, ModelLog};
 pub use node::{MapNode, Node, ObjectNode, OptNode, Refusal, SeqNode, SlotNode};
 pub use op::{InstanceOp, MapOp, ModelOp, OptOp, SeqOp};
+pub use refs::RefNode;

@@ -34,7 +34,7 @@ mod writer {
     use moirai_network::governance::{
         GenesisCertificate, ReplicaKeypair, SharedPlane, SignedGovOp,
     };
-    use moirai_protocol::log_id::LogId;
+    use moirai_network::log_id::LogId;
 
     fn bail(why: impl Display) -> ! {
         eprintln!("[nw20 writer] {why}");

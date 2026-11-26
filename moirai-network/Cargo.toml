@@ -35,12 +35,11 @@ moirai-protocol = { path = "../moirai-protocol", features = ["serde"] }
 moirai-governance = { path = "../moirai-governance", default-features = false }
 rustc-hash = "2.1.1"
 serde = { version = "1.0", features = ["derive"] }
-# `unbounded_depth` for one call, the op ingest. An interpreted `ModelOp`
-# carries its whole path from the model root, so an operation on an element at
-# containment depth 24 — which a real SysML v2 model reaches — nests past
-# `serde_json`'s default recursion limit of 128 and is answered `400 Invalid op
-# JSON`. `Api::submit` lifts the limit for that one body and for nothing else.
-serde_json = { version = "1.0.133", features = ["unbounded_depth"] }
+# Node boundaries use json_decode's own depth limit instead of serde's 128.
+# Raw operations retain their original JSON for per-operation HTTP admission.
+serde_json = { version = "1.0.133", features = ["unbounded_depth", "raw_value"] }
+# Already locked through pest; reserve stack space for bounded typed decodes.
+stacker = "0.1.25"
 tiny_http = "0.12"
 # The state transfer's `log` field is compressed, and only that field: the relay
 # copies `msg` through as a `RawValue` without parsing it (`routing.rs`), so
@@ -61,9 +60,9 @@ sha2 = "0.10"
 # `moirai-governance`'s crypto build; named here because the lite build needs
 # fresh nonces too, and a nonce seeded from a clock is not one.
 getrandom = "0.3"
-# DT.16, the verifier's signature step (`version::verify`): an attestation is
-# checked with `VerifyingKey::verify_strict` (note 27 section 6), which refuses
-# a small-order key, a small-order R and a non-canonical S. Already in the
+# Declared at DT.164a P5a so the `crypto` feature line matches 388715b; first
+# used from P5c by DT.16's verifier (`version::verify`, `VerifyingKey::verify_strict`,
+# note 27 section 6). Already in the
 # tree at this version through `moirai-governance`'s crypto build, and on
 # only with this crate's `crypto` feature, so the lite build stays free of
 # curve crates.
@@ -130,9 +129,8 @@ serde_json = "1.0.133"
 sha2 = "0.10"
 testcontainers = { version = "0.27", features = ["blocking"] }
 tokio = { version = "1", features = ["rt"] }
-# DT.12b's node-boundary oracle (`tests/dt12b_node_boundary.rs`): a real
-# governance plane, with its signed build, behind a log that receives frames as
-# this crate's transports write and read them. Named again here, with its
-# default (signed) features, because the oracles hold the signed build whatever
-# features the library is built with; the library's own dependency is above.
+# DT.164a5a oracle (388715b's dev-dependency): a real governance plane, signed
+# build, behind the ported network tests; and the protocol's test accessors
+# (port design section 2.1, S4: model-store's protocol has no default features).
 moirai-governance = { path = "../moirai-governance" }
+moirai-protocol = { path = "../moirai-protocol", features = ["serde", "test_utils"] }

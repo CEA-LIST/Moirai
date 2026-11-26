@@ -2,10 +2,10 @@
 //! today's TCP transport (vault `spec/items/NW.15.md`). Green at d996427 and
 //! after: TCP stays the default and speaks the same wire.
 //!
-//! NW.20 ruling R-2 (vault `spec/items/NW.20.md`, section 4): Zenoh is the
-//! default from NW.20, so this test names `MOIRAI_TRANSPORT=tcp` and keeps
+//! NW.19 ruling R-2 (vault `spec/items/NW.19.md`, section 4): Zenoh is the
+//! default from NW.19, so this test names `MOIRAI_TRANSPORT=tcp` and keeps
 //! NW.15's wire claim for an explicit TCP choice; the unset case is
-//! `nw20_default_node_l2`'s. The test's name is kept so its history reads on.
+//! `nw19_default_zenoh`'s. The test's name is kept so its history reads on.
 //!
 //! A node built by `Node::with_listener_and_log_id` on a listener bound to
 //! `127.0.0.1:0` is sent a `Hello` as one line of JSON over a plain TCP
@@ -19,6 +19,9 @@
 //! nice -n 10 cargo test -j 2 -p moirai-network --test nw15_default_tcp
 //! ```
 
+#[path = "ec03c/side.rs"]
+mod side;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -27,9 +30,9 @@ use std::time::Duration;
 use moirai_crdt::set::aw_set::AWSet;
 use moirai_network::generic::Node;
 use moirai_network::HashMap;
-use moirai_protocol::log_id::LogId;
 use moirai_protocol::state::po_log::VecLog;
 use serde_json::{json, Value};
+use side::LogId;
 
 #[test]
 fn with_moirai_transport_unset_a_node_speaks_newline_json_over_tcp() {

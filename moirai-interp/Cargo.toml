@@ -12,14 +12,6 @@ description = "One log that merges any metamodel a MetamodelSemantics table can 
 moirai-protocol = { path = "../moirai-protocol" }
 moirai-crdt = { path = "../moirai-crdt" }
 moirai-semantics = { path = "../moirai-semantics" }
-# Off by default, and behind the `network` feature: the crate is a log and a
-# table, and every test of it runs without a socket. The dependency exists so
-# `QueryableLog` — the trait `GET /api/state` is served through, which lives in
-# `moirai-network` — can be implemented for `ModelLog`, which the orphan rule
-# says has to happen in one of the two crates. It happens here, and it is the
-# only direction that does not make the network layer know what a model is:
-# `moirai-network` depends on `moirai-crdt` and `moirai-protocol` and on
-# nothing else in the workspace, so there is no cycle.
 moirai-network = { path = "../moirai-network", optional = true }
 # `model_node` reads a replica's seed file into a buffer that is wiped when it
 # is dropped (DT.53). Already in the lockfile through `ed25519-dalek`; on with
@@ -37,11 +29,6 @@ deepsize = { git = "https://github.com/leo-olivier/deepsize.git", optional = tru
 
 [dev-dependencies]
 rand_chacha = { version = "0.10.0" }
-# The end-to-end scenarios `ip18` and `ip19` drive three `model_node`
-# processes over HTTP, which is the only thing in this crate that speaks to a
-# socket. `blocking` for the same reason `moirai-network` picked it: the
-# harness is a sequence of request/poll steps and the workspace is
-# synchronous.
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "blocking",
@@ -58,15 +45,64 @@ base64 = "0.22"
 # `moirai-network`'s, so the lock gains no package.
 zenoh = { version = "=1.10.1", default-features = false, features = ["transport_tcp", "unstable"] }
 
-# The interpreted node: one binary that hosts a model of any metamodel it
-# holds a descriptor for. Needs the network layer, so it is built only when
-# the feature that brings it in is on.
 [[example]]
 name = "model_node"
 required-features = ["network"]
 
 [[example]]
 name = "audit_replay"
+required-features = ["network"]
+
+[[test]]
+name = "si12_fixtures"
+required-features = ["network"]
+
+[[test]]
+name = "si12_copy_migration"
+required-features = ["network"]
+
+[[test]]
+name = "si12_copy_migration_l3"
+required-features = ["network"]
+
+[[test]]
+name = "si12_scale_l3"
+required-features = ["network"]
+
+[[test]]
+name = "si13_concurrent_migrations"
+required-features = ["network"]
+
+[[test]]
+name = "si13_migration_l3"
+required-features = ["network"]
+
+[[test]]
+name = "si13_copy_in_progress"
+required-features = ["network"]
+
+[[test]]
+name = "si13_scale_l3"
+required-features = ["network"]
+
+[[test]]
+name = "si14_fixtures"
+required-features = ["network"]
+
+[[test]]
+name = "si14_rebase"
+required-features = ["network"]
+
+[[test]]
+name = "si14_rebase_l3"
+required-features = ["network"]
+
+[[test]]
+name = "si16_rebased_joiner"
+required-features = ["network"]
+
+[[test]]
+name = "si16_rebased_joiner_l3"
 required-features = ["network"]
 
 # DT.15's oracle: dt-xavier's writer runs inside a container of the governed
@@ -108,9 +144,5 @@ serde = ["moirai-protocol/serde", "moirai-crdt/serde"]
 # not compile.
 sink = ["moirai-protocol/sink", "moirai-crdt/sink"]
 fuzz = ["dep:moirai-fuzz", "dep:rand", "test_utils", "moirai-semantics/deepsize"]
-# `QueryableLog for ModelLog` and the `model_node` example. Off by default so
-# the crate stays a log and a table for every test that does not need a
-# socket; `serde` because a log that cannot be serialized cannot be
-# transferred, and a node that cannot transfer cannot be joined.
 network = ["dep:moirai-network", "dep:zeroize", "serde"]
 test_utils = ["dep:deepsize", "moirai-protocol/test_utils", "moirai-crdt/test_utils"]

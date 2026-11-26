@@ -38,7 +38,6 @@ use moirai_protocol::{
         hash::Hash,
         signature::{Attestation, Authorship, EventAuthenticator, EventSignature},
     },
-    log_id::LogId,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -195,7 +194,7 @@ pub fn fields_of<O: Serialize>(event: &Event<O>) -> Fields {
         .id()
         .resolver()
         .resolve(event.id().idx())
-        .map(ToOwned::to_owned)
+        .map(|id| id.to_string())
         .unwrap_or_else(|| harness_error("encoder", "an event whose origin does not resolve"));
     let op = serde_json::to_vec(event.op())
         .unwrap_or_else(|e| harness_error("encoder", format!("an operation encodes: {e}")));
@@ -291,7 +290,7 @@ pub fn envelope_json(signature: &EventSignature) -> serde_json::Value {
 /// What the implementation's verifier establishes about `message`'s event as
 /// an operation of `log`: the receiver's own computation, asked directly.
 pub fn attest_as(log: &LogId, message: &EventMessage<Reg>) -> Attestation {
-    EventAuthenticator::<Reg>::attest_for(&ModelSigner::verifier(), log, message.event())
+    EventAuthenticator::<Reg>::attest_for(&ModelSigner::verifier(), log.as_str(), message.event())
 }
 
 pub fn authorship_as(log: &LogId, message: &EventMessage<Reg>) -> Authorship {

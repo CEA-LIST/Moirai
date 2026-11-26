@@ -17,6 +17,7 @@ use moirai_protocol::{
     clock::version_vector::Version,
     event::{Event, id::EventId, lamport::Lamport},
     governance::{gref::Gref, hash::Hash},
+    replica::ReplicaId,
     state::{effect_context::EffectContext, log::IsLog},
 };
 use serde::{Deserialize, Serialize};
@@ -382,18 +383,20 @@ fn replay(
     let semantics = moirai_semantics::from_descriptor(&descriptor).map_err(|_| ())?;
     let mut interner = Interner::new();
     for pre in preimages {
-        interner.intern(&pre.origin);
+        interner.intern(&ReplicaId::from(pre.origin.as_str()));
         for id in pre.version.keys() {
-            interner.intern(id);
+            interner.intern(&ReplicaId::from(id.as_str()));
         }
     }
     let mut log = ModelLog::default();
     for pre in preimages {
-        let origin = interner.get(&pre.origin).ok_or(())?;
+        let origin = interner
+            .get(&ReplicaId::from(pre.origin.as_str()))
+            .ok_or(())?;
         let mut version = Version::new(origin, interner.resolver().clone());
         for (id, n) in &pre.version {
             version.set_by_idx(
-                interner.get(id).ok_or(())?,
+                interner.get(&ReplicaId::from(id.as_str())).ok_or(())?,
                 usize::try_from(*n).map_err(|_| ())?,
             );
         }

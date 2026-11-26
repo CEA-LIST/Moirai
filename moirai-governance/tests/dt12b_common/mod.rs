@@ -37,7 +37,6 @@ use moirai_protocol::{
         hash::Hash,
         signature::{Authorship, EventAuthenticator},
     },
-    log_id::LogId,
     replica::IsReplica,
 };
 
@@ -331,7 +330,7 @@ pub fn role_of(node: &Node, phrase: &str) -> Option<Role> {
 /// of the log `log_id`: the same entry point the governed `Tcsb` uses.
 pub fn attest_at(log_id: &LogId, message: &EventMessage<Reg>) -> (Authorship, Option<Hash>) {
     let attestation =
-        EventAuthenticator::<Reg>::attest_for(&ModelSigner::verifier(), log_id, message.event());
+        EventAuthenticator::<Reg>::attest_for(&ModelSigner::verifier(), log_id.as_str(), message.event());
     (attestation.authorship, attestation.digest)
 }
 
@@ -348,7 +347,7 @@ pub fn name_at(ctx: &str, log_id: &LogId, message: &EventMessage<Reg>) -> Hash {
 /// message; no bootstrap exemption (every governed log's bootstrap set is its
 /// own id, and the frames asked about are never the node's own).
 pub fn ask(node: &Node, label: &str, message: &EventMessage<Reg>) -> Verdict {
-    let log_id = node.r(label).log_id().clone();
+    let log_id = node.log_id(label).clone();
     let event = message.event();
     let (authorship, digest) = attest_at(&log_id, message);
     let request = AdmissionRequest::new(event.id(), event.gref(), event.predecessors())
@@ -488,7 +487,7 @@ pub fn forge(
     } else {
         None
     });
-    EventMessage::new(forged, message.resolver().clone(), message.log_id().clone())
+    EventMessage::new(forged, message.resolver().clone())
 }
 
 /// Make jo ready to issue in `label` the way the readiness contract allows: a
@@ -547,8 +546,8 @@ pub fn origin_values(node: &Node, label: &str, phrase: &str) -> Vec<i64> {
 pub fn relay_replica() -> R {
     let id = pid(RELAY);
     let mut replica =
-        <R as IsReplica<Rec>>::bootstrap_with_log_id(id.clone(), &[id.as_str()], f1());
-    replica.set_authenticator(Box::new(ModelSigner::new(key(RELAY))));
+        R::bootstrap_with_log_id(id.clone(), &[id.as_str()], f1());
+    replica.set_authenticator(Box::new(ModelSigner::new(key(RELAY))), f1().as_str());
     replica
 }
 
@@ -703,7 +702,7 @@ pub fn door_world(door: Door) -> DoorWorld {
                 .batch()
                 .events()
                 .iter()
-                .any(|e| e.id().origin_id() == pid(XAVIER))
+                .any(|e| e.id().origin_id().as_ref() == pid(XAVIER))
             {
                 harness_error(&ctx, "the relay's answer must carry dt-xavier's writes");
             }
@@ -713,7 +712,7 @@ pub fn door_world(door: Door) -> DoorWorld {
             let since = wire(&xavier.r(C1_LOG).since());
             let _ = bob.r_mut(C1_LOG).pull(since);
             let b = bob.must_write(C1_LOG, 290, &mut ledger);
-            if b.resolver().get(&pid(XAVIER)).is_none() {
+            if b.resolver().get(&moirai_protocol::replica::ReplicaId::from(pid(XAVIER))).is_none() {
                 harness_error(&ctx, "dt-bob's frame must name dt-xavier in its resolver");
             }
             deliver(&mut alice, C1_LOG, &b);

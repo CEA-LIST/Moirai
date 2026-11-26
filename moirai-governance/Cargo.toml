@@ -83,9 +83,16 @@ base64 = "0.22"
 default = ["crypto"]
 crypto = ["dep:ed25519-dalek", "dep:curve25519-dalek", "dep:getrandom", "dep:zeroize"]
 
-# The bootstrap tool mints in the mode it is built in: signed operations under
-# the default `crypto` feature, unsigned lite ones under
-# `--no-default-features` — one command either way, because the two arms' hash
-# spaces never meet and a rig must be able to mint for whichever build its
-# replicas run. (This block used to pin `required-features = ["crypto"]`, from
-# when minting an admission was necessarily signing.)
+# The tests read the replica's inherent test accessors (inbox, outbox, matrix
+# clock), which model-store's protocol crate keeps behind `test_utils`
+# (DT.164a3; design section 2.1, S4).
+[dev-dependencies]
+moirai-protocol = { path = "../moirai-protocol", features = ["serde", "test_utils"] }
+
+# DT.164a4's differential runs only through tests/dt164/a4/run.sh (--test
+# dt164_trace); test = false keeps it out of --tests, so DT.164a3's registered
+# test names are unchanged.
+[[test]]
+name = "dt164_trace"
+path = "tests/dt164_trace.rs"
+test = false

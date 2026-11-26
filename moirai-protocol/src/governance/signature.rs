@@ -26,7 +26,7 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 #[cfg(feature = "test_utils")]
 use deepsize::DeepSizeOf;
 
-use crate::{event::Event, log_id::LogId};
+use crate::event::Event;
 
 /// Length in bytes of the public key an [`EventSignature`] names its author by.
 pub const AUTHOR_LEN: usize = 32;
@@ -188,7 +188,7 @@ pub struct Attestation {
 pub trait EventAuthenticator<O>: Debug + Send + Sync {
     /// Retain the signing bytes for a delivery observer, before translation.
     /// Opt-in: ordinary authenticators allocate no capture data.
-    fn capture_preimage_for(&self, _log_id: &LogId, _event: &Event<O>) -> Option<Vec<u8>> {
+    fn capture_preimage_for(&self, _log: &str, _event: &Event<O>) -> Option<Vec<u8>> {
         None
     }
 
@@ -273,42 +273,38 @@ pub trait EventAuthenticator<O>: Debug + Send + Sync {
         events.iter().map(|event| self.attest(event)).collect()
     }
 
-    /// Sign `event` as an operation of the log `log_id`: the destination-bound
+    /// Sign `event` as an operation of the log `log`: the destination-bound
     /// preimage of note 28 section 2.2 (`moirai/model/v2\0`, field 2 the whole
     /// log id text).
     ///
-    /// The entry point a governed `Tcsb` signs through, with its own log id
+    /// The entry point a governed `Tcsb` signs through, with its own log
     /// and never one a caller or a frame supplies, so that an operation
     /// re-addressed to a sibling log does not verify there. The log-id-less
     /// methods above keep their bytes for the callers that predate the
     /// binding; no replica calls them. `None` by default: an authenticator
     /// that does not implement the binding signs nothing.
-    fn sign_for(&self, _log_id: &LogId, _event: &Event<O>) -> Option<EventSignature> {
+    fn sign_for(&self, _log: &str, _event: &Event<O>) -> Option<EventSignature> {
         None
     }
 
-    /// The name of `event` as an operation of the log `log_id`: a hash of the
+    /// The name of `event` as an operation of the log `log`: a hash of the
     /// destination-bound preimage. `None` by default.
-    fn digest_for(
-        &self,
-        _log_id: &LogId,
-        _event: &Event<O>,
-    ) -> Option<crate::governance::hash::Hash> {
+    fn digest_for(&self, _log: &str, _event: &Event<O>) -> Option<crate::governance::hash::Hash> {
         None
     }
 
-    /// Both answers about `event` as an operation of the log `log_id`, which
+    /// Both answers about `event` as an operation of the log `log`, which
     /// is the receiving `Tcsb`'s own. [`Attestation::default`] by default:
     /// unproven and unnamed.
-    fn attest_for(&self, _log_id: &LogId, _event: &Event<O>) -> Attestation {
+    fn attest_for(&self, _log: &str, _event: &Event<O>) -> Attestation {
         Attestation::default()
     }
 
     /// [`EventAuthenticator::attest_for`] over a frame, in frame order.
-    fn attest_batch_for(&self, log_id: &LogId, events: &[Event<O>]) -> Vec<Attestation> {
+    fn attest_batch_for(&self, log: &str, events: &[Event<O>]) -> Vec<Attestation> {
         events
             .iter()
-            .map(|event| self.attest_for(log_id, event))
+            .map(|event| self.attest_for(log, event))
             .collect()
     }
 }
@@ -422,68 +418,4 @@ mod serde_impl {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn signature() -> EventSignature {
-        EventSignature::from_parts([0x11; AUTHOR_LEN], [0x22; EVENT_SIGNATURE_LEN])
-    }
-
-    #[test]
-    fn the_default_authorship_is_the_one_that_refuses() {
-        // A path that forgets to authenticate must present the weakest claim,
-        // not the strongest: the failure is then a refusal a test can see.
-        assert_eq!(Authorship::default(), Authorship::Unproven);
-        assert!(!Authorship::default().is_proven());
-        assert!(!Authorship::default().is_refuted());
-        assert!(Authorship::Proven.is_proven());
-        assert!(Authorship::Refuted.is_refuted());
-    }
-
-    #[test]
-    fn debug_prints_a_prefix_of_each_half_and_not_the_whole() {
-        let printed = format!("{:?}", signature());
-        assert!(printed.contains("11111111"), "{printed}");
-        assert!(printed.contains("22222222"), "{printed}");
-        assert!(
-            printed.len() < 64,
-            "a signature per outbox entry has to stay readable: {printed}"
-        );
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn a_signature_costs_130_json_bytes_and_survives_the_round_trip() {
-        let json = serde_json::to_string(&signature()).expect("a signature serializes");
-        // 128 base64 characters plus two quotes. Asserted rather than described,
-        // because this is the per-operation wire cost model signing adds and the
-        // evaluation reports it.
-        assert_eq!(json.len(), 130, "{json}");
-        let back: EventSignature = serde_json::from_str(&json).expect("it deserializes");
-        assert_eq!(back, signature());
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn a_signature_of_the_wrong_width_is_refused_rather_than_padded() {
-        let short = serde_json::to_string("AAAA").expect("a string serializes");
-        assert!(serde_json::from_str::<EventSignature>(&short).is_err());
-        let garbage = serde_json::to_string("not base64 at all!!").expect("a string serializes");
-        assert!(serde_json::from_str::<EventSignature>(&garbage).is_err());
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn a_signature_survives_the_two_encodings_a_borrowed_str_cannot_accept() {
-        let json = serde_json::to_string(&signature()).expect("a signature serializes");
-        let from_reader: EventSignature =
-            serde_json::from_reader(json.as_bytes()).expect("a reader carries a signature");
-        assert_eq!(from_reader, signature());
-
-        let escaped = json.replacen('I', "\\u0049", 1);
-        assert_ne!(escaped, json, "the fixture has to contain the character");
-        let from_escape: EventSignature =
-            serde_json::from_str(&escaped).expect("an escaped encoding carries a signature");
-        assert_eq!(from_escape, signature());
-    }
-}
+mod tests;

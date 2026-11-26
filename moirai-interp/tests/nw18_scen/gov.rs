@@ -143,7 +143,7 @@ fn install_op() -> ModelOp {
 pub fn run_zed0_from_env() -> ! {
     use moirai_interp::ModelLog;
     use moirai_network::generic::Node as GNode;
-    use moirai_protocol::log_id::LogId;
+    use moirai_network::log_id::LogId;
     use std::net::TcpListener;
     let bail = |why: String| -> ! {
         eprintln!("[nw18 zed0] {why}");

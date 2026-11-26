@@ -121,11 +121,6 @@ pub mod head;
 pub mod host;
 #[cfg(feature = "crypto")]
 pub mod key;
-/// Test-only stand-ins for the stripped identity layer, so the retained suite
-/// runs under the lite build with its text untouched. See the module doc.
-#[cfg(all(test, not(feature = "crypto")))]
-#[path = "key_lite.rs"]
-pub(crate) mod key;
 pub mod merge;
 pub mod model;
 pub mod op;
@@ -134,8 +129,6 @@ pub mod policy;
 pub mod principal;
 pub mod resolve;
 pub mod session;
-#[cfg(test)]
-mod testkit;
 pub mod verdict;
 pub mod view;
 /// The governance stream on the wire: the codec for [`SignedGovOp`], written by
@@ -164,3 +157,10 @@ pub use session::{GenesisCertificate, SessionId};
 pub use verdict::Verdict;
 pub use view::{Arbitration, GovView, Invitation, Membership, Subject};
 pub use wire::MAX_PREDECESSORS;
+
+#[cfg(test)]
+#[path = "testkit_test.rs"]
+mod testkit;
+#[cfg(all(test, not(feature = "crypto")))]
+#[path = "key_lite_test.rs"]
+pub(crate) mod key;

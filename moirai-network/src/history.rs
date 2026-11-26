@@ -14,11 +14,12 @@ use moirai_protocol::{
     event::Event,
     governance::hash::Hash,
     governance::signature::{Attestation, Authorship, EventAuthenticator, EventSignature},
-    log_id::LogId,
     replica::DeliveryObserver,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+use crate::log_id::LogId;
 
 const RECORD: &[u8] = b"cea-crdt/detune-history-record\n";
 const CHAIN: &[u8] = b"cea-crdt/detune-history-chain\n";
@@ -306,19 +307,16 @@ impl HistoryWriter {
 
 /// Destination-bound v2 preimage. Each version uses ITS OWN resolver: after
 /// internalization the event's columns are in local, rather than wire, order.
-pub(crate) fn model_preimage<O: Serialize>(
-    log_id: &LogId,
-    event: &Event<O>,
-) -> io::Result<Vec<u8>> {
+pub(crate) fn model_preimage<O: Serialize>(log_id: &str, event: &Event<O>) -> io::Result<Vec<u8>> {
     let mut out = b"moirai/model/v2\0".to_vec();
     out.push(1);
-    bytes(&mut out, log_id.as_str().as_bytes())?;
+    bytes(&mut out, log_id.as_bytes())?;
     let origin = event
         .id()
         .resolver()
         .resolve(event.id().idx())
         .ok_or_else(|| invalid("unresolved origin"))?;
-    bytes(&mut out, origin.as_bytes())?;
+    bytes(&mut out, origin.0.as_bytes())?;
     out.extend_from_slice(&(event.id().seq() as u64).to_be_bytes());
     out.extend_from_slice(&(event.lamport().val() as u64).to_be_bytes());
     let version = event.version();
@@ -333,7 +331,7 @@ pub(crate) fn model_preimage<O: Serialize>(
     entries.sort_unstable();
     count(&mut out, entries.len())?;
     for (id, n) in entries {
-        bytes(&mut out, id.as_bytes())?;
+        bytes(&mut out, id.0.as_bytes())?;
         out.extend_from_slice(&(n as u64).to_be_bytes());
     }
     hashes(
@@ -377,19 +375,19 @@ impl<O: Serialize> EventAuthenticator<O> for CapturingSigner {
     fn attest_batch(&self, e: &[Event<O>]) -> Vec<Attestation> {
         self.0.attest_batch(e)
     }
-    fn sign_for(&self, id: &LogId, e: &Event<O>) -> Option<EventSignature> {
+    fn sign_for(&self, id: &str, e: &Event<O>) -> Option<EventSignature> {
         self.0.sign_for(id, e)
     }
-    fn digest_for(&self, id: &LogId, e: &Event<O>) -> Option<Hash> {
+    fn digest_for(&self, id: &str, e: &Event<O>) -> Option<Hash> {
         self.0.digest_for(id, e)
     }
-    fn attest_for(&self, id: &LogId, e: &Event<O>) -> Attestation {
+    fn attest_for(&self, id: &str, e: &Event<O>) -> Attestation {
         self.0.attest_for(id, e)
     }
-    fn attest_batch_for(&self, id: &LogId, e: &[Event<O>]) -> Vec<Attestation> {
+    fn attest_batch_for(&self, id: &str, e: &[Event<O>]) -> Vec<Attestation> {
         self.0.attest_batch_for(id, e)
     }
-    fn capture_preimage_for(&self, id: &LogId, e: &Event<O>) -> Option<Vec<u8>> {
+    fn capture_preimage_for(&self, id: &str, e: &Event<O>) -> Option<Vec<u8>> {
         model_preimage(id, e).ok()
     }
 }
@@ -430,7 +428,7 @@ impl<O: Serialize> DeliveryObserver<O> for CaptureObserver {
             preimage: preimage.to_vec(),
             receiver_heads: heads.heads().iter().map(|h| *h.as_bytes()).collect(),
         };
-        let at_deliver = model_preimage(&self.log_id, event).unwrap_or_default();
+        let at_deliver = model_preimage(self.log_id.as_str(), event).unwrap_or_default();
         if let Err(error) = writer.capture(entry, &at_deliver) {
             eprintln!("history {}: capture failed: {error}", self.log_id);
         }

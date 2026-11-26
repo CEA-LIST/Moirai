@@ -17,7 +17,8 @@
 use std::cell::RefCell;
 
 use deepsize::{Context, DeepSizeOf};
-use moirai_fuzz::op_generator::CommandGenerator;
+use moirai_fuzz::generator::command_generator::CommandGenerator;
+use moirai_fuzz::observers::footprint::{FootprintNode, LogFootprint};
 use moirai_semantics::{
     ClassSlot, FeatureSlot, LeafRule, MetamodelSemantics, TieBreak, metamodel_digest,
 };
@@ -30,6 +31,7 @@ use crate::node::{
     visible,
 };
 use crate::op::{InstanceOp, MapOp, ModelOp, OptOp, SeqOp};
+use crate::refs::RefNode;
 
 thread_local! {
     static DESCRIPTOR: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
@@ -96,6 +98,11 @@ fn site_op(
 ) -> InstanceOp {
     match site {
         Site::Leaf(leaf) => InstanceOp::Leaf(leaf_op(sem, leaf_of(node), leaf, rng)),
+        // An identity reference takes a link of any identity: one nobody
+        // serves is held and never read.
+        Site::Refs { .. } => InstanceOp::Leaf(LeafOp::Link(
+            WORDS[rng.random_range(0..WORDS.len())].to_string(),
+        )),
         Site::Object(target) => {
             let slot = match node {
                 Some(Node::Slot(slot)) => Some(slot),
@@ -404,6 +411,15 @@ fn literal(sem: &MetamodelSemantics, class: ClassSlot, rng: &mut impl Rng) -> Sc
 /// An object's fields and a map's entries are charged on one basis: each
 /// entry its inline size, `size_of::<(K, V)>()`, plus what its key and its
 /// value hold (see [`entries`]).
+/// The log's footprint for `moirai-fuzz`'s log-size samples: one node, sized
+/// by the same walk as [`DeepSizeOf`] below, so a log-size sample and a
+/// replica-size sample count the model the same way.
+impl LogFootprint for ModelLog {
+    fn footprint(&self) -> FootprintNode {
+        FootprintNode::leaf(self)
+    }
+}
+
 impl DeepSizeOf for ModelLog {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
         let header = self.header().map_or(0, |header| {
@@ -453,6 +469,28 @@ impl DeepSizeOf for ModelOp {
                     + descriptor.deep_size_of_children(context)
             }
             ModelOp::Instance(op) => op.deep_size_of_children(context),
+            // The documents as their serialized length: `serde_json::Value`
+            // has no `DeepSizeOf`, and a cut is written once per model.
+            ModelOp::Cut {
+                migrated_to,
+                identified,
+                plain,
+            } => {
+                migrated_to.deep_size_of_children(context)
+                    + identified.to_string().len()
+                    + plain.to_string().len()
+            }
+            ModelOp::Rebase {
+                metamodel_id,
+                descriptor,
+                drops,
+                hidden,
+            } => {
+                metamodel_id.deep_size_of_children(context)
+                    + descriptor.deep_size_of_children(context)
+                    + drops.deep_size_of_children(context)
+                    + hidden.deep_size_of_children(context)
+            }
         }
     }
 }
@@ -487,6 +525,7 @@ impl DeepSizeOf for LeafOp {
             | LeafOp::Write(value)
             | LeafOp::Add(value)
             | LeafOp::Remove(value) => value.deep_size_of_children(context),
+            LeafOp::Link(target) | LeafOp::Unlink(target) => target.deep_size_of_children(context),
             LeafOp::InsertChar { .. }
             | LeafOp::DeleteChar { .. }
             | LeafOp::DeleteRange { .. }
@@ -507,6 +546,7 @@ impl DeepSizeOf for Node {
             Node::Opt(opt) => opt.deep_size_of_children(context),
             Node::Map(map) => map.deep_size_of_children(context),
             Node::Leaf(leaf) => leaf.deep_size_of_children(context),
+            Node::Refs(refs) => refs.deep_size_of_children(context),
         }
     }
 }
@@ -532,7 +572,9 @@ impl DeepSizeOf for ObjectNode {
 
 impl DeepSizeOf for SeqNode {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
-        self.positions.deep_size_of_children(context) + self.children.deep_size_of_children(context)
+        self.positions.deep_size_of_children(context)
+            + self.children.deep_size_of_children(context)
+            + self.hidden.deep_size_of_children(context)
     }
 }
 
@@ -545,6 +587,18 @@ impl DeepSizeOf for OptNode {
 impl DeepSizeOf for MapNode {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
         entries(&self.children, context)
+    }
+}
+
+impl DeepSizeOf for RefNode {
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        self.links
+            .iter()
+            .map(|link| {
+                link.target.deep_size_of_children(context) + link.id.deep_size_of_children(context)
+            })
+            .sum::<usize>()
+            + self.links.capacity() * std::mem::size_of::<crate::refs::Link>()
     }
 }
 

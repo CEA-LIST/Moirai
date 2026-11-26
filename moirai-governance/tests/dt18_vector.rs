@@ -30,14 +30,13 @@ use moirai_protocol::broadcast::tcsb::Tcsb;
 use moirai_protocol::{
     broadcast::internalizer::Interner,
     clock::version_vector::Version,
-    crdt::replicated_data_type::{ReplicatedDataType, UsesUnstableService},
+    crdt::replicated_data_type::CausalCompaction,
     event::{Event, id::EventId, lamport::Lamport},
     governance::{
         gref::Gref,
         hash::Hash,
         signature::{Authorship, EventAuthenticator, EventSignature},
     },
-    log_id::LogId,
     replica::{IsReplica, Replica},
     state::{po_log::VecLog, unstable_state::IsUnstableCore},
 };
@@ -97,12 +96,9 @@ const V1_SIGNATURE: &str = concat!(
 #[serde(transparent)]
 struct Raw(serde_json::Value);
 
-impl ReplicatedDataType for Raw {
-    type StableState = Vec<Raw>;
-    type Rejection = Infallible;
-}
+crate::kept_data_type!(Raw);
 
-impl<U> UsesUnstableService<U> for Raw where U: IsUnstableCore<Self> {}
+impl<U> CausalCompaction<U> for Raw where U: IsUnstableCore<Self> {}
 
 fn op() -> Raw {
     let value: serde_json::Value = serde_json::from_str(OP_BYTES)
@@ -128,7 +124,7 @@ fn log() -> LogId {
 fn vector_event() -> Event<Raw> {
     let origin = key(PHRASE).public().display_id();
     let mut interner = Interner::new();
-    let (idx, _) = interner.intern(&origin);
+    let (idx, _) = interner.intern(&moirai_protocol::replica::ReplicaId::from(origin));
     let resolver = interner.resolver().clone();
     let mut version = Version::new(idx, resolver.clone());
     version.set_by_idx(idx, 1);
@@ -202,7 +198,7 @@ fn dt18_p1_exact_bytes_vector() {
     let log = log();
 
     // VEC-1: the implementation signs the vector's bytes.
-    let signature = EventAuthenticator::<Raw>::sign_for(&signer, &log, &event);
+    let signature = EventAuthenticator::<Raw>::sign_for(&signer, log.as_str(), &event);
     c.check(
         "VEC-1-sign",
         signature.is_some_and(|s| hex(s.author()) == PUBLIC_KEY && hex(s.bytes()) == V2_SIGNATURE),
@@ -210,7 +206,7 @@ fn dt18_p1_exact_bytes_vector() {
     );
 
     // VEC-2: the implementation names the operation by the vector's digest.
-    let digest = EventAuthenticator::<Raw>::digest_for(&signer, &log, &event);
+    let digest = EventAuthenticator::<Raw>::digest_for(&signer, log.as_str(), &event);
     c.check(
         "VEC-2-digest",
         digest.is_some_and(|d| hex(d.as_bytes()) == V2_DIGEST),
@@ -229,7 +225,7 @@ fn dt18_p1_exact_bytes_vector() {
     );
     let signed = event.clone().with_signature(Some(pinned));
     let verifier = ModelSigner::verifier();
-    let at_log = EventAuthenticator::<Raw>::attest_for(&verifier, &log, &signed);
+    let at_log = EventAuthenticator::<Raw>::attest_for(&verifier, log.as_str(), &signed);
     c.check(
         "VEC-3-attest",
         at_log.authorship == Authorship::Proven
@@ -248,7 +244,7 @@ fn dt18_p1_exact_bytes_vector() {
     for (other, digest) in OTHER_LOGS {
         let other_log = LogId::parse(other)
             .unwrap_or_else(|e| harness_error("vector", format!("a log id: {e:?}")));
-        let there = EventAuthenticator::<Raw>::attest_for(&verifier, &other_log, &signed);
+        let there = EventAuthenticator::<Raw>::attest_for(&verifier, other_log.as_str(), &signed);
         c.check(
             &format!(
                 "VEC-4-other-log-{}",
@@ -274,10 +270,10 @@ fn dt18_p1_exact_bytes_vector() {
                 .try_into()
                 .unwrap_or_else(|_| harness_error("vector", "signature width")),
         )));
-    let v1_at_log = EventAuthenticator::<Raw>::attest_for(&verifier, &log, &old);
+    let v1_at_log = EventAuthenticator::<Raw>::attest_for(&verifier, log.as_str(), &old);
     let v1_batch = EventAuthenticator::<Raw>::attest_batch_for(
         &verifier,
-        &log,
+        log.as_str(),
         &[old.clone(), signed.clone()],
     );
     c.check(
@@ -297,12 +293,12 @@ fn dt18_p1_exact_bytes_vector() {
     // bytes: the local-issue row of note 28 section 2.3.
     let origin = keypair.public().display_id();
     let mut replica =
-        <Replica<VecLog<Raw>, Tcsb<Raw>> as IsReplica<VecLog<Raw>>>::bootstrap_with_log_id(
+        Replica::<VecLog<Raw>, Tcsb<Raw>>::bootstrap_with_log_id(
             origin.clone(),
             &[origin.as_str()],
             log.clone(),
         );
-    replica.set_authenticator(Box::new(ModelSigner::new(keypair.clone())));
+    replica.set_authenticator(Box::new(ModelSigner::new(keypair.clone())), log.as_str());
     match replica.send_in_context(op(), Gref::empty(), Vec::new()) {
         Ok(message) => {
             let issued = message.event();
@@ -334,7 +330,7 @@ fn dt18_p1_exact_bytes_vector() {
 
     // Printed, not judged: what the lite `Namer` names the vector's event
     // (note 28 section 2.7 leaves the lite domain open).
-    let lite = EventAuthenticator::<Raw>::digest_for(&Namer, &log, &event);
+    let lite = EventAuthenticator::<Raw>::digest_for(&Namer, log.as_str(), &event);
     c.report(
         "VEC-lite-namer",
         format!("Namer digest_for: {}", digest_hex(&lite)),

@@ -18,7 +18,7 @@ mod dt13_common;
 
 use dt13_common::*;
 use moirai_network::transport::TransportMessage;
-use moirai_protocol::{log_id::LogId, replica::IsReplica};
+use moirai_protocol::replica::IsReplica;
 
 /// dt-alice's answer to dt-bob's sync request for `log`, as a line.
 fn served_line(alice: &mut Peer, bob: &Peer, log: &LogId) -> String {
@@ -139,7 +139,7 @@ fn unsigned_claiming(phrase: &'static str, gov: &Gov, log: &LogId, value: i64) -
     let (line, message) = adversary_line(&mut forger, value);
     let event = message.event();
     if event.signature().is_some()
-        || event.id().origin_id() != pid(phrase)
+        || event.id().origin_id().to_string() != pid(phrase)
         || event.id().seq() != 1
         || by_ids(event.version()) != std::collections::BTreeMap::from([(pid(phrase), 1usize)])
     {
@@ -231,7 +231,7 @@ fn dt13_bs1j_a_log_joined_by_id_after_traffic() {
     let (gov, mut alice, mut bob) = bs1_world(&mut c);
     bob.host(&f3());
     alice.node.enable_registration(no_key, no_header);
-    let joined = alice.node.register(Some(f3()), serde_json::Value::Null);
+    let joined = alice.node.register(Some(f3().net()), serde_json::Value::Null);
     if joined.is_err() {
         harness_error("bs1j", format!("dt-alice joins F3 by its id: {joined:?}"));
     }
@@ -271,9 +271,11 @@ fn dt13_bs1r_a_log_hosted_after_a_refused_batch() {
         .write("X", 7302)
         .unwrap_or_else(|e| harness_error("bs1r", format!("dt-xavier issues: {e}")));
     let carol = Peer::ungoverned(CAROL, &f4(), &[]);
-    let since = wire(&carol.log(&f4()).since());
+    let since = wire(&opened_since(&carol.log(&f4()).since()));
     let pulled = xavier.r_mut("X").pull(since);
-    let batch = line_of(&TransportMessage::Batch { batch: pulled });
+    let batch = line_of(&TransportMessage::Batch {
+        batch: batch_envelope(&pulled, &f4()),
+    });
     let ops = served_ops(&batch);
     if ops != vec![m1.event().op().0, m2.event().op().0] {
         harness_error(

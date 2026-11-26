@@ -25,15 +25,6 @@
 # The e2e harness (`moirai-network/tests/e2e_convergence.rs`) builds this image
 # itself when `MOIRAI_E2E_IMAGE` is unset, so this file is normally invoked
 # indirectly.
-#
-# Provenance. The image carries, under /usr/local/share/moirai/provenance/,
-# `sources.sha256` (every regular file the builder stage copied from the
-# context, by its path in the context, hashed before any build step) and
-# `binaries.sha256` (the six binaries the final stage ships, by their path in
-# the image). `stack_interpreter.sh build` adds the labels
-# `org.cea-crdt.moirai.commit` and `org.cea-crdt.arachne.commit`, the HEADs of
-# the two checkouts; git at those commits, minus what the dockerignore file
-# excludes, recomputes the source manifest byte for byte.
 
 FROM rust:1.97-slim AS builder
 
@@ -49,17 +40,8 @@ WORKDIR /build
 COPY ${MOIRAI_DIR}/ ./${MOIRAI_DIR}/
 COPY ${ARACHNE_DIR}/generated/json_crdt/ ./${ARACHNE_DIR}/generated/json_crdt/
 # Metamodel descriptors ship in the image so a rig replica can serve
-# /api/metamodel without any host mount. Copied under the checkout's own name,
-# so the source manifest below names them by their path in the build context;
-# the final stage serves them as /metamodels.
-COPY ${ARACHNE_DIR}/examples/ ./${ARACHNE_DIR}/examples/
-
-# The source manifest: one `sha256sum` line for every regular file copied from
-# the context above, its path relative to the context, sorted bytewise, taken
-# before any build step can add a file (a Cargo.lock, a build directory).
-RUN mkdir -p /provenance \
-    && find "${MOIRAI_DIR}" "${ARACHNE_DIR}" -type f -print0 \
-        | LC_ALL=C sort -z | xargs -0 sha256sum > /provenance/sources.sha256
+# /api/metamodel without any host mount.
+COPY ${ARACHNE_DIR}/examples/ /build/metamodels/
 
 # The bootnode, the relay, the router and the dashboard ship in the *same* image
 # as the replica rather than one of their own. They are small binaries, and one image
@@ -73,9 +55,9 @@ RUN mkdir -p /provenance \
 # end that. Co-deploying them in one image is packaging; merging them would be
 # design.
 #
-# `moirai-router` is the Zenoh infrastructure (NW.20): the stack script runs it
-# in place of the bootnode and the relay when the replicas run on Zenoh. Same
-# Zenoh build as the replicas', from the same workspace and lock.
+# `moirai-router` is the Zenoh infrastructure: `stack_interpreter.sh` runs it in
+# place of the bootnode and the relay when the replicas run on Zenoh. Same Zenoh
+# build as the replicas', from the same workspace and lock.
 WORKDIR /build/${MOIRAI_DIR}
 RUN cargo build -p moirai-bootnode -p moirai-relay -p moirai-dashboard -p moirai-router
 
@@ -91,23 +73,6 @@ WORKDIR /build/${ARACHNE_DIR}/generated/json_crdt
 # build of the whole workspace costs several minutes per image rebuild.
 RUN cargo build --example network_node
 
-# The binary manifest: the six binaries the final stage ships, staged under
-# the paths they take there and hashed under those paths, so the final stage
-# copies exactly the files the manifest records.
-WORKDIR /build
-RUN mkdir -p /stage/usr/local/bin \
-    && cp "${ARACHNE_DIR}/generated/json_crdt/target/debug/examples/network_node" \
-        "${MOIRAI_DIR}/target/debug/examples/model_node" \
-        "${MOIRAI_DIR}/target/debug/moirai-bootnode" \
-        "${MOIRAI_DIR}/target/debug/moirai-relay" \
-        "${MOIRAI_DIR}/target/debug/moirai-router" \
-        "${MOIRAI_DIR}/target/debug/moirai-dashboard" \
-        /stage/usr/local/bin/ \
-    && cd /stage \
-    && for bin in model_node moirai-bootnode moirai-dashboard moirai-relay moirai-router network_node; do \
-        printf '%s  /usr/local/bin/%s\n' "$(sha256sum < "usr/local/bin/$bin" | cut -d' ' -f1)" "$bin"; \
-    done > /provenance/binaries.sha256
-
 FROM debian:bookworm-slim
 
 ARG MOIRAI_DIR=moirai
@@ -119,13 +84,27 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-# `network_node`, `model_node`, the bootnode, the relay, the router and the
-# dashboard, as the builder staged and hashed them. The dashboard ships in the replica image
-# for the bootnode's reason: what watches the protocol cannot drift onto a
-# different build of it.
-COPY --from=builder /stage/usr/local/bin/ /usr/local/bin/
-COPY --from=builder /build/${ARACHNE_DIR}/examples /metamodels
-COPY --from=builder /provenance/ /usr/local/share/moirai/provenance/
+COPY --from=builder \
+    /build/${ARACHNE_DIR}/generated/json_crdt/target/debug/examples/network_node \
+    /usr/local/bin/network_node
+COPY --from=builder \
+    /build/${MOIRAI_DIR}/target/debug/examples/model_node \
+    /usr/local/bin/model_node
+COPY --from=builder \
+    /build/${MOIRAI_DIR}/target/debug/moirai-bootnode \
+    /usr/local/bin/moirai-bootnode
+COPY --from=builder \
+    /build/${MOIRAI_DIR}/target/debug/moirai-relay \
+    /usr/local/bin/moirai-relay
+COPY --from=builder \
+    /build/${MOIRAI_DIR}/target/debug/moirai-router \
+    /usr/local/bin/moirai-router
+# Same reasoning as the bootnode: the dashboard ships in the replica image so
+# that what watches the protocol cannot drift onto a different build of it.
+COPY --from=builder \
+    /build/${MOIRAI_DIR}/target/debug/moirai-dashboard \
+    /usr/local/bin/moirai-dashboard
+COPY --from=builder /build/metamodels /metamodels
 
 ENV REPLICA_ID=a \
     LISTEN_PORT=9001 \

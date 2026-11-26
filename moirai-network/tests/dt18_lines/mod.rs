@@ -40,15 +40,21 @@ pub use dt18_common::*;
 
 use moirai_network::transport::TransportMessage;
 use moirai_protocol::{
-    broadcast::{
-        internalizer::lock_interner,
-        message::EventMessage,
-        tcsb::{IsTcsb, IsTcsbTest, StateSnapshot},
-    },
-    log_id::LogId,
-    replica::IsReplica,
+    broadcast::{internalizer::lock_interner, message::EventMessage, tcsb::StateSnapshot},
+    clock::version_vector::Version,
+    replica::{IsReplica, ReplicaId, ReplicaIdx},
     state::po_log::VecLog,
 };
+
+// DT.164a5b: side's `envelope` by another name, so that DT.18's own `envelope`
+// (an `EventSignature` over bytes, dt18_common) reaches the tests through the glob.
+use super::side::{
+    batch_envelope, envelope as net_envelope, opened, opened_batch, opened_since, since_envelope,
+    Net,
+};
+
+/// S8: a model frame's event with its envelope; the protocol message has none.
+type NetEventMessage<P> = moirai_network::message::EventMessage<P>;
 use serde_json::{Map, Value};
 
 pub const A: &str = "F1";
@@ -73,11 +79,12 @@ pub fn read_line(line: &str) -> TransportMessage<Reg> {
 }
 
 /// The label under which `node` hosts `log`, if it does.
-pub fn label_of(node: &Node, log: &LogId) -> Option<&'static str> {
+pub fn label_of(node: &Node, log: &impl Net) -> Option<&'static str> {
+    let log = log.net();
     node.logs
         .keys()
         .copied()
-        .find(|label| node.r(label).log_id() == log)
+        .find(|label| node.log_id(label).net() == log)
 }
 
 /// Hand a decoded model frame to the log its envelope names, as the node's
@@ -88,20 +95,20 @@ pub fn dispatch(node: &mut Node, message: TransportMessage<Reg>) {
             let Some(label) = label_of(node, event.log_id()) else {
                 harness_error("dispatch", "an event line for a log the node does not host");
             };
-            node.r_mut(label).receive(event);
+            node.r_mut(label).receive(opened(&event));
         }
         TransportMessage::Batch { batch } => {
             let Some(label) = label_of(node, batch.log_id()) else {
                 harness_error("dispatch", "a batch line for a log the node does not host");
             };
-            node.r_mut(label).receive_batch(batch);
+            node.r_mut(label).receive_batch(opened_batch(&batch));
         }
         _ => harness_error("dispatch", "only model frames are dispatched here"),
     }
 }
 
 /// One genuine event line from another node.
-pub fn event_line(to: &mut Node, message: &EventMessage<Reg>) {
+pub fn event_line(to: &mut Node, message: &NetEventMessage<Reg>) {
     let line = line_of(&TransportMessage::Event {
         event: message.clone(),
     });
@@ -112,13 +119,16 @@ pub fn event_line(to: &mut Node, message: &EventMessage<Reg>) {
 /// line.
 pub fn answer_line(from: &mut Node, to: &Node, label: &str) -> String {
     let request = line_of(&TransportMessage::SyncRequest {
-        since: to.r(label).since(),
+        since: since_envelope(&to.r(label).since(), to.log_id(label)),
     });
     let TransportMessage::SyncRequest { since } = read_line(&request) else {
         harness_error("wire", "a sync request line decodes as one");
     };
     line_of(&TransportMessage::Batch {
-        batch: from.r_mut(label).pull(since),
+        batch: batch_envelope(
+            &from.r_mut(label).pull(opened_since(&since)),
+            from.log_id(label),
+        ),
     })
 }
 
@@ -177,10 +187,16 @@ fn is_event(object: &Map<String, Value>) -> bool {
 }
 
 /// An encoded entry of a state snapshot's suffix (`EventWire`).
+///
+/// DT.164a5b, T-D3 (port design section 3.3, H15 as Cam ruled): on model-store's
+/// snapshot shape the suffix is `outbox`, whose entries are whole events (`id`,
+/// `lamport`, `op`, `version`, each with its own resolver), not 388715b's
+/// flattened `EventWire`. Either form is a suffix entry here.
 fn is_suffix_entry(object: &Map<String, Value>) -> bool {
     ["idx", "seq", "origin", "op", "version"]
         .iter()
         .all(|k| object.contains_key(*k))
+        || is_event(object)
 }
 
 /// Apply `edit` to every object `pick` selects whose `op` is `op`; returns how
@@ -334,8 +350,24 @@ pub fn set_event_signature(line: &str, op: i64, signature: &Value) -> String {
 }
 
 /// The suffix entry whose operation is `op` replaced, whole, by `entry`.
+///
+/// DT.164a5b, T-D3: 388715b's suffix entry carried no resolver and was read
+/// against the snapshot's one member list, so a transplanted entry took the
+/// receiving snapshot's. On model-store's shape each event carries its own
+/// (`id.resolver`, `version.resolver`), so the transplanted entry keeps the
+/// resolvers of the entry it replaces: the same transplant, in this shape.
 pub fn swap_suffix_entry(line: &str, op: i64, entry: &Value) -> String {
-    edit_one(line, is_suffix_entry, op, &mut |v| *v = entry.clone())
+    edit_one(line, is_suffix_entry, op, &mut |v| {
+        let mut transplanted = entry.clone();
+        for field in ["id", "version"] {
+            if let Some(resolver) = v.get(field).and_then(|f| f.get("resolver")).cloned() {
+                if let Some(Value::Object(o)) = transplanted.get_mut(field) {
+                    o.insert("resolver".to_owned(), resolver);
+                }
+            }
+        }
+        *v = transplanted;
+    })
 }
 
 /// The signature field of the suffix entry whose operation is `op` replaced.
@@ -350,6 +382,11 @@ pub fn set_suffix_signature(line: &str, op: i64, signature: &Value) -> String {
 /// The values of `keys` in an encoded object, for comparing two of them. A
 /// version's entry list is grown lazily, so trailing zeros (entries a log has
 /// not grown to) are trimmed: they read as zero either way.
+///
+/// DT.164a5b, T-D3: asked for 388715b's suffix-entry fields (`idx`, `seq`,
+/// `origin`) of an entry in model-store's shape (a whole event), the fields are
+/// read where that shape keeps them: `id.idx`, `id.seq`, `version.origin_idx`,
+/// and `version` as its entries alone, as 388715b's flattened entry had them.
 pub fn fields_json(object: &Value, keys: &[&str]) -> Vec<Value> {
     fn trim(entries: &mut Value) {
         if let Value::Array(items) = entries {
@@ -358,9 +395,23 @@ pub fn fields_json(object: &Value, keys: &[&str]) -> Vec<Value> {
             }
         }
     }
+    let wire = object.get("id").is_some_and(Value::is_object)
+        && keys.iter().any(|k| ["idx", "seq", "origin"].contains(k));
     keys.iter()
         .map(|k| {
-            let mut v = object.get(*k).cloned().unwrap_or(Value::Null);
+            let mut v = match (wire, *k) {
+                (true, "idx") => object.pointer("/id/idx").cloned().unwrap_or(Value::Null),
+                (true, "seq") => object.pointer("/id/seq").cloned().unwrap_or(Value::Null),
+                (true, "origin") => object
+                    .pointer("/version/origin_idx")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                (true, "version") => object
+                    .pointer("/version/entries")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                _ => object.get(*k).cloned().unwrap_or(Value::Null),
+            };
             if *k == "version" {
                 match &mut v {
                     Value::Object(o) => {
@@ -404,7 +455,7 @@ pub fn ops_in(message: &TransportMessage<Reg>) -> Vec<i64> {
 
 /// The event a decoded model frame carries whose operation is `op`, as a
 /// message of the frame's own envelope.
-pub fn message_in(message: &TransportMessage<Reg>, op: i64) -> EventMessage<Reg> {
+pub fn message_in(message: &TransportMessage<Reg>, op: i64) -> NetEventMessage<Reg> {
     match message {
         TransportMessage::Event { event } if event.event().op().0 == op => event.clone(),
         TransportMessage::Batch { batch } => batch
@@ -412,7 +463,9 @@ pub fn message_in(message: &TransportMessage<Reg>, op: i64) -> EventMessage<Reg>
             .events()
             .iter()
             .find(|e| e.op().0 == op)
-            .map(|e| EventMessage::new(e.clone(), batch.resolver().clone(), batch.log_id().clone()))
+            .map(|e| {
+                NetEventMessage::new(e.clone(), batch.resolver().clone(), batch.log_id().clone())
+            })
             .unwrap_or_else(|| harness_error("forge", format!("the frame carries no {op}"))),
         _ => harness_error("forge", format!("the frame carries no {op}")),
     }
@@ -437,7 +490,7 @@ pub fn transfer_line(snapshot: &StateSnapshot<Reg>, log: &Value, log_id: &LogId)
         "signature": null,
         "snapshot_bytes": snapshot_bytes,
         "log": {"encoding": "Plain", "log": log_bytes},
-        "log_id": log_id,
+        "log_id": log_id.as_str(),
     }))
 }
 
@@ -485,8 +538,13 @@ pub fn read_transfer(line: &str) -> (StateSnapshot<Reg>, Value, LogId) {
         }
         _ => harness_error("transfer", "a log payload of a known encoding"),
     };
-    let log_id: LogId = serde_json::from_value(value.get("log_id").cloned().unwrap_or(Value::Null))
-        .unwrap_or_else(|e| harness_error("transfer", format!("the log id parses: {e}")));
+    let log_id = LogId::parse(
+        value
+            .get("log_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )
+    .unwrap_or_else(|e| harness_error("transfer", format!("the log id parses: {e}")));
     (snapshot, log, log_id)
 }
 
@@ -494,11 +552,11 @@ pub fn read_transfer(line: &str) -> (StateSnapshot<Reg>, Value, LogId) {
 /// `GenericNode::state_response_for` interns the requester into the node-wide
 /// table, then answers with the snapshot and the exported log.
 pub fn response_line(donor: &Node, label: &str, requester: &str) -> String {
-    lock_interner(&donor.interner).intern(&pid(requester));
+    lock_interner(&donor.interner).intern(&ReplicaId::from(pid(requester)));
     let log = &donor.r(label).log().inner;
     let value = serde_json::to_value(log)
         .unwrap_or_else(|e| harness_error("wire", format!("a log exports: {e}")));
-    transfer_line(&donor.r(label).snapshot(), &value, donor.r(label).log_id())
+    transfer_line(&donor.r(label).snapshot(), &value, donor.log_id(label))
 }
 
 /// The joiner's half: read the line and adopt it into the log it names, as
@@ -515,10 +573,10 @@ pub fn adopt_line(joiner: &mut Node, line: &str) -> Result<(), String> {
     let inner: VecLog<Reg> = serde_json::from_value(value)
         .unwrap_or_else(|e| harness_error("transfer", format!("the log imports: {e}")));
     let mut state = Rec::from_state(inner);
-    state.stable = Some(by_ids(snapshot.last_stable_version()));
+    state.stable = Some(by_ids(&Version::from((snapshot.stable(), ReplicaIdx(0)))));
     joiner
         .r_mut(label)
-        .adopt(snapshot, state)
+        .try_adopt(snapshot, state)
         .map_err(|e| format!("{e:?}"))
 }
 
@@ -553,7 +611,7 @@ pub fn fingerprint(node: &Node, label: &str) -> String {
         r.tcsb().held_len(),
         r.tcsb().inbox_len(),
         lock_interner(&node.interner).resolver().len(),
-        r.tcsb().members_len(),
+        r.tcsb().matrix_clock().origin_version().resolver().len(),
         rows.join(" "),
         r.issue_witness()
     )
@@ -591,9 +649,9 @@ pub fn world(ctx: &str) -> World {
     let mut ledger_b = Vec::new();
     for k in 1..=5 {
         let m = alice.must_write(A, 100 + k, &mut ledger_a);
-        event_line(&mut bob, &m);
+        event_line(&mut bob, &net_envelope(&m, alice.log_id(A)));
         let m = alice.must_write(B, 150 + k, &mut ledger_b);
-        event_line(&mut bob, &m);
+        event_line(&mut bob, &net_envelope(&m, alice.log_id(B)));
     }
     if delivered_values(&bob, A) != [101, 102, 103, 104, 105]
         || delivered_values(&bob, B) != [151, 152, 153, 154, 155]
@@ -621,13 +679,16 @@ pub fn world(ctx: &str) -> World {
 
 impl World {
     /// dt-alice's next operation in `label`, issued and recorded, not sent.
-    pub fn write(&mut self, label: &str, value: i64) -> EventMessage<Reg> {
+    /// DT.164a5b, S8: in the network envelope of dt-alice's `label` log, as
+    /// 388715b's protocol message carried its log id.
+    pub fn write(&mut self, label: &str, value: i64) -> NetEventMessage<Reg> {
         let ledger = if label == A {
             &mut self.ledger_a
         } else {
             &mut self.ledger_b
         };
-        self.alice.must_write(label, value, ledger)
+        let message = self.alice.must_write(label, value, ledger);
+        net_envelope(&message, self.alice.log_id(label))
     }
 
     /// The N7 premise: dt-carol is counted in dt-bob's F2 and has
@@ -675,12 +736,12 @@ pub fn slots(node: &Node, label: &str) -> (usize, usize, u64) {
 /// sorted list of encoded events.
 pub fn served(node: &mut Node, label: &str, probe: &Node) -> (Vec<String>, Vec<String>) {
     let request = line_of(&TransportMessage::SyncRequest {
-        since: probe.r(label).since(),
+        since: since_envelope(&probe.r(label).since(), probe.log_id(label)),
     });
     let TransportMessage::SyncRequest { since } = read_line(&request) else {
         harness_error("wire", "a sync request line decodes as one");
     };
-    let batch = node.r_mut(label).pull(since);
+    let batch = node.r_mut(label).pull(opened_since(&since));
     let mut answer: Vec<String> = batch
         .batch()
         .events()
@@ -691,7 +752,7 @@ pub fn served(node: &mut Node, label: &str, probe: &Node) -> (Vec<String>, Vec<S
     let mut suffix: Vec<String> = node
         .r(label)
         .snapshot()
-        .suffix()
+        .outbox()
         .iter()
         .map(|e| serde_json::to_string(e).unwrap_or_default())
         .collect();
@@ -711,8 +772,8 @@ pub fn delivered_in_order(node: &Node, label: &str, before: &[i64], ops: &[i64])
 /// oracle's v2 digest under the receiving log's id, and signed (by the
 /// writer, as issued) over the oracle's v2 preimage with that id: note 28 P1
 /// on one path.
-pub fn p1_holds(node: &Node, label: &str, issued: &[EventMessage<Reg>]) -> (bool, String) {
-    let log = node.r(label).log_id().clone();
+pub fn p1_holds(node: &Node, label: &str, issued: &[NetEventMessage<Reg>]) -> (bool, String) {
+    let log = node.log_id(label).clone();
     let mut ok = true;
     let mut detail = Vec::new();
     for m in issued {

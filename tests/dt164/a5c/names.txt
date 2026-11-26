@@ -1,0 +1,5 @@
+default dt16_producer :: dt16_producer_reproduces_note27 ok
+default dt16_verifier :: dt16_corpus_rust_verifier ok
+default dt16_verifier :: dt16_governance_trust_rust_verifier ok
+default dt35_history_writer :: dt35_capture_mismatch ok
+default dt35_history_writer :: dt35_vectors ok

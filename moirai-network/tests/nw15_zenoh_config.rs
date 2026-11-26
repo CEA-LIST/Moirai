@@ -139,9 +139,9 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|i| i.to_string()).collect()
 }
 
-// NW.20 ruling (vault spec/items/NW.20.md, section 4, R-1 and P-17): the two
+// NW.19 ruling (vault spec/items/NW.19.md, section 4, R-1 and P-12): the two
 // assertions of the old default (`DEFAULT_TRANSPORT == Tcp` and unset reading
-// TCP) are replaced by NW.20's own, `nw20_default_l1`, which asserts the new
+// TCP) are replaced by NW.19's own, `nw19_default_l1`, which asserts the new
 // default; the name of this test is kept so that its history reads on. The
 // bootnode case names TCP, which it meant.
 #[test]

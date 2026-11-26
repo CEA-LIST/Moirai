@@ -1,17 +1,14 @@
-use std::fmt::{Debug, Display, Formatter};
+use std::fmt::{Debug, Display};
 
 #[cfg(feature = "test_utils")]
 use deepsize::DeepSizeOf;
 
-#[cfg(feature = "serde")]
-use crate::broadcast::tcsb::StateSnapshot;
-#[cfg(feature = "test_utils")]
-use crate::{broadcast::tcsb::IsTcsbTest, clock::version_vector::Version};
+use crate::broadcast::tcsb::{AdoptRefused, IssueRefused, IssueWitness, StateSnapshot, Tcsb};
 use crate::{
     broadcast::{
-        internalizer::{Interner, SharedInterner, lock_interner},
+        internalizer::Interner,
         message::{BatchMessage, EventMessage, SinceMessage},
-        tcsb::{AdoptRefused, IsTcsb, IssueRefused, IssueWitness, StabilitySnapshot},
+        tcsb::IsTcsb,
     },
     clock::version_vector::Seq,
     crdt::{eval::EvalNested, query::QueryOperation},
@@ -19,16 +16,61 @@ use crate::{
     governance::{
         admission::AdmissionOracle, gref::Gref, hash::Hash, signature::EventAuthenticator,
     },
-    log_id::LogId,
     state::{effect_context::EffectContext, log::IsLog, sink::SinkCollector},
 };
 
-pub type ReplicaId = str;
-pub type ReplicaIdOwned = String;
+/// Replica identifier
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct ReplicaId(pub String);
+
+/// Validate an identity before it enters a network member table.
+pub fn validate_replica_id(id: &str) -> Result<(), String> {
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid replica id {id:?}: expected nonempty ASCII letters, digits, '.', '_' or '-'"
+        ))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ReplicaId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let id = <String as serde::Deserialize>::deserialize(deserializer)?;
+        if NETWORK_IDS.with(std::cell::Cell::get) {
+            validate_replica_id(&id).map_err(serde::de::Error::custom)?;
+        }
+        Ok(Self(id))
+    }
+}
+
+thread_local! {
+    static NETWORK_IDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keep network identity grammar out of the protocol's unrestricted local IDs.
+pub fn with_network_id_validation<R>(decode: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NETWORK_IDS.with(|enabled| enabled.set(self.0));
+        }
+    }
+    let _restore = Restore(NETWORK_IDS.with(|enabled| enabled.replace(true)));
+    decode()
+}
 
 /// Local index of the replica. It is an alias for its string ID.
-#[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReplicaIdx(pub usize);
 
@@ -52,76 +94,35 @@ where
     fn receive_batch(&mut self, message: BatchMessage<Self::Payload>);
     /// Return a `since` message representing a request for all events causally after the given version.
     fn since(&self) -> SinceMessage;
-    /// Send a command to the network. Returns the message to be sent, or why
-    /// nothing was issued: the log is not ready for its principal's first
-    /// operation (DT.40, the readiness contract, asked before the command is
-    /// prepared and before any sequence number is allocated), or the log
-    /// rejected the prepared operation.
-    fn send(
-        &mut self,
-        cmd: Self::Command,
-    ) -> Result<EventMessage<Self::Payload>, IssueError<L::Rejection>>;
+    /// Send a command to the network. Returns the message to be sent, or `None` if the command is not enabled.
+    fn send(&mut self, cmd: Self::Command) -> Result<EventMessage<Self::Payload>, L::Rejection>;
     /// Return a batch message containing all events causally after the given version.
     fn pull(&mut self, since: SinceMessage) -> BatchMessage<Self::Payload>;
-    // TODO: add a method for state transfer
     /// Query the current state of the replica with the given query operation.
-    fn query<Q: QueryOperation>(&self, q: &Q) -> Q::Response
+    fn query<Q>(&self, q: &Q) -> Q::Response
     where
+        Q: QueryOperation,
         L: EvalNested<Q>;
-    /// Update the state of the replica with the given operation. Refused as
-    /// [`IsReplica::send`] refuses.
-    fn update(&mut self, cmd: Self::Command) -> Result<(), IssueError<L::Rejection>> {
+    /// Update the state of the replica with the given operation.
+    fn update(&mut self, cmd: Self::Command) -> Result<(), L::Rejection> {
         self.send(cmd)?;
         Ok(())
     }
-    /// Bootstrap a replica hosting a *fresh* log.
-    ///
-    /// Mints an id, which is right for the replica that creates a log and
-    /// wrong for every replica meant to join one that already exists — two
-    /// replicas that mint separately host two different logs and refuse each
-    /// other's events. Use [`bootstrap_with_log_id`] wherever the log is
-    /// shared.
-    ///
-    /// [`bootstrap_with_log_id`]: IsReplica::bootstrap_with_log_id
-    fn bootstrap(id: ReplicaIdOwned, members: &[&ReplicaId]) -> Self
-    where
-        Self: Sized,
-    {
-        Self::bootstrap_with_log_id(id, members, LogId::generate())
-    }
-    /// Bootstrap a replica hosting the log named by `log_id`.
-    fn bootstrap_with_log_id(id: ReplicaIdOwned, members: &[&ReplicaId], log_id: LogId) -> Self;
-    /// [`bootstrap_with_log_id`], except the member table is `interner`,
-    /// shared with every other log the caller hosts.
-    ///
-    /// The table describes the session's members, not any one log's: a node
-    /// hosting several logs holds one and hands each of them the handle, so
-    /// that sixteen logs do not mean sixteen copies of the same peer list.
-    /// `id` and `members` are interned into it when not already there.
-    ///
-    /// [`bootstrap_with_log_id`]: IsReplica::bootstrap_with_log_id
-    fn bootstrap_with_log_id_and_interner(
-        id: ReplicaIdOwned,
-        members: &[&ReplicaId],
-        log_id: LogId,
-        interner: SharedInterner,
-    ) -> Self;
 }
 
-/// Why [`IsReplica::send`], [`IsReplica::update`] or
-/// [`Replica::send_in_context`] issued nothing.
+/// Why [`Replica::send_checked`] or [`Replica::send_in_context`] issued nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IssueError<R> {
-    /// The log is not ready for its principal's first operation (DT.40, the
-    /// readiness contract). Refused before the command was prepared and before
-    /// any sequence number was allocated.
+    /// The log is not ready for its principal's first operation (DT.40).
+    /// Refused before the command was prepared and before any sequence number
+    /// was allocated.
     NotReady(IssueRefused),
     /// The log rejected the prepared operation.
     Rejected(R),
 }
 
 impl<R: Display> Display for IssueError<R> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotReady(refused) => write!(f, "{refused}"),
             Self::Rejected(rejection) => write!(f, "{rejection}"),
@@ -136,32 +137,25 @@ pub trait DeliveryObserver<O>: Debug + Send + Sync {
     fn before_effect(&mut self, event: &Event<O>);
 }
 
-#[cfg(feature = "test_utils")]
-impl<O> deepsize::DeepSizeOf for Box<dyn DeliveryObserver<O>> {
-    fn deep_size_of_children(&self, _context: &mut deepsize::Context) -> usize {
-        0
-    }
-}
-
 #[derive(Debug)]
-#[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
 pub struct Replica<L: IsLog, T> {
     /// Replica ID (must be unique across all replicas in the system)
-    id: ReplicaIdOwned,
+    id: ReplicaId,
     /// Communication-layer
     tcsb: T,
     /// Replica state
     state: L,
-    observer: Option<Box<dyn DeliveryObserver<<L as IsLog>::Op>>>,
+    /// Sees every delivery, local and remote, before its effect (H11).
+    observer: Option<Box<dyn DeliveryObserver<L::Update>>>,
 }
 
 impl<L, T> IsReplica<L> for Replica<L, T>
 where
     L: IsLog,
-    T: IsTcsb<L::Op> + Debug,
+    T: IsTcsb<L::Update> + Debug,
 {
     type Command = L::Command;
-    type Payload = L::Op;
+    type Payload = L::Update;
 
     fn prepare(&self, cmd: Self::Command) -> Self::Payload {
         self.state.prepare(cmd)
@@ -175,25 +169,20 @@ where
     }
 
     fn receive_batch(&mut self, message: BatchMessage<Self::Payload>) {
+        let is_empty = message.batch().events().is_empty();
+
         self.tcsb.receive_batch(message);
-        while let Some(e) = self.tcsb.next_causally_ready() {
-            self.deliver(e);
+
+        if !is_empty {
+            while let Some(e) = self.tcsb.next_causally_ready() {
+                self.deliver(e);
+            }
         }
     }
 
-    fn send(
-        &mut self,
-        cmd: Self::Command,
-    ) -> Result<EventMessage<Self::Payload>, IssueError<L::Rejection>> {
-        // DT.40, the readiness contract: refused before `prepare` and before
-        // the `Tcsb` allocates a sequence number, so a refusal consumes nothing.
-        if let Some(refused) = self.tcsb.issue_refusal() {
-            return Err(IssueError::NotReady(refused));
-        }
+    fn send(&mut self, cmd: Self::Command) -> Result<EventMessage<Self::Payload>, L::Rejection> {
         let payload = self.prepare(cmd);
-        self.state
-            .is_enabled(&payload)
-            .map_err(IssueError::Rejected)?;
+        self.state.is_enabled(&payload)?;
         let message = self.tcsb.send(payload);
         self.deliver(message.event().clone());
         Ok(message)
@@ -203,8 +192,9 @@ where
         self.tcsb.pull(since)
     }
 
-    fn query<Q: QueryOperation>(&self, q: &Q) -> Q::Response
+    fn query<Q>(&self, q: &Q) -> Q::Response
     where
+        Q: QueryOperation,
         L: EvalNested<Q>,
     {
         self.state.eval(q)
@@ -217,36 +207,26 @@ where
     fn id(&self) -> &ReplicaId {
         &self.id
     }
+}
 
-    fn bootstrap_with_log_id(id: ReplicaIdOwned, members: &[&ReplicaId], log_id: LogId) -> Self {
-        Self::bootstrap_with_log_id_and_interner(id, members, log_id, Interner::new().into_shared())
-    }
+impl<L, T> Replica<L, T>
+where
+    L: IsLog,
+    T: IsTcsb<L::Update> + Debug,
+{
+    fn deliver(&mut self, event: Event<L::Update>) {
+        if let Some(observer) = &mut self.observer {
+            observer.before_effect(&event);
+        }
+        crate::state::trace::begin(event.id(), event.lamport());
+        // Keep track of the effects of the event on the state (e.g., object creation, deletion, etc.)
+        let mut sink = SinkCollector::new();
+        let mut ctx = EffectContext::root("root", Some(&mut sink));
 
-    fn bootstrap_with_log_id_and_interner(
-        id: ReplicaIdOwned,
-        members: &[&ReplicaId],
-        log_id: LogId,
-        interner: SharedInterner,
-    ) -> Self {
-        assert!(
-            members.contains(&&(*id)),
-            "Bootstrap replica ID {} must be included in members list {:?}",
-            id,
-            members
-        );
-        let idx = {
-            let mut table = lock_interner(&interner);
-            let (idx, _) = table.intern(&id);
-            for member in members {
-                table.intern(member);
-            }
-            idx
-        };
-        Self {
-            id,
-            tcsb: T::new(idx, interner, log_id),
-            state: L::new(),
-            observer: None,
+        self.state.effect(event, &mut ctx);
+
+        if let Some(frontier) = self.tcsb.is_stable() {
+            self.state.stabilize(frontier);
         }
     }
 }
@@ -254,34 +234,137 @@ where
 impl<L, T> Replica<L, T>
 where
     L: IsLog,
-    T: IsTcsb<L::Op>,
+    T: IsTcsb<L::Update> + Debug,
 {
-    pub fn set_delivery_observer(&mut self, observer: Box<dyn DeliveryObserver<L::Op>>) {
+    /// The CRDT log itself, not its read-out.
+    pub fn log(&self) -> &L {
+        &self.state
+    }
+
+    pub fn bootstrap<M>(id: ReplicaId, members: &[M]) -> Self
+    where
+        M: AsRef<str> + Debug,
+    {
+        assert!(
+            members.iter().any(|member| member.as_ref() == id.as_ref()),
+            "Bootstrap replica ID {} must be included in members list {:?}",
+            id,
+            members
+        );
+        let mut interner = Interner::new();
+        let (idx, _) = interner.intern(&id);
+        for member in members {
+            interner.intern(&ReplicaId::from(member.as_ref()));
+        }
+        let mut state = L::default();
+        state.hosted_by(&id);
+        Self {
+            id,
+            tcsb: T::new(idx, interner),
+            state,
+            observer: None,
+        }
+    }
+
+    pub fn bootstrap_with_state<M>(id: ReplicaId, members: &[M], mut state: L) -> Self
+    where
+        M: AsRef<str> + Debug,
+    {
+        assert!(
+            members.iter().any(|member| member.as_ref() == id.as_ref()),
+            "Bootstrap replica ID {} must be included in members list {:?}",
+            id,
+            members
+        );
+        let mut interner = Interner::new();
+        let (idx, _) = interner.intern(&id);
+        for member in members {
+            interner.intern(&ReplicaId::from(member.as_ref()));
+        }
+        state.hosted_by(&id);
+        Self {
+            id,
+            tcsb: T::new(idx, interner),
+            state,
+            observer: None,
+        }
+    }
+}
+
+impl<L: IsLog> Replica<L, Tcsb<L::Update>> {
+    pub fn tcsb(&self) -> &Tcsb<L::Update> {
+        &self.tcsb
+    }
+
+    pub fn state(&self) -> &L {
+        &self.state
+    }
+
+    pub fn bootstrap_with_interner(
+        id: ReplicaId,
+        members: &[&str],
+        interner: crate::broadcast::internalizer::SharedInterner,
+    ) -> Self {
+        assert!(members.contains(&id.as_ref()), "bootstrap member missing");
+        let idx = {
+            let mut table = crate::broadcast::internalizer::lock_interner(&interner);
+            let (idx, _) = table.intern(&id);
+            for member in members {
+                table.intern(&(*member).into());
+            }
+            idx
+        };
+        let mut state = L::default();
+        state.hosted_by(&id);
+        Self {
+            id,
+            tcsb: Tcsb::with_interner(idx, interner),
+            state,
+            observer: None,
+        }
+    }
+
+    /// Capture causal bookkeeping to transfer alongside the log.
+    pub fn snapshot(&self) -> StateSnapshot<L::Update> {
+        self.tcsb.snapshot()
+    }
+
+    /// Replace the log and causal bookkeeping with a donor's state.
+    pub fn adopt(&mut self, snapshot: StateSnapshot<L::Update>, mut state: L) {
+        let donor = self.tcsb.adopt(snapshot, &self.id);
+        state.hosted_by(&self.id);
+        state.adopted_from(&donor);
+        self.state = state;
+    }
+
+    /// [`Replica::adopt`] for a fresh joiner only: a replica that has
+    /// delivered or holds anything, or a suffix refuted under this log, is
+    /// refused with nothing changed (H10).
+    pub fn try_adopt(
+        &mut self,
+        snapshot: StateSnapshot<L::Update>,
+        state: L,
+    ) -> Result<(), AdoptRefused> {
+        let stability = self.tcsb.stability();
+        let refuted = self.tcsb.refuted_in_suffix(&snapshot);
+        if stability.delivered > 0 || stability.held > 0 || refuted > 0 {
+            return Err(AdoptRefused {
+                delivered: stability.delivered,
+                held: stability.held,
+                refuted,
+            });
+        }
+        self.adopt(snapshot, state);
+        Ok(())
+    }
+
+    pub fn set_delivery_observer(&mut self, observer: Box<dyn DeliveryObserver<L::Update>>) {
         self.observer = Some(observer);
     }
 
-    /// Current causal-stability bookkeeping. See [`StabilitySnapshot`].
-    ///
-    /// Available without `test_utils` on purpose: this is what a running
-    /// replica has to expose for causal stability to be measurable at all.
-    pub fn stability(&self) -> StabilitySnapshot {
-        self.tcsb.stability()
-    }
-
-    /// This log's delivered frontier, by replica id: each replica with at
-    /// least one delivered event and the number of them. See
-    /// [`IsTcsb::delivered_frontier`].
-    pub fn delivered_frontier(&self) -> Vec<(ReplicaIdOwned, Seq)> {
-        self.tcsb.delivered_frontier()
-    }
-
-    /// Re-ask the gate about the denominator and about every held operation,
-    /// then deliver whatever is causally ready (ported from `eab1c73`).
-    ///
-    /// The entry point a governance host calls after it applies a governance
-    /// operation: an admission may count a principal, and may release work the
-    /// gate was holding. Under the always-admit default nothing is held and
-    /// this is the drain [`IsReplica::receive`] runs.
+    /// Re-ask the gate about the denominator and every held operation, then
+    /// deliver whatever is causally ready: what a governance host calls after
+    /// it applies a governance operation.
     pub fn drain_ready(&mut self) {
         self.tcsb.refresh_denominator();
         self.tcsb.drain_held();
@@ -290,28 +373,39 @@ where
         }
     }
 
-    /// Install the governance plane's admission gate (ported from `eab1c73`).
     pub fn set_oracle(&mut self, oracle: Box<dyn AdmissionOracle>) {
         self.tcsb.set_oracle(oracle);
     }
 
-    /// Install this replica's signing identity (ported from `eab1c73`).
-    pub fn set_authenticator(&mut self, authenticator: Box<dyn EventAuthenticator<L::Op>>) {
-        self.tcsb.set_authenticator(authenticator);
+    /// Install this replica's signing identity, bound to the log `log` (H1).
+    pub fn set_authenticator(
+        &mut self,
+        authenticator: Box<dyn EventAuthenticator<L::Update>>,
+        log: &str,
+    ) {
+        self.tcsb.set_authenticator(authenticator, log.to_string());
+    }
+
+    /// [`IsReplica::send`], refused first when the log is not ready for its
+    /// principal's first operation (H12, DT.40).
+    pub fn send_checked(
+        &mut self,
+        cmd: L::Command,
+    ) -> Result<EventMessage<L::Update>, IssueError<L::Rejection>> {
+        if let Some(refused) = self.tcsb.issue_refusal() {
+            return Err(IssueError::NotReady(refused));
+        }
+        self.send(cmd).map_err(IssueError::Rejected)
     }
 
     /// Issue a command under a declared governance cut and causal context,
-    /// the governed write route (ported from `eab1c73`).
-    ///
-    /// DT.40, the readiness contract: an unready log refuses before the
-    /// command is prepared and before any sequence number is allocated, so the
-    /// refusal consumes nothing. [`Replica::issue_refusal`] says why.
+    /// refused as [`Replica::send_checked`] refuses.
     pub fn send_in_context(
         &mut self,
         cmd: L::Command,
         gref: Gref,
         predecessors: Vec<Hash>,
-    ) -> Result<EventMessage<L::Op>, IssueError<L::Rejection>> {
+    ) -> Result<EventMessage<L::Update>, IssueError<L::Rejection>> {
         if let Some(refused) = self.tcsb.issue_refusal() {
             return Err(IssueError::NotReady(refused));
         }
@@ -324,188 +418,85 @@ where
         Ok(message)
     }
 
-    /// The names a new local operation would declare as its causal
-    /// predecessors. See [`IsTcsb::causal_frontier`].
     pub fn causal_frontier(&self) -> Vec<Hash> {
         self.tcsb.causal_frontier()
     }
 
-    /// Why the next local issue in this log would be refused, if it would
-    /// (DT.40, the readiness contract). `None` on every log whose plane pinned
-    /// no roster.
     pub fn issue_refusal(&self) -> Option<IssueRefused> {
         self.tcsb.issue_refusal()
     }
 
-    /// What made this log ready to issue, when a witness was needed.
     pub fn issue_witness(&self) -> Option<&IssueWitness> {
         self.tcsb.issue_witness()
     }
 
-    /// Accept a verified state transfer as this log's issue witness. See
-    /// [`IsTcsb::accept_transfer_witness`].
-    pub fn accept_transfer_witness(&mut self, donor: &ReplicaId, heads: &Gref) -> bool {
+    pub fn accept_transfer_witness(&mut self, donor: &str, heads: &Gref) -> bool {
         self.tcsb.accept_transfer_witness(donor, heads)
     }
 
-    /// The log this replica hosts.
-    pub fn log_id(&self) -> &LogId {
-        self.tcsb.log_id()
+    pub fn delivered_frontier(&self) -> Vec<(String, Seq)> {
+        self.tcsb.delivered_frontier()
     }
 
-    /// Messages refused for belonging to another log. See
-    /// [`IsTcsb::foreign_log_refusals`].
-    pub fn foreign_log_refusals(&self) -> u64 {
-        self.tcsb.foreign_log_refusals()
-    }
-
-    /// Operations refused because their model signature is refuted under this
-    /// log's id. See [`IsTcsb::refuted_refusals`].
     pub fn refuted_refusals(&self) -> u64 {
         self.tcsb.refuted_refusals()
-    }
-
-    /// The CRDT log itself, so that a donor can serialize it for a joiner.
-    ///
-    /// Not the *value*: `query` renders the state for reading, which cannot be
-    /// replayed onto. State transfer moves the log.
-    pub fn log(&self) -> &L {
-        &self.state
-    }
-
-    /// `true` when this replica has already delivered an operation originated
-    /// by `id`. The donor-side guard for state transfer; see
-    /// [`IsTcsb::has_history_for`].
-    pub fn has_history_for(&self, id: &ReplicaId) -> bool {
-        self.tcsb.has_history_for(id)
-    }
-
-    /// Everything a fresh replica needs to catch up with this one.
-    #[cfg(feature = "serde")]
-    pub fn snapshot(&self) -> StateSnapshot<L::Op> {
-        self.tcsb.snapshot()
-    }
-
-    /// Take over a donor's state wholesale, or say why not.
-    ///
-    /// The log and the causal bookkeeping have to move together: a matrix clock
-    /// claiming operations the log does not contain would make the joiner
-    /// silently reject them as duplicates forever.
-    ///
-    /// Only a fresh joiner adopts (ported from `eab1c73`): a replica that has
-    /// delivered anything, or whose admission gate is holding refused work, is
-    /// refused with nothing changed. Read "no history" as "nothing delivered"
-    /// alone and a replica holding a whole partition's work would discard its
-    /// hold and install, from the donor, exactly what its gate refused.
-    ///
-    /// A transfer whose suffix carries an operation refuted under this log's
-    /// id is refused too, with nothing changed (DT.18, note 28 section 2.3):
-    /// every suffix event is checked before anything is installed.
-    #[cfg(feature = "serde")]
-    pub fn adopt(&mut self, snapshot: StateSnapshot<L::Op>, state: L) -> Result<(), AdoptRefused> {
-        let stability = self.tcsb.stability();
-        let refuted = self.tcsb.refuted_in_suffix(&snapshot);
-        if stability.delivered > 0 || stability.held > 0 || refuted > 0 {
-            return Err(AdoptRefused {
-                delivered: stability.delivered,
-                held: stability.held,
-                refuted,
-            });
-        }
-        self.tcsb.adopt(snapshot);
-        self.state = state;
-        Ok(())
-    }
-
-    fn deliver(&mut self, event: Event<L::Op>) {
-        if let Some(observer) = &mut self.observer {
-            observer.before_effect(&event);
-        }
-        // The single point every delivery passes through, local and remote
-        // alike, and therefore the only honest place to open a trace record.
-        // A no-op unless someone has called `trace::set_enabled` — see the
-        // module header for why this costs nothing when nobody is watching.
-        crate::state::trace::begin(event.id(), event.lamport());
-        // Keep track of the effects of the event on the state (e.g., object creation, deletion, etc.)
-        let mut sink = SinkCollector::new();
-        let mut ctx = EffectContext::root("root", Some(&mut sink));
-
-        self.state.effect(event, &mut ctx);
-
-        let maybe_version = self.tcsb.is_stable();
-        if let Some(version) = maybe_version {
-            self.state.stabilize(version);
-        }
-    }
-
-    /// Bootstrap a replica whose log already carries `state`.
-    ///
-    /// Mints a log id, so every replica meant to share the state must be built
-    /// with [`bootstrap_with_state_and_log_id`] instead.
-    ///
-    /// [`bootstrap_with_state_and_log_id`]: Replica::bootstrap_with_state_and_log_id
-    pub fn bootstrap_with_state(id: ReplicaIdOwned, members: &[&ReplicaId], state: L) -> Self {
-        Self::bootstrap_with_state_and_log_id(id, members, state, LogId::generate())
-    }
-
-    /// [`bootstrap_with_state`], hosting the log named by `log_id`.
-    ///
-    /// [`bootstrap_with_state`]: Replica::bootstrap_with_state
-    pub fn bootstrap_with_state_and_log_id(
-        id: ReplicaIdOwned,
-        members: &[&ReplicaId],
-        state: L,
-        log_id: LogId,
-    ) -> Self {
-        assert!(
-            members.contains(&&(*id)),
-            "Bootstrap replica ID {} must be included in members list {:?}",
-            id,
-            members
-        );
-        let interner = Interner::new().into_shared();
-        let idx = {
-            let mut table = lock_interner(&interner);
-            let (idx, _) = table.intern(&id);
-            for member in members {
-                table.intern(member);
-            }
-            idx
-        };
-        Self {
-            id,
-            tcsb: T::new(idx, interner, log_id),
-            state,
-            observer: None,
-        }
     }
 }
 
 #[cfg(feature = "test_utils")]
-impl<L, T> Replica<L, T>
+impl<L> Replica<L, Tcsb<L::Update>>
 where
-    L: IsLog,             // + DeepSizeOf,
-    T: IsTcsbTest<L::Op>, // + DeepSizeOf,
+    L: IsLog,
 {
-    pub fn tcsb(&self) -> &T {
-        &self.tcsb
+    pub fn new(id: ReplicaId, tcsb: Tcsb<L::Update>, mut state: L) -> Self {
+        state.hosted_by(&id);
+        Self {
+            id,
+            tcsb,
+            state,
+            observer: None,
+        }
     }
 
-    pub fn num_delivered_events(&self) -> usize {
+    pub fn delivered_count(&self) -> usize {
         self.tcsb.matrix_clock().origin_version().sum()
     }
 
-    /// Versions at which the communication layer advanced causal stability.
-    /// The initial zero version is not included.
-    pub fn stable_version_history(&self) -> &[Version] {
-        self.tcsb.lsv_history()
-    }
-
-    pub fn state(&self) -> &L {
-        &self.state
+    pub fn into_state(self) -> L {
+        self.state
     }
 
     pub fn state_mut(&mut self) -> &mut L {
         &mut self.state
+    }
+}
+
+impl Display for ReplicaId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl PartialEq<str> for ReplicaId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl AsRef<str> for ReplicaId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ReplicaId {
+    fn from(id: String) -> Self {
+        Self(id)
+    }
+}
+
+impl From<&str> for ReplicaId {
+    fn from(id: &str) -> Self {
+        Self(id.to_owned())
     }
 }

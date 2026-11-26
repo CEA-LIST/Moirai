@@ -20,8 +20,10 @@
 //! - `relay_transport.rs` - one multiplexed session to a relay, for peers that
 //!   cannot be dialled at all
 //! - `tcp_transport.rs` - deprecated shim for the old name of `DirectTransport`
-//! - `zenoh_transport.rs` - one Zenoh session per node, keys and presence of
-//!   the NW.14 note (feature `zenoh`, on by default)
+//! - `zenoh_transport.rs` - one Zenoh session per node (a second,
+//!   listening-less one when it holds a kernel's port before it knows its
+//!   peers, NW.30), keys and presence of the NW.14 note (feature `zenoh`, on
+//!   by default)
 //! - `any_transport.rs` - TCP or Zenoh, what a `Node` is built with
 //! - `transport_config.rs` - `MOIRAI_TRANSPORT` and the Zenoh session's
 //!   configuration
@@ -39,6 +41,7 @@ mod governance_api;
 #[cfg(feature = "crypto")]
 pub mod history;
 pub mod http_api;
+mod json_decode;
 pub mod query;
 pub mod relay_transport;
 pub mod state_transfer;
@@ -61,3 +64,7 @@ pub use moirai_governance as governance;
 
 pub type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
 pub type HashSet<V> = rustc_hash::FxHashSet<V>;
+
+pub mod log_id;
+mod log_replica;
+pub mod message;

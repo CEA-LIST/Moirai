@@ -61,6 +61,55 @@ pub enum ModelOp {
     },
     /// Everything else.
     Instance(InstanceOp),
+    /// Close the log: the model was migrated to `migrated_to` (SI.12), and
+    /// this is the one operation the migration writes on it.
+    ///
+    /// It carries the two documents the migrating replica served when it
+    /// cut, because those are what every replica that delivers the cut
+    /// serves from then on, whatever else it has delivered: a replica that
+    /// applied an edit concurrent with the cut before the cut arrived cannot
+    /// take that edit back out of its tree, but it can stop reading the tree.
+    /// See [`crate::migrate`].
+    ///
+    /// So it grows with the model, and travels as one event frame: past the
+    /// relay's 768 KiB frame bound a cut would not reach peers behind a
+    /// relay (see "The size of the cut" in [`crate::migrate`]).
+    Cut {
+        /// The successor's model id.
+        migrated_to: String,
+        /// The identified read (`__id` on every element) at the cut.
+        identified: serde_json::Value,
+        /// The default read at the cut.
+        plain: serde_json::Value,
+    },
+    /// Put the log under a revision of its descriptor, in place (SI.14): the
+    /// model keeps its id and every object its identity, and from this
+    /// operation on it is read, and written, under the revision.
+    ///
+    /// The second migration strategy beside [`ModelOp::Cut`]. Its version is
+    /// its event's version: every replica maps what it holds to the
+    /// revision, and translates the operations written concurrently under
+    /// the old descriptor as they arrive (see [`crate::rebase`]). It carries
+    /// the revision's text, as [`ModelOp::Install`] does and for the same
+    /// reason: a replica that holds no copy of the revision gets it here.
+    Rebase {
+        /// The revision's id: the digest its text hashes to.
+        metamodel_id: String,
+        /// The revision, `formatVersion` 2, as text.
+        descriptor: String,
+        /// The classes (`<Class>`) and features (`<Class>.<feature>`, of the
+        /// declaring class) the revision removes, as the request named them.
+        drops: Vec<String>,
+        /// The identities of the objects the writer's read served when it
+        /// wrote the rebase, at the rebase's version, that the revision's
+        /// read of the same model does not, sorted (SI.14, M20). Carried
+        /// rather than recomputed where the rebase lands, as a cut carries its
+        /// documents: a replica that delivered a removal concurrent with the
+        /// rebase before it no longer holds the object the rebase hid, and
+        /// would list a different set.
+        #[cfg_attr(feature = "serde", serde(default))]
+        hidden: Vec<String>,
+    },
 }
 
 /// One step of the path, or its end.
@@ -354,7 +403,7 @@ mod tests {
     fn every_instance() -> InstanceOp {
         match every_variant() {
             ModelOp::Instance(op) => op,
-            ModelOp::Install { .. } => unreachable!(),
+            _ => unreachable!(),
         }
     }
 

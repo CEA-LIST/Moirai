@@ -1,0 +1,617 @@
+{
+  "classes": {
+    "Robot::OrderRobot": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 0,
+          "many": true,
+          "merge": {
+            "kind": "identityReference",
+            "many": true,
+            "target": "controlflow::Expr"
+          },
+          "name": "EReference0",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": false,
+          "target": "controlflow::Expr",
+          "unsettable": false,
+          "upperBound": -1
+        }
+      ],
+      "superTypeOrder": [],
+      "superTypes": []
+    },
+    "Robot::bip": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "Robot::OrderRobot"
+      ],
+      "superTypes": [
+        "Robot::OrderRobot"
+      ]
+    },
+    "Robot::display": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "Robot::OrderRobot"
+      ],
+      "superTypes": [
+        "Robot::OrderRobot"
+      ]
+    },
+    "Robot::hasTurned": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "Robot::OrderRobot"
+      ],
+      "superTypes": [
+        "Robot::OrderRobot"
+      ]
+    },
+    "Robot::move": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "Robot::OrderRobot"
+      ],
+      "superTypes": [
+        "Robot::OrderRobot"
+      ]
+    },
+    "Robot::obstacle": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "Robot::OrderRobot"
+      ],
+      "superTypes": [
+        "Robot::OrderRobot"
+      ]
+    },
+    "Robot::stopEngine": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "Robot::OrderRobot"
+      ],
+      "superTypes": [
+        "Robot::OrderRobot"
+      ]
+    },
+    "Robot::turn": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "Robot::OrderRobot"
+      ],
+      "superTypes": [
+        "Robot::OrderRobot"
+      ]
+    },
+    "Robot::turnAngle": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "Robot::OrderRobot"
+      ],
+      "superTypes": [
+        "Robot::OrderRobot"
+      ]
+    },
+    "controlflow::Expr": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 0,
+          "many": false,
+          "merge": {
+            "kind": "identityReference",
+            "many": false,
+            "target": "controlflow::tantqueue"
+          },
+          "name": "EReference0",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": false,
+          "target": "controlflow::tantqueue",
+          "unsettable": false,
+          "upperBound": 1
+        },
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 0,
+          "many": true,
+          "merge": {
+            "kind": "identityReference",
+            "many": true,
+            "target": "Robot::OrderRobot"
+          },
+          "name": "fonction",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": false,
+          "target": "Robot::OrderRobot",
+          "unsettable": false,
+          "upperBound": -1
+        }
+      ],
+      "superTypeOrder": [],
+      "superTypes": []
+    },
+    "controlflow::ExprBool": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 0,
+          "many": false,
+          "merge": {
+            "kind": "identityReference",
+            "many": false,
+            "target": "controlflow::tantqueue"
+          },
+          "name": "EReference2",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": false,
+          "target": "controlflow::tantqueue",
+          "unsettable": false,
+          "upperBound": 1
+        }
+      ],
+      "superTypeOrder": [
+        "controlflow::Expr"
+      ],
+      "superTypes": [
+        "controlflow::Expr"
+      ]
+    },
+    "controlflow::Program": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 0,
+          "many": true,
+          "merge": {
+            "kind": "identityReference",
+            "many": true,
+            "target": "controlflow::Expr"
+          },
+          "name": "EReferenc0",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": false,
+          "target": "controlflow::Expr",
+          "unsettable": false,
+          "upperBound": -1
+        }
+      ],
+      "superTypeOrder": [],
+      "superTypes": []
+    },
+    "controlflow::and": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "controlflow::opBinaire"
+      ],
+      "superTypes": [
+        "controlflow::opBinaire"
+      ]
+    },
+    "controlflow::not": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "controlflow::opUnaire"
+      ],
+      "superTypes": [
+        "controlflow::opUnaire"
+      ]
+    },
+    "controlflow::opBinaire": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 0,
+          "many": false,
+          "merge": {
+            "kind": "identityReference",
+            "many": false,
+            "target": "controlflow::opBinaire"
+          },
+          "name": "EReference0",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": false,
+          "target": "controlflow::opBinaire",
+          "unsettable": false,
+          "upperBound": 1
+        },
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 1,
+          "many": false,
+          "merge": {
+            "kind": "identityReference",
+            "many": false,
+            "target": "controlflow::ExprBool"
+          },
+          "name": "LeftSon",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": true,
+          "target": "controlflow::ExprBool",
+          "unsettable": false,
+          "upperBound": 1
+        },
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 1,
+          "many": false,
+          "merge": {
+            "kind": "identityReference",
+            "many": false,
+            "target": "controlflow::ExprBool"
+          },
+          "name": "RightSon",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": true,
+          "target": "controlflow::ExprBool",
+          "unsettable": false,
+          "upperBound": 1
+        }
+      ],
+      "superTypeOrder": [
+        "controlflow::operator"
+      ],
+      "superTypes": [
+        "controlflow::operator"
+      ]
+    },
+    "controlflow::opUnaire": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [
+        "controlflow::operator",
+        "controlflow::ExprBool"
+      ],
+      "superTypes": [
+        "controlflow::ExprBool",
+        "controlflow::operator"
+      ]
+    },
+    "controlflow::operator": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [],
+      "superTypeOrder": [],
+      "superTypes": []
+    },
+    "controlflow::si": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 0,
+          "many": false,
+          "merge": {
+            "kind": "identityReference",
+            "many": false,
+            "target": "controlflow::ExprBool"
+          },
+          "name": "cdt",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": false,
+          "target": "controlflow::ExprBool",
+          "unsettable": false,
+          "upperBound": 1
+        },
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 0,
+          "many": true,
+          "merge": {
+            "kind": "identityReference",
+            "many": true,
+            "target": "controlflow::Expr"
+          },
+          "name": "instrSi",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": false,
+          "target": "controlflow::Expr",
+          "unsettable": false,
+          "upperBound": -1
+        }
+      ],
+      "superTypeOrder": [
+        "controlflow::Expr"
+      ],
+      "superTypes": [
+        "controlflow::Expr"
+      ]
+    },
+    "controlflow::tantqueue": {
+      "abstract": false,
+      "attributes": [],
+      "containments": [],
+      "interface": false,
+      "references": [
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 0,
+          "many": false,
+          "merge": {
+            "kind": "identityReference",
+            "many": false,
+            "target": "controlflow::Expr"
+          },
+          "name": "instrTTque",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": false,
+          "target": "controlflow::Expr",
+          "unsettable": false,
+          "upperBound": 1
+        },
+        {
+          "annotation": null,
+          "changeable": true,
+          "default": null,
+          "eKeys": [],
+          "facets": {
+            "ordered": null,
+            "unique": null
+          },
+          "lowerBound": 0,
+          "many": false,
+          "merge": {
+            "kind": "identityReference",
+            "many": false,
+            "target": "controlflow::ExprBool"
+          },
+          "name": "Cdt",
+          "provenance": {
+            "leaf": "notApplicable",
+            "ordered": "notApplicable",
+            "presence": "notApplicable",
+            "unique": "notApplicable"
+          },
+          "required": false,
+          "target": "controlflow::ExprBool",
+          "unsettable": false,
+          "upperBound": 1
+        }
+      ],
+      "superTypeOrder": [
+        "controlflow::Expr"
+      ],
+      "superTypes": [
+        "controlflow::Expr"
+      ]
+    }
+  },
+  "enumLiterals": {},
+  "enums": {},
+  "formatVersion": 2,
+  "nsPrefix": "Lego",
+  "nsURI": "Lego-lg",
+  "package": "Legolang",
+  "packages": {
+    "Robot": {
+      "nsPrefix": "lego_rb",
+      "nsURI": "Lego-lg.legorb"
+    },
+    "controlflow": {
+      "nsPrefix": "legoCf",
+      "nsURI": "Lego-lg.lego_controlflow"
+    }
+  },
+  "rootClasses": [
+    "Robot::OrderRobot",
+    "Robot::bip",
+    "Robot::display",
+    "Robot::hasTurned",
+    "Robot::move",
+    "Robot::obstacle",
+    "Robot::stopEngine",
+    "Robot::turn",
+    "Robot::turnAngle",
+    "controlflow::Expr",
+    "controlflow::ExprBool",
+    "controlflow::Program",
+    "controlflow::and",
+    "controlflow::not",
+    "controlflow::opBinaire",
+    "controlflow::opUnaire",
+    "controlflow::operator",
+    "controlflow::si",
+    "controlflow::tantqueue"
+  ]
+}

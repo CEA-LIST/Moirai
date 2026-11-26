@@ -2,7 +2,6 @@
 resolver = "3"
 members = [
     "moirai-protocol",
-    "moirai-governance",
     "moirai-crdt",
     "moirai-fuzz",
     "moirai-macros",
@@ -13,9 +12,7 @@ members = [
     "moirai-semantics",
     "moirai-interp",
     "moirai-dashboard",
-    # The operator's governance tools (DT.21; note 28 sections 4.2 and 4.5):
-    # the offline signer and the retrying submitter, one package each, so that
-    # the signer's dependency closure can be checked for networking crates.
+    "moirai-governance",
     "tools/gov-mint",
     "tools/gov-submit",
 ]
@@ -46,7 +43,7 @@ debug = true
 
 # zenoh 1.10.1 as published plus upstream commit 646f2d1b730e (eclipse-zenoh/zenoh
 # PR #2779, the fix for issue #2581: a peer can wedge at start in the interest
-# routing). The copy leaves out the crate's tests/ directory. Drop this entry and
-# vendor/zenoh-1.10.1 once a zenoh release carries the fix.
+# routing). NW.23's copy; it leaves out the crate's tests/ directory. Drop this
+# entry and vendor/zenoh-1.10.1 once a zenoh release carries the fix.
 [patch.crates-io]
 zenoh = { path = "vendor/zenoh-1.10.1" }

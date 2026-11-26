@@ -20,15 +20,18 @@
 //! ```
 
 mod dt18_lines;
+// DT.164a5b: the port design's shim (section 2.4), S1 and S8; `dt18_lines` reads it as `super::side`.
+#[path = "dt164/side.rs"]
+mod side;
 
 use dt18_lines::*;
+use side::Net;
 use moirai_governance::{GovOp, SignedGovOp};
 use moirai_network::transport::TransportMessage;
 use moirai_protocol::broadcast::tcsb::Tcsb;
+use moirai_network::message::EventMessage;
 use moirai_protocol::{
-    broadcast::{message::EventMessage, tcsb::IsTcsbTest},
     governance::signature::EventSignature,
-    log_id::LogId,
     replica::{IsReplica, Replica},
 };
 use moirai_protocol::{crdt::query::Read, state::log::IsLog};
@@ -66,7 +69,7 @@ fn dt18_n1_event_path_then_n7() {
     let forged_line = retarget(&genuine, &f1(), &f2());
     let decoded = read_line(&forged_line);
     let forged = message_in(&decoded, 106);
-    if *forged.log_id() != f2()
+    if *forged.log_id() != f2().net()
         || !v2_verifies(&f1(), forged.event())
         || v2_verifies(&f2(), forged.event())
         || by_ids(forged.event().version()) != [(pid(ALICE), 6)].into()
@@ -94,8 +97,8 @@ fn dt18_n1_event_path_then_n7() {
             value(&w.bob, B)
         ),
     );
-    let at_b = authorship_as(&f2(), &forged);
-    let at_a = authorship_as(&f1(), &forged);
+    let at_b = authorship_as(&f2(), &side::opened(&forged));
+    let at_a = authorship_as(&f1(), &side::opened(&forged));
     c.check(
         "N1-refuted",
         at_b == Authorship::Refuted && at_a == Authorship::Proven,
@@ -169,12 +172,14 @@ fn dt18_n1_event_path_then_n7() {
         );
     }
     let f2_before = delivered_values(&w.bob, B);
-    let foreign_before = w.bob.r(B).foreign_log_refusals();
+    // DT.164a5b, S8/S9: a protocol replica holds no log id and no envelope reaches
+    // it, so the foreign-log counter lives on `LogReplica`, not here; reported only.
+    let foreign_before = "n/a";
     let frame = read_line(&line_of(&TransportMessage::Event { event: a8.clone() }));
     let TransportMessage::Event { event } = frame else {
         harness_error("n1", "an event line decodes as one");
     };
-    w.bob.r_mut(B).receive(event);
+    w.bob.r_mut(B).receive(side::opened(&event));
     c.check(
         "N1-misrouted",
         !has_delivered(&w.bob, B, 108) && delivered_values(&w.bob, B) == f2_before,
@@ -182,7 +187,7 @@ fn dt18_n1_event_path_then_n7() {
             "F2 at dt-bob after an F1 frame handed to it: delivered {}; foreign-log refusals {} -> {}",
             values(&delivered_values(&w.bob, B)),
             foreign_before,
-            w.bob.r(B).foreign_log_refusals()
+            "n/a"
         ),
     );
     event_line(&mut w.bob, &a7);
@@ -244,7 +249,7 @@ fn dt18_n2_batch_frame_with_one_readdressed_member() {
         use moirai_protocol::governance::signature::EventAuthenticator;
         let verdicts = EventAuthenticator::<Reg>::attest_batch_for(
             &ModelSigner::verifier(),
-            &f2(),
+            f2().as_str(),
             batch.batch().events(),
         );
         batch
@@ -325,14 +330,14 @@ fn dt18_n3_sync_answer_with_another_logs_events() {
     // dt-bob's sync request for F2, as a line; the answering peer reads it as
     // a request for F1, answers from F1, and stamps the answer F2.
     let request = line_of(&TransportMessage::SyncRequest {
-        since: w.bob.r(B).since(),
+        since: side::since_envelope(&w.bob.r(B).since(), w.bob.log_id(B)),
     });
     let TransportMessage::SyncRequest { since } = read_line(&retarget(&request, &f2(), &f1()))
     else {
         harness_error("n3", "the retargeted request decodes as a sync request");
     };
     let answer = line_of(&TransportMessage::Batch {
-        batch: w.alice.r_mut(A).pull(since),
+        batch: side::batch_envelope(&w.alice.r_mut(A).pull(side::opened_since(&since)), w.alice.log_id(A)),
     });
     let forged_line = retarget(&answer, &f1(), &f2());
     let decoded = read_line(&forged_line);
@@ -404,7 +409,7 @@ fn dt18_n4_transfer_with_another_logs_event_in_its_suffix() {
     let mut b = Vec::new();
     for k in 1..=5 {
         alice.must_write(A, 100 + k, &mut ledger_a);
-        b.push(alice.must_write(B, 150 + k, &mut ledger_b));
+        b.push(side::envelope(&alice.must_write(B, 150 + k, &mut ledger_b), &f2()));
     }
     // Nobody has acknowledged anything, so each log's suffix is its history.
     let genuine_b = response_line(&alice, B, CAROL);
@@ -423,7 +428,7 @@ fn dt18_n4_transfer_with_another_logs_event_in_its_suffix() {
     }
     for (name, line) in [("F1", &genuine_a), ("F2", &genuine_b)] {
         let snapshot = snapshot_of_line(line);
-        if snapshot.suffix().len() != 5 {
+        if snapshot.outbox().len() != 5 {
             harness_error(
                 "n4",
                 format!("{name}'s suffix must hold all five operations"),
@@ -435,9 +440,9 @@ fn dt18_n4_transfer_with_another_logs_event_in_its_suffix() {
     let forged_n4 = swap_suffix_entry(&genuine_b, 153, &a3);
     {
         let snapshot = snapshot_of_line(&forged_n4);
-        let mut ops: Vec<i64> = snapshot.suffix().iter().map(|e| e.op().0).collect();
+        let mut ops: Vec<i64> = snapshot.outbox().iter().map(|e| e.op().0).collect();
         ops.sort_unstable();
-        let a3_event = snapshot.suffix().iter().find(|e| e.op().0 == 103);
+        let a3_event = snapshot.outbox().iter().find(|e| e.op().0 == 103);
         if ops != [103, 151, 152, 154, 155]
             || !a3_event.is_some_and(|e| v2_verifies(&f1(), e) && !v2_verifies(&f2(), e))
         {
@@ -528,7 +533,7 @@ fn dt18_n4_transfer_with_another_logs_event_in_its_suffix() {
 fn dt18_u_ungoverned_transfer_unchanged() {
     let mut c = Checks::new("u-transfer");
     let log = LogId::from_bytes_named([0xF3; 16], "f3");
-    let mut donor = <Replica<Rec, Tcsb<Reg>> as IsReplica<Rec>>::bootstrap_with_log_id(
+    let mut donor = <Replica<Rec, Tcsb<Reg>> as Bootstrap>::bootstrap_with_log_id(
         "u-donor".to_owned(),
         &["u-donor", "u-joiner"],
         log.clone(),
@@ -538,10 +543,10 @@ fn dt18_u_ungoverned_transfer_unchanged() {
             harness_error("u-transfer", "an ungoverned replica issues");
         }
     }
-    if donor.snapshot().suffix().len() != 3
+    if donor.snapshot().outbox().len() != 3
         || donor
             .snapshot()
-            .suffix()
+            .outbox()
             .iter()
             .any(|e| e.signature().is_some())
     {
@@ -556,12 +561,12 @@ fn dt18_u_ungoverned_transfer_unchanged() {
     let (snapshot, payload, _) = read_transfer(&line);
     let inner = serde_json::from_value(payload)
         .unwrap_or_else(|e| harness_error("u-transfer", format!("the log imports: {e}")));
-    let mut joiner = <Replica<Rec, Tcsb<Reg>> as IsReplica<Rec>>::bootstrap_with_log_id(
+    let mut joiner = <Replica<Rec, Tcsb<Reg>> as Bootstrap>::bootstrap_with_log_id(
         "u-joiner".to_owned(),
         &["u-joiner", "u-donor"],
         log,
     );
-    let result = joiner.adopt(snapshot, Rec::from_state(inner));
+    let result = joiner.try_adopt(snapshot, Rec::from_state(inner));
     let donor_value = donor.log().inner.eval(&Read::<Vec<i64>>::new());
     let joiner_value = joiner.log().inner.eval(&Read::<Vec<i64>>::new());
     c.check(
@@ -587,7 +592,7 @@ fn refused_at_a(c: &mut Checks, id: &str, w: &mut World, line: &str, op: i64) {
     let before = delivered_values(&w.bob, A);
     let (_, _, dropped_before) = slots(&w.bob, A);
     dispatch(&mut w.bob, decoded);
-    let at_a = authorship_as(&f1(), &message);
+    let at_a = authorship_as(&f1(), &side::opened(&message));
     let (ok_slot, detail_slot) = no_slot(&w.bob, A, dropped_before);
     c.check(
         id,
@@ -650,7 +655,7 @@ fn dt18_n5_n6_old_and_foreign_domain_signatures() {
     let decoded = read_line(&forged);
     let m7 = message_in(&decoded, 107);
     dispatch(&mut w.bob, decoded);
-    let at_a = authorship_as(&f1(), &m7);
+    let at_a = authorship_as(&f1(), &side::opened(&m7));
     c.check(
         "N5-batch",
         delivered_values(&w.bob, A) == before && at_a == Authorship::Refuted && w.bob.r(A).tcsb().held_len() == 0,

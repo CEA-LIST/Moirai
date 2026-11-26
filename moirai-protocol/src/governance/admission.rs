@@ -6,7 +6,6 @@ use std::fmt::Debug;
 use crate::{
     event::{id::EventId, lamport::Lamport},
     governance::{gref::Gref, hash::Hash, signature::Authorship, stability::StableFrontier},
-    replica::{ReplicaId, ReplicaIdOwned},
 };
 
 /// What the delivery path is allowed to do with an operation.
@@ -247,7 +246,7 @@ pub trait AdmissionOracle: Debug + Send + Sync {
     ///
     /// `id` is the interned replica id, which under D2 is a public key's
     /// display form rather than a name anybody may claim.
-    fn admits_principal(&self, id: &ReplicaId) -> bool;
+    fn admits_principal(&self, id: &str) -> bool;
 
     /// Decide whether the governance plane has an *opinion* about a principal
     /// at all.
@@ -279,7 +278,7 @@ pub trait AdmissionOracle: Debug + Send + Sync {
     /// omission here is the one that changes nothing: an oracle that says it
     /// governs nobody never demotes anybody, which is the behaviour every
     /// replica in this workspace had before the mask could move downwards.
-    fn governs_principal(&self, _id: &ReplicaId) -> bool {
+    fn governs_principal(&self, _id: &str) -> bool {
         false
     }
 
@@ -298,7 +297,7 @@ pub trait AdmissionOracle: Debug + Send + Sync {
     ///
     /// Defaults to [`AdmissionOracle::admits_principal`], the denominator
     /// every oracle had before this method existed.
-    fn counts_principal(&self, id: &ReplicaId) -> bool {
+    fn counts_principal(&self, id: &str) -> bool {
         self.admits_principal(id)
     }
 
@@ -310,7 +309,7 @@ pub trait AdmissionOracle: Debug + Send + Sync {
     /// arrives, by which time the frontier may have passed what it had seen.
     /// `Tcsb::refresh_denominator` gives every id listed here a row. Empty by
     /// default: an oracle with no governance plane names nobody.
-    fn pending_principals(&self) -> Vec<ReplicaIdOwned> {
+    fn pending_principals(&self) -> Vec<String> {
         Vec::new()
     }
 
@@ -320,7 +319,7 @@ pub trait AdmissionOracle: Debug + Send + Sync {
     /// `false` by default, and on a plane with no pinned roster, so that every
     /// existing deployment and test issues exactly as before. A governed node
     /// that pins its roster answers `true` for every principal outside it.
-    fn issue_witness_required(&self, _id: &ReplicaId) -> bool {
+    fn issue_witness_required(&self, _id: &str) -> bool {
         false
     }
 
@@ -330,7 +329,7 @@ pub trait AdmissionOracle: Debug + Send + Sync {
     /// Asked about the declared cut of a delivered marker, or about a
     /// transfer's verified donor heads. `false` by default and for a cut this
     /// replica cannot fold.
-    fn counts_at(&self, _gref: &Gref, _id: &ReplicaId) -> bool {
+    fn counts_at(&self, _gref: &Gref, _id: &str) -> bool {
         false
     }
 
@@ -405,7 +404,7 @@ impl AdmissionOracle for AlwaysAdmit {
     /// Everyone heard on the wire counts, which is what the matrix clock did
     /// before a mask existed and what every test in the workspace that does not
     /// install a plane still relies on.
-    fn admits_principal(&self, _id: &ReplicaId) -> bool {
+    fn admits_principal(&self, _id: &str) -> bool {
         true
     }
 
@@ -413,7 +412,7 @@ impl AdmissionOracle for AlwaysAdmit {
     /// the answer above rather than inherited from the trait's default, because
     /// this type is the written-down definition of "no governance plane" and a
     /// reader should be able to see all of it in one place.
-    fn governs_principal(&self, _id: &ReplicaId) -> bool {
+    fn governs_principal(&self, _id: &str) -> bool {
         false
     }
 
@@ -451,41 +450,4 @@ impl deepsize::DeepSizeOf for Box<dyn AdmissionOracle> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{clock::version_vector::Seq, replica::ReplicaIdx, utils::intern_str::Interner};
-
-    fn request_parts() -> (EventId, Gref, Vec<Hash>) {
-        let mut interner = Interner::new();
-        let (idx, _) = interner.intern("replica-a");
-        let id = EventId::new(idx, 1 as Seq, interner.resolver().clone());
-        (id, Gref::empty(), Vec::new())
-    }
-
-    #[test]
-    fn the_default_oracle_admits_an_undeclared_governance_context() {
-        let (id, gref, preds) = request_parts();
-        let oracle = <Box<dyn AdmissionOracle>>::default();
-        let request = AdmissionRequest::new(&id, &gref, &preds);
-        assert_eq!(oracle.verdict(&request), Admission::Admit);
-        assert!(oracle.verdict(&request).is_admit());
-    }
-
-    #[test]
-    fn admit_and_hold_are_the_only_two_answers() {
-        assert!(Admission::Admit.is_admit());
-        assert!(!Admission::Admit.is_hold());
-        assert!(Admission::Hold.is_hold());
-        assert!(!Admission::Hold.is_admit());
-    }
-
-    #[test]
-    fn a_request_carries_the_origin_sequence_the_suffix_hold_needs() {
-        let (id, gref, preds) = request_parts();
-        let request = AdmissionRequest::new(&id, &gref, &preds);
-        assert_eq!(request.origin().seq(), 1);
-        assert_eq!(request.origin().idx(), ReplicaIdx(0));
-        assert!(request.gref().is_empty());
-        assert!(request.predecessors().is_empty());
-    }
-}
+mod tests;

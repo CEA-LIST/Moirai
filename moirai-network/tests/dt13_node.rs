@@ -25,10 +25,8 @@
 mod dt20_common;
 
 use dt20_common::*;
-use moirai_protocol::{
-    broadcast::{message::EventMessage, tcsb::IsTcsbTest},
-    governance::hash::Hash,
-};
+use moirai_network::message::EventMessage;
+use moirai_protocol::governance::hash::Hash;
 
 /// The bound `absorb_governance` puts on one governance frame
 /// (`MAX_GOVERNANCE_BATCH`, `transport.rs:53@eab1c73`).
@@ -596,7 +594,7 @@ fn dt13_c3_batches_are_issued_under_the_planes_gref() {
     );
 
     // Reported, not judged: the single-operation route (`apply_op_to`).
-    let r = alice.node.apply_op_to(&f1(), Reg(307));
+    let r = alice.node.apply_op_to(&f1().net(), Reg(307));
     let frame = alice.take();
     let route = events_in(&frame);
     c.report(
@@ -701,7 +699,10 @@ fn dt13_c4_one_revocation_fences_two_models() {
     let new: Vec<_> = entries[fences_before.min(entries.len())..].to_vec();
     let names: Vec<Hash> = events
         .iter()
-        .map(|e| v2_name(e.log_id(), e.event()))
+        .map(|e| {
+            let log = LogId::parse(e.log_id().as_str()).unwrap_or_else(|w| harness_error("c4", w));
+            v2_name(&log, e.event())
+        })
         .collect();
     let recorded = |name: &Hash| {
         new.iter().any(|entry| {

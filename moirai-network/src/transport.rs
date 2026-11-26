@@ -25,16 +25,17 @@
 //!    └─────────────┘  └─────────────┘  └─────────────┘
 //! ```
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
 use std::io::{self, Write};
 use std::net::TcpStream;
 
+use crate::log_id::LogId;
+use crate::message::{BatchMessage, EventMessage, SinceMessage};
 use moirai_governance::SignedGovOp;
-use moirai_protocol::broadcast::message::{BatchMessage, EventMessage, SinceMessage};
+use moirai_protocol::broadcast::tcsb::StateSnapshot;
 use moirai_protocol::governance::hash::Hash;
-use moirai_protocol::log_id::LogId;
 
-use crate::state_transfer::LogPayload;
+use crate::state_transfer::{LogPayload, StateFrame};
 
 /// The most governance operations one frame may carry, in either direction
 /// (ported from `eab1c73`).
@@ -55,8 +56,14 @@ pub const MAX_GOVERNANCE_BATCH: usize = 256;
 pub type PeerId = String;
 
 /// Messages that can be sent over any transport
+///
+/// `remote = "Self"`: the derived code is the inherent `serialize` and
+/// `deserialize` below, which the trait impls wrap, so that an unsigned
+/// `StateResponse` line reads back as [`TransportMessage::StateResponse`]
+/// (see [`TransportMessage::read_back`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
+    remote = "Self",
     tag = "type",
     bound(serialize = "O: Serialize", deserialize = "O: DeserializeOwned")
 )]
@@ -83,7 +90,13 @@ where
     /// so that the donor can tell a *fresh* joiner from a *returning* member
     /// and refuse the latter — wholesale adoption would discard whatever a
     /// returning member did while it was away. Merging the two is phase 3.
+    ///
+    /// The in-process form, with no nonce: handled as a request under the
+    /// zero nonce, and on the wire it reads back as [`Self::StateRequestFrame`]
+    /// with that nonce. What a node sends is the frame.
+    #[serde(skip_deserializing)]
     StateRequest {
+        #[serde(deserialize_with = "crate::message::deserialize_replica_id")]
         id: PeerId,
         /// The log the requester hosts. A donor hosting a different log answers
         /// `StateUnavailable` instead of a snapshot: adopting state across a
@@ -93,13 +106,6 @@ where
         /// `Message` they wrap already does; these three variants are the ones
         /// that travel without a `Message` inside.
         log_id: LogId,
-        /// Fresh for every request, 32 bytes from the operating system's
-        /// random source, as 64 lowercase hexadecimal characters on the wire
-        /// (DT.20, note 28 section 3.3). A governed joiner adopts only the
-        /// answer whose signed statement names the nonce of the request
-        /// outstanding for the log.
-        #[serde(with = "crate::state_transfer::hex_wire::bytes32")]
-        nonce: [u8; 32],
     },
     /// The compacted state, and the causal bookkeeping that makes sense of it.
     ///
@@ -107,23 +113,16 @@ where
     /// the log does not contain would make the joiner reject them as duplicates
     /// forever.
     ///
-    /// Both travel as the exact bytes the donor hashed (DT.20, note 28 section
-    /// 3.5), beside the donor's signed statement over those hashes; an
-    /// ungoverned donor, or one with no key, sends `null` for both.
+    /// The in-process form of an unsigned answer. It travels as the
+    /// [`StateFrame`] [`Self::StateResponseFrame`] carries, with `null` for
+    /// the statement and the signature (DT.20), and every `StateResponse` line
+    /// decodes as that frame.
+    #[serde(
+        skip_deserializing,
+        serialize_with = "crate::state_transfer::serialize_unsigned_response"
+    )]
     StateResponse {
-        /// The bytes of a [`TransferStatement`], lowercase hexadecimal, or
-        /// `null`.
-        ///
-        /// [`TransferStatement`]: crate::state_transfer::TransferStatement
-        #[serde(default, with = "crate::state_transfer::hex_wire::optional")]
-        statement: Option<Vec<u8>>,
-        /// The donor's Ed25519 signature over `statement`, lowercase
-        /// hexadecimal, or `null`.
-        #[serde(default, with = "crate::state_transfer::hex_wire::optional")]
-        signature: Option<Vec<u8>>,
-        /// The donor's serialized snapshot, the exact text it hashed. A joiner
-        /// hashes this string and parses the snapshot from it.
-        snapshot_bytes: String,
+        snapshot: StateSnapshot<O>,
         /// The donor's log, via `TransferableLog::export_log`, compressed
         /// unless compressing it does not help. See [`LogPayload`].
         log: LogPayload,
@@ -131,6 +130,28 @@ where
         /// log it does not host, however plausible the payload looks.
         log_id: LogId,
     },
+    /// A `StateRequest` as it travels (DT.20, note 28 section 3.3).
+    #[serde(rename = "StateRequest")]
+    StateRequestFrame {
+        #[serde(deserialize_with = "crate::message::deserialize_replica_id")]
+        id: PeerId,
+        /// See [`Self::StateRequest`].
+        log_id: LogId,
+        /// Fresh for every request, 32 bytes from the operating system's
+        /// random source, as 64 lowercase hexadecimal characters on the wire.
+        /// A governed joiner adopts only the answer whose signed statement
+        /// names the nonce of the request outstanding for the log. A request
+        /// that names none reads as the zero nonce, which no governed joiner
+        /// has outstanding.
+        #[serde(default, with = "crate::state_transfer::hex_wire::bytes32")]
+        nonce: [u8; 32],
+    },
+    /// A `StateResponse` as it travels: the exact bytes the donor hashed,
+    /// beside its signed statement over those hashes (DT.20, note 28 sections
+    /// 3.4 and 3.5); an ungoverned donor, or one with no key, sends `null`
+    /// for both.
+    #[serde(rename = "StateResponse")]
+    StateResponseFrame(StateFrame),
     /// The donor declined. The requester falls back to `SyncRequest`, which is
     /// the correct behaviour for a returning member and a harmless one for a
     /// peer that simply cannot serve a transfer.
@@ -143,20 +164,35 @@ where
 
     /// Hello handshake - announces replica identity
     Hello {
+        #[serde(deserialize_with = "crate::message::deserialize_replica_id")]
         id: PeerId,
         metadata: Option<String>,
     },
     /// Acknowledgment
     Ack {
+        #[serde(deserialize_with = "crate::message::deserialize_replica_id")]
         from: PeerId,
     },
     /// Peer disconnecting gracefully
     Goodbye {
+        #[serde(deserialize_with = "crate::message::deserialize_replica_id")]
         id: PeerId,
     },
     /// Raw payload
     Raw {
         payload: O,
+    },
+    /// One piece of a message too long for one frame on a bounded link
+    /// (SI.13 D2): `data` is the `index`th of `count` consecutive pieces of
+    /// the message's JSON text. A relay session writes a message above its
+    /// frame bound as chunks and reassembles them before the node sees the
+    /// message, so nothing above the transport ever handles one.
+    Chunk {
+        /// Distinguishes one chunked message from the next of one sender.
+        id: u64,
+        index: u32,
+        count: u32,
+        data: String,
     },
 
     /// One governance operation, for the plane every hosted log of the
@@ -188,6 +224,42 @@ where
     GovernanceResponse {
         ops: Vec<SignedGovOp>,
     },
+}
+
+impl<O: Serialize + DeserializeOwned> Serialize for TransportMessage<O> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de, O: Serialize + DeserializeOwned> Deserialize<'de> for TransportMessage<O> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer).map(Self::read_back)
+    }
+}
+
+impl<O: Serialize + DeserializeOwned> TransportMessage<O> {
+    /// An unsigned `StateResponse` frame whose snapshot and log both read is
+    /// the in-process [`Self::StateResponse`], as before DT.20; a signed
+    /// one, or one that does not read, stays a frame, for the node to judge
+    /// from its exact bytes.
+    fn read_back(self) -> Self {
+        match self {
+            Self::StateResponseFrame(frame)
+                if frame.statement.is_none() && frame.signature.is_none() =>
+            {
+                match frame.into_unsigned() {
+                    Ok((snapshot, log, log_id)) => Self::StateResponse {
+                        snapshot,
+                        log,
+                        log_id,
+                    },
+                    Err(frame) => Self::StateResponseFrame(frame),
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 /// Error type for transport operations

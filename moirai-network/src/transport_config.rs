@@ -36,12 +36,14 @@ pub enum TransportKind {
     /// [`crate::composite::CompositeTransport`]: a TCP stream per peer, relay
     /// fallback.
     Tcp,
-    /// `crate::zenoh_transport::ZenohTransport`: one Zenoh session.
+    /// `crate::zenoh_transport::ZenohTransport`: Zenoh sessions, one per
+    /// node, and a second when it dials the peers named after its port was
+    /// reported (NW.30).
     Zenoh,
 }
 
 /// The transport a node runs on when `MOIRAI_TRANSPORT` is unset: Zenoh on
-/// this branch since NW.20 (note section 8). A build without moirai-network's
+/// this branch since NW.19 (note section 8). A build without moirai-network's
 /// `zenoh` feature refuses it at start, naming `MOIRAI_TRANSPORT=tcp`.
 pub const DEFAULT_TRANSPORT: TransportKind = TransportKind::Zenoh;
 
@@ -223,6 +225,42 @@ impl TransportConfig {
         listen_port: u16,
         peer_addresses: &crate::HashMap<crate::transport::PeerId, String>,
     ) -> Result<zenoh::Config, TransportConfigError> {
+        self.config(Some(listen_port), peer_addresses, false)
+    }
+
+    /// [`zenoh_config`] for a session that listens on nothing and dials the
+    /// `PEERS` given: the second session of a node that kept the kernel's port
+    /// (see `AnyTransport::dial_peers`), which carries its frames because
+    /// Zenoh 1.10.1 dials no peer after a session opens.
+    ///
+    /// [`zenoh_config`]: TransportConfig::zenoh_config
+    #[cfg(feature = "zenoh")]
+    pub fn zenoh_config_dialing(
+        &self,
+        peer_addresses: &crate::HashMap<crate::transport::PeerId, String>,
+    ) -> Result<zenoh::Config, TransportConfigError> {
+        self.config(None, peer_addresses, true)
+    }
+
+    /// Whether `ZENOH_MODE=client`: the node listens on no replication port.
+    pub fn is_client(&self) -> bool {
+        self.client
+    }
+
+    /// Whether `ZENOH_CONFIG` was given: the file is used as is, so the
+    /// second session a port-0 node would dial its peers with cannot be
+    /// configured without copying the file's listen endpoints.
+    pub fn uses_config_file(&self) -> bool {
+        self.config_file.is_some()
+    }
+
+    #[cfg(feature = "zenoh")]
+    fn config(
+        &self,
+        listen_port: Option<u16>,
+        peer_addresses: &crate::HashMap<crate::transport::PeerId, String>,
+        dialing: bool,
+    ) -> Result<zenoh::Config, TransportConfigError> {
         if let Some(path) = &self.config_file {
             return zenoh::Config::from_file(path).or_else(|e| {
                 refuse(format!(
@@ -239,7 +277,13 @@ impl TransportConfig {
             );
         }
 
-        let mut connect: Vec<String> = self.router.iter().cloned().collect();
+        // The dialer only dials the peers named after the first session opened;
+        // the first session already carries the router and scouting.
+        let mut connect: Vec<String> = if dialing {
+            Vec::new()
+        } else {
+            self.router.iter().cloned().collect()
+        };
         let listen: Vec<String>;
         let mode;
         if self.client {
@@ -247,7 +291,9 @@ impl TransportConfig {
             listen = Vec::new();
         } else {
             mode = "peer";
-            listen = vec![format!("tcp/0.0.0.0:{listen_port}")];
+            listen = listen_port
+                .map(|port| vec![format!("tcp/0.0.0.0:{port}")])
+                .unwrap_or_default();
             let mut peers: Vec<String> = peer_addresses
                 .values()
                 .map(|addr| format!("tcp/{addr}"))
@@ -267,11 +313,14 @@ impl TransportConfig {
         set("mode", json(&mode))?;
         set("listen/endpoints", json(&listen))?;
         set("connect/endpoints", json(&connect))?;
-        set("scouting/multicast/enabled", json(&self.multicast))?;
-        if self.multicast {
+        set(
+            "scouting/multicast/enabled",
+            json(&(self.multicast && !dialing)),
+        )?;
+        if self.multicast && !dialing {
             set("scouting/multicast/address", json(&MOIRAI_SCOUTING_ADDRESS))?;
         }
-        let gossip = self.router.is_some();
+        let gossip = self.router.is_some() && !dialing;
         set("scouting/gossip/enabled", json(&gossip))?;
         if gossip {
             set("scouting/gossip/multihop", json(&false))?;

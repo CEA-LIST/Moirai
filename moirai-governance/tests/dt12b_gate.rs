@@ -44,10 +44,9 @@ use moirai_protocol::{
     broadcast::{
         internalizer::{Interner, lock_interner},
         message::EventMessage,
-        tcsb::{IsTcsb, IsTcsbTest, IssueRefused, Tcsb},
+        tcsb::{IsTcsb, IssueRefused, Tcsb},
     },
     governance::{admission::AdmissionRequest, gref::Gref, signature::Authorship},
-    log_id::LogId,
     replica::IsReplica,
 };
 
@@ -67,7 +66,7 @@ fn run_door(door: Door) -> Checks {
     );
 
     w.rounds_and_drain();
-    let after = w.alice.r(A).stability().stable_prefix;
+    let after = w.alice.r(A).tcsb().stability().stable_prefix;
     c.check(
         &format!("C1-{d}-frontier"),
         after > w.before,
@@ -93,14 +92,14 @@ fn run_door(door: Door) -> Checks {
             .r(A)
             .tcsb()
             .outbox()
-            .any(|e| e.id().origin_id() == pid(XAVIER));
+            .any(|e| e.id().origin_id().as_ref() == pid(XAVIER));
         let in_suffix = w
             .alice
             .r(A)
             .snapshot()
-            .suffix()
+            .outbox()
             .iter()
-            .any(|e| e.id().origin_id() == pid(XAVIER));
+            .any(|e| e.id().origin_id().as_ref() == pid(XAVIER));
         let at_bob = origin_values(&w.bob, A, XAVIER);
         c.check(
             &format!("C1-{d}-serve"),
@@ -117,7 +116,7 @@ fn run_door(door: Door) -> Checks {
         r != Row::Counted,
         format!("dt-xavier's row in dt-alice's F1 at the end: {r:?}"),
     );
-    let s = w.alice.r(A).stability();
+    let s = w.alice.r(A).tcsb().stability();
     c.report(
         &format!("C1-{d}-stability"),
         format!(
@@ -170,7 +169,7 @@ fn dt12b_c1_invitee_counted_from_effective_invitation_until_effective_withdrawal
     let mut ledger = Ledger::new();
     round(&mut alice, &mut bob, 1, &mut ledger);
     round(&mut alice, &mut bob, 2, &mut ledger);
-    if alice.r(A).stability().stable_prefix == 0 {
+    if alice.r(A).tcsb().stability().stable_prefix == 0 {
         harness_error("c1-invitee", "the members' frontier must be moving");
     }
     c.report(
@@ -214,7 +213,7 @@ fn dt12b_c1_invitee_counted_from_effective_invitation_until_effective_withdrawal
         r == Row::Counted && deliveries(&alice, B).is_empty(),
         format!("jo's row in F2, hosted at dt-alice after the invitation, before any frame: {r:?}"),
     );
-    let frozen_at = alice.r(A).stability().stable_prefix;
+    let frozen_at = alice.r(A).tcsb().stability().stable_prefix;
 
     // Three withdrawal-shaped operations without authority.
     for (op, step, what) in [
@@ -248,7 +247,7 @@ fn dt12b_c1_invitee_counted_from_effective_invitation_until_effective_withdrawal
     }
     round(&mut alice, &mut bob, 3, &mut ledger);
     round(&mut alice, &mut bob, 4, &mut ledger);
-    let still = alice.r(A).stability().stable_prefix;
+    let still = alice.r(A).tcsb().stability().stable_prefix;
     c.check(
         "C1-I-frozen",
         still == frozen_at,
@@ -278,7 +277,7 @@ fn dt12b_c1_invitee_counted_from_effective_invitation_until_effective_withdrawal
     );
     round(&mut alice, &mut bob, 5, &mut ledger);
     round(&mut alice, &mut bob, 6, &mut ledger);
-    let thawed = alice.r(A).stability().stable_prefix;
+    let thawed = alice.r(A).tcsb().stability().stable_prefix;
     c.check(
         "C1-I-thawed",
         thawed > still,
@@ -905,15 +904,17 @@ impl Entry {
     /// issued, or `Err` with the error's debug form.
     fn issue(self, jo: &mut Node, value: i64) -> Result<String, String> {
         match self {
+            // H12 (Cam's ruling 3): the checked issue is `send_checked`; the
+            // trait's `send` and `update` keep model-store's signature.
             Self::Send => jo
                 .r_mut(A)
-                .send(Reg(value))
+                .send_checked(Reg(value))
                 .map(|m| format!("issued sequence {}", m.event().id().seq()))
                 .map_err(|e| format!("{e:?}")),
             Self::Update => jo
                 .r_mut(A)
-                .update(Reg(value))
-                .map(|()| "updated".to_owned())
+                .send_checked(Reg(value))
+                .map(|_| "updated".to_owned())
                 .map_err(|e| format!("{e:?}")),
             Self::SendInContext => {
                 let gref = jo.host.plane().gref();
@@ -1039,9 +1040,9 @@ fn dt12b_c6_every_issue_entry_point_refuses_before_prepare() {
 /// oracle and the phrase's signing key.
 fn bare_tcsb(phrase: &str, plane: &SharedPlane) -> Tcsb<Reg> {
     let interner = Interner::new().into_shared();
-    let idx = lock_interner(&interner).intern(&pid(phrase)).0;
-    let mut tcsb: Tcsb<Reg> = IsTcsb::new(idx, interner, f1());
-    tcsb.set_authenticator(Box::new(ModelSigner::new(key(phrase))));
+    let idx = lock_interner(&interner).intern(&moirai_protocol::replica::ReplicaId::from(pid(phrase))).0;
+    let mut tcsb: Tcsb<Reg> = Tcsb::with_interner(idx, interner);
+    tcsb.set_authenticator(Box::new(ModelSigner::new(key(phrase))), f1().as_str().to_owned());
     tcsb.set_oracle(plane.oracle());
     tcsb
 }

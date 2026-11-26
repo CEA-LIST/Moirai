@@ -46,20 +46,24 @@
 // (`nested_list.rs:74`, `uw_map.rs:236`).
 #![allow(clippy::mutable_key_type)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use moirai_crdt::list::eg_walker::{List, ReadAt};
+use moirai_crdt::list::{
+    eg_walker::{List, ReadAt},
+    update::ListUpdate,
+};
 use moirai_protocol::{
-    clock::version_vector::Version,
+    clock::{causal_frontier::CausalFrontier, version_vector::Version},
     event::{
         Event,
         id::{EventId, ResolvedEventId},
         lamport::Lamport,
     },
     replica::ReplicaIdx,
-    state::{cache::CachedLog, effect_context::EffectContext, graph_log::GraphLog, log::IsLog},
+    state::{cache::CachedLog, effect_context::EffectContext, log::IsLog, po_log::GraphLog},
 };
 use moirai_semantics::{
     ClassSlot, FeatureSlot, LeafRule, MergeRule, MetamodelSemantics, SetTie, Shape, TieBreak,
@@ -72,8 +76,9 @@ use moirai_protocol::state::{
     sink::{Sink, SinkCollector},
 };
 
-use crate::leaf::{LeafLog, LeafMismatch, Scalar};
+use crate::leaf::{LeafLog, LeafMismatch, LeafOp, Scalar};
 use crate::op::{InstanceOp, MapOp, OptOp, SeqOp};
+use crate::refs::RefNode;
 
 /// Why an operation was not routed.
 ///
@@ -170,6 +175,22 @@ pub enum Refusal {
         /// Which form.
         reason: UnsupportedReason,
     },
+    /// A link names an identity the writer's read-out serves on an object
+    /// whose class is neither the reference's target class nor one of its
+    /// subclasses (SI.07, I1), as the generated reference graph has no arc
+    /// kind from this reference to a vertex of that class.
+    LinkClass {
+        /// The class the reference is declared on.
+        class: Arc<str>,
+        /// The reference.
+        feature: Arc<str>,
+        /// The identity the link names.
+        identity: String,
+        /// The class of the object served under that identity.
+        offered: Arc<str>,
+        /// The reference's target class.
+        target: Arc<str>,
+    },
     /// `New` on an object that is not empty.
     NotNew {
         /// The class.
@@ -183,6 +204,20 @@ pub enum Refusal {
         /// What the operation was.
         got: &'static str,
     },
+    /// The model was migrated (SI.12): this replica has delivered the cut,
+    /// and from then on the model is read-only and every write belongs to
+    /// its successor.
+    Migrated {
+        /// The successor's model id.
+        to: String,
+    },
+    /// A rebase of the model is still in its window (SI.14): some member has
+    /// not been heard to deliver it, and until every one has, the model is
+    /// not migrated again.
+    Rebasing,
+    /// A rebase the model's metamodel cannot take, and why (SI.14); see
+    /// [`crate::migrate::rebase`].
+    Rebase(String),
 }
 
 impl fmt::Display for Refusal {
@@ -268,6 +303,17 @@ impl fmt::Display for Refusal {
                 reason.as_str(),
                 reason.why()
             ),
+            Refusal::LinkClass {
+                class,
+                feature,
+                identity,
+                offered,
+                target,
+            } => write!(
+                f,
+                "`{class}.{feature}` links a `{target}`, and `{identity}` is a `{offered}`, \
+                 which is not one"
+            ),
             Refusal::NotNew { class } => write!(
                 f,
                 "`{class}` is already there: `New` opens an object and does not reopen one"
@@ -276,6 +322,17 @@ impl fmt::Display for Refusal {
                 f,
                 "the path reached a `{class}`, and {got} is not an operation on an object"
             ),
+            Refusal::Migrated { to } => write!(
+                f,
+                "this model was migrated to `{to}` and is read-only from the cut on: write to \
+                 `{to}` instead"
+            ),
+            Refusal::Rebasing => write!(
+                f,
+                "a rebase of this model is not yet delivered by every member: it can be \
+                 migrated again once it is"
+            ),
+            Refusal::Rebase(why) => write!(f, "the rebase was refused: {why}"),
         }
     }
 }
@@ -429,6 +486,12 @@ pub(crate) enum Site {
     Object(Target),
     /// A leaf.
     Leaf(LeafSite),
+    /// A reference by store identity (SI.05): the links one reference
+    /// feature holds, single-valued or many-valued.
+    Refs {
+        /// Whether the reference is multi-valued.
+        many: bool,
+    },
 }
 
 /// A feature's rule split into its collection and what the collection holds.
@@ -453,6 +516,8 @@ impl Shaped {
             Shaped::Bare(Site::Leaf(LeafSite::Set(_))) => "a set",
             Shaped::Bare(Site::Leaf(LeafSite::Bag)) => "a bag",
             Shaped::Bare(Site::Leaf(LeafSite::OrderedSet)) => "an ordered set",
+            Shaped::Bare(Site::Refs { many: false }) => "a single-valued identity reference",
+            Shaped::Bare(Site::Refs { many: true }) => "a many-valued identity reference",
             Shaped::Optional(_) => "optional",
             Shaped::Sequence(_) => "a sequence",
             Shaped::Keyed(_) => "a keyed collection",
@@ -505,6 +570,10 @@ pub(crate) fn shaped(rule: &MergeRule) -> Result<Shaped, UnsupportedReason> {
         MergeRule::Reference { many: true, .. } => {
             Shaped::Bare(Site::Leaf(LeafSite::Set(SetTie::AddWins)))
         }
+        // SI.05: a reference by the store identity of its target, linked and
+        // unlinked by identity, read as the generated reference graph reads
+        // its arcs (see [`crate::refs`]).
+        MergeRule::IdentityReference { many, .. } => Shaped::Bare(Site::Refs { many }),
         MergeRule::Unsupported { reason } => return Err(reason),
     })
 }
@@ -540,6 +609,8 @@ pub enum Node {
     Map(MapNode),
     /// A leaf.
     Leaf(LeafLog),
+    /// The links of a reference by store identity (SI.05).
+    Refs(RefNode),
 }
 
 impl Default for Node {
@@ -634,7 +705,6 @@ pub struct ObjectNode {
     ///
     /// Pruned as operations stabilize ([`ObjectNode::stabilize`]), and kept
     /// in the order of the resolved id for the same reason as `creators`.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) touches: Vec<Touch>,
     /// Keyed by the *visible* slot; minted on first write, from the rule.
     pub(crate) fields: BTreeMap<FeatureSlot, Node>,
@@ -754,17 +824,11 @@ pub enum SlotNode {
 /// An ordered collection: `NestedListLog`'s ordering half verbatim, and a
 /// mapping half that mints by rule.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(bound(serialize = "", deserialize = ""))
-)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeqNode {
     /// The order, kept current by every effect: `CachedLog` replays an event
     /// onto its cached read-out when the event is after everything the list
-    /// holds, and drops the read-out otherwise. See [`positions_serde`] for
-    /// what crosses a state transfer.
-    #[cfg_attr(feature = "serde", serde(with = "positions_serde"))]
+    /// holds, and drops the read-out otherwise.
     pub(crate) positions: Positions,
     /// Keyed by the id of the operation that inserted the child, as
     /// `NestedListLog` keys its own children. A hash map and not a sorted one
@@ -772,91 +836,90 @@ pub struct SeqNode {
     /// *local* replica index, which is not the same order on two replicas.
     /// Read order comes from `positions`, never from this map; the one place
     /// that needs a fixed order is serialization, which sorts by the resolved
-    /// id. See [`children_serde`].
-    #[cfg_attr(feature = "serde", serde(with = "children_serde"))]
+    /// id (EC.03b).
+    #[cfg_attr(feature = "serde", serde(with = "sequence_children"))]
     pub(crate) children: HashMap<EventId, Node>,
+    /// The entries a rebase hides (SI.14, M20): inserted with an object of a
+    /// class the revision in force removes. They stay in `positions`, so a
+    /// position written under the old descriptor, which counted them, still
+    /// means what it meant to its writer; they hold no child, no read serves
+    /// them, and a position written under the revision does not count them.
+    ///
+    /// Kept in the order of the resolved id, so that two replicas holding one
+    /// state serialize it to the same bytes, and absent from the bytes while
+    /// empty, which is every sequence no rebase has hidden an entry of.
+    pub(crate) hidden: Vec<EventId>,
 }
 
 /// A sequence's ordering half: the eg-walker graph, and its current order
 /// kept beside it.
 pub(crate) type Positions = CachedLog<GraphLog<List<EventId>>, Vec<EventId>>;
 
-/// A sequence's ordering half as the graph and the cache's frontier.
-///
-/// `CachedLog`'s own serialization skips the frontier, the join of every
-/// version the list has taken in, and a log without one answers that every
-/// version is after everything it holds. A joiner by state transfer would then
-/// read the position of an operation concurrent with one it adopted in the
-/// current order rather than in the order its writer saw. So the frontier
-/// travels beside the graph, and the cached order, which is derived from the
-/// graph, does not: it is recomputed on the first read.
 #[cfg(feature = "serde")]
-mod positions_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+mod sequence_children {
+    use super::*;
+    use serde::{Deserialize, Serialize};
 
-    use super::{CachedLog, EventId, GraphLog, List, Positions, Version};
-
-    #[derive(Serialize)]
-    struct Out<'a> {
-        inner: &'a GraphLog<List<EventId>>,
-        frontier: Option<&'a Version>,
-    }
-
-    #[derive(Deserialize)]
-    struct In {
-        inner: GraphLog<List<EventId>>,
-        frontier: Option<Version>,
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        positions: &Positions,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        Out {
-            inner: positions.inner(),
-            frontier: positions.frontier(),
-        }
-        .serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Positions, D::Error> {
-        let In { inner, frontier } = In::deserialize(deserializer)?;
-        Ok(CachedLog::from_parts(inner, frontier))
-    }
-}
-
-/// A sequence's children as a list of pairs rather than as a JSON object.
-///
-/// The key is an [`EventId`], which is a struct and not a string, and a JSON
-/// object's keys are strings. The state transfer this log has to survive is
-/// JSON (`state_transfer.rs`), so the map travels as the pairs it is — sorted
-/// by the *resolved* id, which names the replica by its string id and so
-/// orders the same on both sides, keeping two replicas' bytes identical for
-/// one state.
-#[cfg(feature = "serde")]
-mod children_serde {
-    use moirai_protocol::event::id::ResolvedEventId;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use super::{EventId, HashMap, Node};
-
-    pub(super) fn serialize<S: Serializer>(
+    pub fn serialize<S: serde::Serializer>(
         children: &HashMap<EventId, Node>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let mut pairs: Vec<(&EventId, &Node)> = children.iter().collect();
-        pairs.sort_by_key(|(id, _)| ResolvedEventId::from(*id));
-        pairs.serialize(serializer)
+        let mut entries: Vec<_> = children.iter().collect();
+        entries.sort_by_key(|(id, _)| ResolvedEventId::from(*id));
+        entries.serialize(serializer)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<HashMap<EventId, Node>, D::Error> {
-        Ok(Vec::<(EventId, Node)>::deserialize(deserializer)?
-            .into_iter()
-            .collect())
+        let entries = Vec::<(EventId, Node)>::deserialize(deserializer)?;
+        let mut children = HashMap::with_capacity(entries.len());
+        for (id, child) in entries {
+            if children.insert(id, child).is_some() {
+                return Err(serde::de::Error::custom("duplicate sequence child"));
+            }
+        }
+        Ok(children)
+    }
+}
+
+impl Node {
+    pub(crate) fn adopted_from(&mut self, donor: &Version) {
+        match self {
+            Node::Unbound => {}
+            Node::Refs(refs) => {
+                for link in &mut refs.links {
+                    link.id.rebind(donor.resolver());
+                }
+            }
+            Node::Slot(slot) => slot.for_each_mut(|object| {
+                for child in object.fields.values_mut() {
+                    child.adopted_from(donor);
+                }
+            }),
+            Node::Seq(seq) => {
+                seq.positions.adopted_from(donor);
+                for child in seq.children.values_mut() {
+                    child.adopted_from(donor);
+                }
+            }
+            Node::Opt(opt) => {
+                if let Some(child) = opt.child.as_deref_mut() {
+                    child.adopted_from(donor);
+                }
+                for object in &mut opt.ghost {
+                    for child in object.fields.values_mut() {
+                        child.adopted_from(donor);
+                    }
+                }
+            }
+            Node::Map(map) => {
+                for child in map.children.values_mut() {
+                    child.adopted_from(donor);
+                }
+            }
+            Node::Leaf(leaf) => leaf.adopted_from(donor),
+        }
     }
 }
 
@@ -876,10 +939,6 @@ pub struct OptNode {
     /// here instead of minting one, which reads the same, since an object
     /// here is at its default. Every class here is one the child does not
     /// hold, and the list is kept in class order.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Vec::is_empty")
-    )]
     pub(crate) ghost: Vec<ObjectNode>,
 }
 
@@ -901,36 +960,35 @@ pub struct OptNode {
 /// default, which is `UWMapLog::execute_query`'s own rule and therefore how
 /// both paths spell "removed".
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(bound(serialize = "", deserialize = ""))
-)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MapNode {
-    #[cfg_attr(feature = "serde", serde(with = "entries_serde"))]
+    #[cfg_attr(feature = "serde", serde(with = "map_children"))]
     pub(crate) children: BTreeMap<Scalar, Node>,
 }
 
-/// A map's children as a list of pairs, for the same reason a sequence's are:
-/// the key is a [`Scalar`] and a JSON object's keys are strings.
 #[cfg(feature = "serde")]
-mod entries_serde {
-    use super::{BTreeMap, Node, Scalar};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+mod map_children {
+    use super::*;
+    use serde::{Deserialize, Serialize};
 
-    pub(super) fn serialize<S: Serializer>(
+    pub fn serialize<S: serde::Serializer>(
         children: &BTreeMap<Scalar, Node>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         children.iter().collect::<Vec<_>>().serialize(serializer)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<BTreeMap<Scalar, Node>, D::Error> {
-        Ok(Vec::<(Scalar, Node)>::deserialize(deserializer)?
-            .into_iter()
-            .collect())
+        let entries = Vec::<(Scalar, Node)>::deserialize(deserializer)?;
+        let mut children = BTreeMap::new();
+        for (key, child) in entries {
+            if children.insert(key, child).is_some() {
+                return Err(serde::de::Error::custom("duplicate map child"));
+            }
+        }
+        Ok(children)
     }
 }
 
@@ -956,6 +1014,25 @@ pub(crate) struct Ctx<'a> {
     /// How many class steps of the operation lie above this level: `0` at
     /// the top of a model. See [`Creator`].
     pub step: u32,
+    /// The operation links or unlinks a reference by identity (SI.05): it
+    /// reaches its source without touching anything on the way, as the
+    /// generated runtime writes an arc into its reference graph and nothing
+    /// into the containment. See [`crate::refs`].
+    pub silent: bool,
+    /// Where a removal reports the identities it took away, so that the log
+    /// can let go of the links to them it had seen once the operation is
+    /// applied. `None` where nobody listens.
+    pub removed: Option<&'a RefCell<HashSet<String>>>,
+    /// The operation was written under the descriptor a rebase replaced and
+    /// translated (SI.14): its positions count every entry of a sequence,
+    /// those the rebase hides included, as they did for its writer. Every
+    /// other operation's positions count the entries the descriptor in force
+    /// serves, which is every entry of a sequence no rebase hid one of.
+    pub raw: bool,
+    /// Where a write into a text reports the text as it reads at the
+    /// operation's own version, the operation applied (SI.14, M18). `None`
+    /// where nobody listens.
+    pub text: Option<&'a RefCell<Option<String>>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -966,6 +1043,45 @@ impl<'a> Ctx<'a> {
             lamport,
             version,
             step: 0,
+            silent: false,
+            removed: None,
+            raw: false,
+            text: None,
+        }
+    }
+
+    /// The same context, for an operation translated from the descriptor a
+    /// rebase replaced: its positions count every entry.
+    pub(crate) fn translated(self) -> Self {
+        Ctx { raw: true, ..self }
+    }
+
+    /// The same context, with the text a write reaches reported to `text`.
+    pub(crate) fn reading_text(self, text: &'a RefCell<Option<String>>) -> Self {
+        Ctx {
+            text: Some(text),
+            ..self
+        }
+    }
+
+    /// The same context, routing a link or an unlink silently.
+    pub(crate) fn silently(self, silent: bool) -> Self {
+        Ctx { silent, ..self }
+    }
+
+    /// The same context, with removals reported to `removed`.
+    pub(crate) fn reporting(self, removed: &'a RefCell<HashSet<String>>) -> Self {
+        Ctx {
+            removed: Some(removed),
+            ..self
+        }
+    }
+
+    /// A removal took `node` away: report the creations below it that it
+    /// had seen.
+    fn report_removal(&self, node: &Node) {
+        if let Some(removed) = self.removed {
+            node.identities(self.version, &mut removed.borrow_mut());
         }
     }
 
@@ -1117,6 +1233,28 @@ impl SeqNode {
     pub fn children(&self) -> &HashMap<EventId, Node> {
         &self.children
     }
+
+    /// Whether a rebase hides the entry `id` inserted (SI.14, M20).
+    pub(crate) fn hides(&self, id: &EventId) -> bool {
+        self.hidden.contains(id)
+    }
+
+    /// The entries in read order, less those a rebase hides: what a position
+    /// written under the descriptor in force counts.
+    fn served_order(&self) -> Vec<EventId> {
+        self.order_ref()
+            .iter()
+            .filter(|id| !self.hides(id))
+            .cloned()
+            .collect()
+    }
+
+    /// Hide the entry `id` inserted, once.
+    pub(crate) fn hide(&mut self, id: &EventId) {
+        if !self.hides(id) {
+            insert_resolved(&mut self.hidden, id.clone(), |id| id);
+        }
+    }
 }
 
 impl OptNode {
@@ -1155,6 +1293,7 @@ impl Node {
             Site::Leaf(LeafSite::Set(tie)) => Node::Leaf(LeafLog::for_set(tie)),
             Site::Leaf(LeafSite::Bag) => Node::Leaf(LeafLog::for_bag()),
             Site::Leaf(LeafSite::OrderedSet) => Node::Leaf(LeafLog::for_ordered_set()),
+            Site::Refs { .. } => Node::Refs(RefNode::default()),
         }
     }
 
@@ -1165,30 +1304,37 @@ impl Node {
     /// severs the only path an operation has out of a PO-Log's unstable half,
     /// and a container at the root of a model severs it for the whole model.
     /// `ip11` is the test that this one does not.
-    pub fn stabilize(&mut self, version: &Version) {
+    ///
+    /// Not to a sequence's ordering graph: it never compacts, as at
+    /// `748a185`, so a position reads at any version ([`order_at`]).
+    /// Léo's eg-walker folds a stable prefix; adopting that fold is EC.03d.
+    pub fn stabilize(&mut self, frontier: &CausalFrontier) {
         match self {
             Node::Unbound => {}
-            Node::Slot(slot) => slot.for_each_mut(|object| object.stabilize(version)),
+            Node::Slot(slot) => slot.for_each_mut(|object| object.stabilize(frontier)),
             Node::Seq(seq) => {
                 for child in seq.children.values_mut() {
-                    child.stabilize(version);
+                    child.stabilize(frontier);
                 }
-                seq.positions.stabilize(version);
             }
             Node::Opt(opt) => {
                 if let Some(child) = opt.child.as_mut() {
-                    child.stabilize(version);
+                    child.stabilize(frontier);
                 }
                 for object in &mut opt.ghost {
-                    object.stabilize(version);
+                    object.stabilize(frontier);
                 }
             }
             Node::Map(map) => {
                 for child in map.children.values_mut() {
-                    child.stabilize(version);
+                    child.stabilize(frontier);
                 }
             }
-            Node::Leaf(leaf) => leaf.stabilize(version),
+            Node::Leaf(leaf) => leaf.stabilize(frontier),
+            // A link stays until an unlink, a removal of its source or one of
+            // its target that had seen it takes it away; nothing about it
+            // changes when it becomes stable.
+            Node::Refs(_) => {}
         }
     }
 
@@ -1222,6 +1368,7 @@ impl Node {
                 }
             }
             Node::Leaf(leaf) => leaf.redundant_by_parent(version, conservative),
+            Node::Refs(refs) => refs.redundant_by_parent(version),
         }
     }
 
@@ -1231,7 +1378,7 @@ impl Node {
     /// below its version and stays alive.
     fn retire(&mut self, removal: &EventId, version: &Version) {
         match self {
-            Node::Unbound | Node::Leaf(_) => {}
+            Node::Unbound | Node::Leaf(_) | Node::Refs(_) => {}
             Node::Slot(slot) => slot.for_each_mut(|object| object.retire(removal, version)),
             Node::Seq(seq) => {
                 for child in seq.children.values_mut() {
@@ -1254,6 +1401,81 @@ impl Node {
         }
     }
 
+    /// Every identity an object below this node has been created under by a
+    /// creation in `version`: each such creation, as [`ObjectNode::identity`]
+    /// renders one. What a reference by identity may name of something a
+    /// removal at `version` took away.
+    ///
+    /// Only the creations the removal had seen: whether one concurrent with
+    /// it is below this node when the removal is applied depends on the
+    /// order a replica delivers the two in, so reporting it would make the
+    /// links a removal drops depend on that order too. A link the removal
+    /// had seen to a target it had not seen is the generated runtime's arc to
+    /// a vertex its writer did not hold, which that intake refuses.
+    pub(crate) fn identities(&self, version: &Version, out: &mut HashSet<String>) {
+        match self {
+            Node::Unbound | Node::Leaf(_) | Node::Refs(_) => {}
+            Node::Slot(slot) => {
+                for object in slot.objects() {
+                    object.identities(version, out);
+                }
+            }
+            Node::Seq(seq) => {
+                for child in seq.children.values() {
+                    child.identities(version, out);
+                }
+            }
+            Node::Opt(opt) => {
+                if let Some(child) = opt.child.as_deref() {
+                    child.identities(version, out);
+                }
+                for object in &opt.ghost {
+                    object.identities(version, out);
+                }
+            }
+            Node::Map(map) => {
+                for child in map.children.values() {
+                    child.identities(version, out);
+                }
+            }
+        }
+    }
+
+    /// A removal at `version` took away the objects whose identities are
+    /// `removed`: every reference by identity below this node lets go of the
+    /// links to them the removal had seen.
+    pub(crate) fn drop_links(&mut self, removed: &HashSet<String>, version: &Version) {
+        match self {
+            Node::Unbound | Node::Leaf(_) => {}
+            Node::Refs(refs) => refs.drop_targets(removed, version),
+            Node::Slot(slot) => slot.for_each_mut(|object| {
+                for field in object.fields.values_mut() {
+                    field.drop_links(removed, version);
+                }
+            }),
+            Node::Seq(seq) => {
+                for child in seq.children.values_mut() {
+                    child.drop_links(removed, version);
+                }
+            }
+            Node::Opt(opt) => {
+                if let Some(child) = opt.child.as_mut() {
+                    child.drop_links(removed, version);
+                }
+                for object in &mut opt.ghost {
+                    for field in object.fields.values_mut() {
+                        field.drop_links(removed, version);
+                    }
+                }
+            }
+            Node::Map(map) => {
+                for child in map.children.values_mut() {
+                    child.drop_links(removed, version);
+                }
+            }
+        }
+    }
+
     /// Whether nothing below this node holds anything.
     pub fn is_default(&self) -> bool {
         match self {
@@ -1268,7 +1490,7 @@ impl Node {
             // `uw_map.rs:174`, verbatim: a map that holds a key is not at
             // its default, whatever that key now holds. It reads as `{}` once
             // every entry has been emptied — that is the read-out's rule, in
-            // `eval::read_node` — but it is not *default*, and the two are
+            // `eval::read_in` — but it is not *default*, and the two are
             // different questions. Answering `all(is_default)` here would
             // make an emptied map default on this path and not on the
             // generated one, and a conflict set drops its default members
@@ -1276,13 +1498,105 @@ impl Node {
             // over a `json.ecore` object whose every entry had been removed.
             Node::Map(map) => map.children.is_empty(),
             Node::Leaf(leaf) => leaf.is_default(),
+            // SI.05: links live outside the containment, as the generated
+            // runtime's arcs live in its reference graph and its record
+            // carries no field for the reference. So the links an object
+            // holds do not keep it alive: an optional's child that holds
+            // nothing else is taken out by an unset, and a link concurrent
+            // with the unset does not bring it back (see [`crate::refs`]).
+            Node::Refs(_) => true,
+        }
+    }
+
+    /// Whether some reference by identity below this node holds a link, in
+    /// what the read-out reads: an optional's ghost is not counted.
+    pub(crate) fn holds_links(&self) -> bool {
+        match self {
+            Node::Unbound | Node::Leaf(_) => false,
+            Node::Refs(refs) => !refs.is_default(),
+            Node::Slot(slot) => slot
+                .objects()
+                .into_iter()
+                .any(|object| object.fields.values().any(Node::holds_links)),
+            Node::Seq(seq) => seq.children.values().any(Node::holds_links),
+            Node::Opt(opt) => opt.child.as_deref().is_some_and(Node::holds_links),
+            Node::Map(map) => map.children.values().any(Node::holds_links),
+        }
+    }
+
+    /// The identities of the objects below this node, in what the read-out
+    /// reads (an optional's ghost is not), that no write unseen by a removal
+    /// has reached ([`ObjectNode::is_present`] false).
+    ///
+    /// SI.08: the generated reference graph reads an arc only while its
+    /// target vertex is in the graph, and a removal takes away the vertex of
+    /// every record whose writes it had seen; a link adds none. So a link to
+    /// such an object is not read, even while a text the removal reset keeps
+    /// it served, and it is read again once a write the removal had not seen
+    /// reaches the object.
+    pub(crate) fn absent_identities(&self, out: &mut HashSet<String>) {
+        match self {
+            Node::Unbound | Node::Leaf(_) | Node::Refs(_) => {}
+            Node::Slot(slot) => {
+                for object in slot.objects() {
+                    object.absent_identities(out);
+                }
+            }
+            Node::Seq(seq) => {
+                for child in seq.children.values() {
+                    child.absent_identities(out);
+                }
+            }
+            Node::Opt(opt) => {
+                if let Some(child) = opt.child.as_deref() {
+                    child.absent_identities(out);
+                }
+            }
+            Node::Map(map) => {
+                for child in map.children.values() {
+                    child.absent_identities(out);
+                }
+            }
+        }
+    }
+
+    /// The classes of the objects below this node whose identity
+    /// ([`ObjectNode::identity`]) is `identity`, whether the read-out serves
+    /// them or not (an optional's ghost included): every object a read could
+    /// serve under that identity, and possibly more.
+    pub(crate) fn classes_of(&self, identity: &str, out: &mut Vec<ClassSlot>) {
+        match self {
+            Node::Unbound | Node::Leaf(_) | Node::Refs(_) => {}
+            Node::Slot(slot) => {
+                for object in slot.objects() {
+                    object.classes_of(identity, out);
+                }
+            }
+            Node::Seq(seq) => {
+                for child in seq.children.values() {
+                    child.classes_of(identity, out);
+                }
+            }
+            Node::Opt(opt) => {
+                if let Some(child) = opt.child.as_deref() {
+                    child.classes_of(identity, out);
+                }
+                for object in &opt.ghost {
+                    object.classes_of(identity, out);
+                }
+            }
+            Node::Map(map) => {
+                for child in map.children.values() {
+                    child.classes_of(identity, out);
+                }
+            }
         }
     }
 
     /// How many operations the leaves below this node still hold unstably.
     ///
-    /// Leaves only: a sequence's ordering graph is an `EventGraph`, whose
-    /// `stabilize` is a no-op by construction, so counting it would hide the
+    /// Leaves only: a sequence's ordering graph is an `EventGraph`, which
+    /// is never stabilized ([`Node::stabilize`]), so counting it would hide the
     /// fall `ip11` is looking for behind a number that never moves.
     #[cfg(feature = "test_utils")]
     pub fn polog_len(&self) -> usize {
@@ -1293,6 +1607,9 @@ impl Node {
             Node::Opt(opt) => opt.child.as_ref().map_or(0, |child| child.polog_len()),
             Node::Map(map) => map.children.values().map(Node::polog_len).sum(),
             Node::Leaf(leaf) => leaf.polog_len(),
+            // Not a PO-Log: the links are what the read-out reads, and
+            // stability drops none of them.
+            Node::Refs(_) => 0,
         }
     }
 }
@@ -1325,10 +1642,10 @@ impl SlotNode {
 }
 
 impl ObjectNode {
-    fn stabilize(&mut self, version: &Version) {
-        self.forget_stable_touches(version);
+    fn stabilize(&mut self, frontier: &CausalFrontier) {
+        self.forget_stable_touches(frontier);
         for field in self.fields.values_mut() {
-            field.stabilize(version);
+            field.stabilize(frontier);
         }
     }
 
@@ -1339,20 +1656,23 @@ impl ObjectNode {
     /// and of the stable touches from one replica the latest says all that
     /// the earlier ones do: whatever removal had seen the latest had seen
     /// them too.
-    fn forget_stable_touches(&mut self, stable: &Version) {
+    fn forget_stable_touches(&mut self, stable: &CausalFrontier) {
         self.touches.retain(|touch| {
-            !(touch.id.is_predecessor_of(stable) && covered_at(&touch.covered_by, stable))
+            !(stable.contains(&touch.id)
+                && touch
+                    .covered_by
+                    .iter()
+                    .any(|removal| stable.contains(removal)))
         });
         let mut latest: HashMap<ReplicaIdx, usize> = HashMap::new();
         for touch in &self.touches {
-            if touch.id.is_predecessor_of(stable) {
+            if stable.contains(&touch.id) {
                 let seq = latest.entry(touch.id.idx()).or_default();
                 *seq = (*seq).max(touch.id.seq());
             }
         }
         self.touches.retain(|touch| {
-            !touch.id.is_predecessor_of(stable)
-                || latest.get(&touch.id.idx()) == Some(&touch.id.seq())
+            !stable.contains(&touch.id) || latest.get(&touch.id.idx()) == Some(&touch.id.seq())
         });
     }
 
@@ -1377,6 +1697,42 @@ impl ObjectNode {
 
     fn is_default(&self) -> bool {
         self.fields.values().all(Node::is_default)
+    }
+
+    /// This object's identity if it is not present, and those below it, as
+    /// [`Node::absent_identities`] collects them.
+    fn absent_identities(&self, out: &mut HashSet<String>) {
+        if !self.is_present() {
+            out.insert(self.identity());
+        }
+        for field in self.fields.values() {
+            field.absent_identities(out);
+        }
+    }
+
+    /// This object's class if its identity is `identity`, and those below
+    /// it, as [`Node::classes_of`] collects them.
+    fn classes_of(&self, identity: &str, out: &mut Vec<ClassSlot>) {
+        if self.identity() == identity {
+            out.push(self.class);
+        }
+        for field in self.fields.values() {
+            field.classes_of(identity, out);
+        }
+    }
+
+    /// This object's creations in `version` and everything below it, as
+    /// [`Node::identities`] collects them.
+    fn identities(&self, version: &Version, out: &mut HashSet<String>) {
+        out.extend(
+            self.creators
+                .iter()
+                .filter(|creator| creator.id.is_predecessor_of(version))
+                .map(Creator::render),
+        );
+        for field in self.fields.values() {
+            field.identities(version, out);
+        }
     }
 
     #[cfg(feature = "test_utils")]
@@ -1495,7 +1851,7 @@ impl<'a> Emit<'a> {
 /// `GraphLog::effect` ignores its effect context outright
 /// (`graph_log.rs`), so a silent one is passed here rather than threaded down
 /// a recursion that would carry it for nobody.
-fn positions_effect(positions: &mut Positions, event: Event<List<EventId>>) {
+fn positions_effect(positions: &mut Positions, event: Event<ListUpdate<EventId>>) {
     positions.effect(event, &mut EffectContext::silent());
 }
 
@@ -1530,7 +1886,17 @@ pub(crate) fn check(
                 Some(Node::Seq(seq)) => Some(seq),
                 _ => None,
             };
-            let order = seq.map(SeqNode::order_ref).unwrap_or_default();
+            // SI.14: a position written under the revision in force counts
+            // only the entries it serves.
+            let served;
+            let order: &[EventId] = match seq {
+                Some(seq) if !seq.hidden.is_empty() => {
+                    served = seq.served_order();
+                    &served
+                }
+                Some(seq) => seq.order_ref(),
+                None => &[],
+            };
             // A position means what it meant in the state its writer saw, and
             // only a local writer's state is this one. A peer's position is
             // resolved against its own version when it is applied, and out of
@@ -1605,6 +1971,30 @@ pub(crate) fn check(
                     check(sem, child, Shaped::Bare(site), inner, at, mode)
                 }
                 OptOp::Unset => Ok(()),
+            }
+        }
+        Shaped::Bare(Site::Refs { many }) => {
+            let InstanceOp::Leaf(leaf_op) = op else {
+                return Err(Refusal::WrongShape {
+                    class: at.class.clone(),
+                    feature: at.feature.clone(),
+                    expected: Shaped::Bare(Site::Refs { many }).word(),
+                    got: word(op),
+                });
+            };
+            // A reference by identity takes a link and an unlink of an
+            // identity and nothing else; minimum and maximum cardinalities
+            // are not held at this intake.
+            match leaf_op {
+                LeafOp::Link(_) | LeafOp::Unlink(_) => Ok(()),
+                other => Err(Refusal::Leaf {
+                    class: at.class.clone(),
+                    feature: at.feature.clone(),
+                    mismatch: LeafMismatch {
+                        op: other.kind(),
+                        leaf: "identity reference",
+                    },
+                }),
             }
         }
         Shaped::Bare(Site::Leaf(leaf_site)) => {
@@ -1777,18 +2167,33 @@ pub(crate) fn apply(
                     got: "something else",
                 });
             };
+            // SI.14: once a rebase hides entries here, a position written
+            // under the revision counts only the entries it serves.
+            let served = !ctx.raw && !seq.hidden.is_empty();
             match seq_op {
                 SeqOp::Insert { pos, op } => {
+                    let pos = if served {
+                        served_insert(seq, ctx, pos, at)?
+                    } else {
+                        pos
+                    };
                     // `nested_list.rs:104-112`: the new child is keyed by the
                     // id of the operation that inserted it, and that id is
                     // what the ordering graph carries as its content.
                     positions_effect(
                         &mut seq.positions,
-                        ctx.event(List::Insert {
+                        ctx.event(ListUpdate::Insert {
                             pos,
                             content: ctx.id.clone(),
                         }),
                     );
+                    // A translated insert of an object of a class the rebase
+                    // removed (SI.14, M20): the entry is in the order, as it
+                    // was for its writer, and holds nothing anyone reads.
+                    if matches!(site, Site::Object(_)) && matches!(*op, InstanceOp::New) {
+                        seq.hide(ctx.id);
+                        return Ok(());
+                    }
                     let mut emit = emit.list_element(ctx.id.clone());
                     emit.create();
                     let child = seq
@@ -1798,10 +2203,19 @@ pub(crate) fn apply(
                     apply(sem, child, Shaped::Bare(site), ctx, *op, at, emit)
                 }
                 SeqOp::Update { pos, op } => {
-                    let target = target_at(seq, ctx, pos, at)?;
-                    positions_effect(&mut seq.positions, ctx.event(List::Update { pos }));
+                    let (pos, target) = if served {
+                        served_target(seq, ctx, pos, at)?
+                    } else {
+                        (pos, target_at(seq, ctx, pos, at)?)
+                    };
                     let mut emit = emit.list_element(target.clone());
-                    emit.update();
+                    // A link passes through without updating the position:
+                    // it is no write into the child, and an update here would
+                    // keep the child alive against a concurrent removal.
+                    if !ctx.silent {
+                        positions_effect(&mut seq.positions, ctx.event(ListUpdate::Update { pos }));
+                        emit.update();
+                    }
                     let child = seq
                         .children
                         .entry(target)
@@ -1809,14 +2223,19 @@ pub(crate) fn apply(
                     apply(sem, child, Shaped::Bare(site), ctx, *op, at, emit)
                 }
                 SeqOp::Delete { pos } => {
-                    let target = target_at(seq, ctx, pos, at)?;
+                    let (pos, target) = if served {
+                        served_target(seq, ctx, pos, at)?
+                    } else {
+                        (pos, target_at(seq, ctx, pos, at)?)
+                    };
                     emit.list_element(target.clone()).delete();
-                    positions_effect(&mut seq.positions, ctx.event(List::Delete { pos }));
+                    positions_effect(&mut seq.positions, ctx.event(ListUpdate::Delete { pos }));
                     // `uw_map.rs:150-152`: the child is reset, not dropped,
                     // so a concurrent update to it survives its removal.
                     if let Some(child) = seq.children.get_mut(&target) {
                         child.redundant_by_parent(ctx.version, true);
                         child.retire(ctx.id, ctx.version);
+                        ctx.report_removal(child);
                     }
                     Ok(())
                 }
@@ -1835,10 +2254,14 @@ pub(crate) fn apply(
                 MapOp::Update { key, op } => {
                     let name = key.to_key(Some(sem));
                     let mut emit = emit.map_key(&name);
-                    if map.children.contains_key(&key) {
-                        emit.update();
-                    } else {
-                        emit.create();
+                    // A link creates nothing: an entry it reaches that holds
+                    // nothing else reads as fresh and is left out.
+                    if !ctx.silent {
+                        if map.children.contains_key(&key) {
+                            emit.update();
+                        } else {
+                            emit.create();
+                        }
                     }
                     let child = map
                         .children
@@ -1855,6 +2278,7 @@ pub(crate) fn apply(
                     if let Some(child) = map.children.get_mut(&key) {
                         child.redundant_by_parent(ctx.version, true);
                         child.retire(ctx.id, ctx.version);
+                        ctx.report_removal(child);
                     }
                     Ok(())
                 }
@@ -1864,6 +2288,7 @@ pub(crate) fn apply(
                     for child in map.children.values_mut() {
                         child.redundant_by_parent(ctx.version, true);
                         child.retire(ctx.id, ctx.version);
+                        ctx.report_removal(child);
                     }
                     Ok(())
                 }
@@ -1880,10 +2305,14 @@ pub(crate) fn apply(
             };
             match opt_op {
                 OptOp::Set(inner) => {
-                    if opt.child.is_some() {
-                        emit.update();
-                    } else {
-                        emit.create();
+                    // A link creates nothing: a child it reaches that holds
+                    // nothing else is at its default and is taken out below.
+                    if !ctx.silent {
+                        if opt.child.is_some() {
+                            emit.update();
+                        } else {
+                            emit.create();
+                        }
                     }
                     let child = opt
                         .child
@@ -1903,6 +2332,7 @@ pub(crate) fn apply(
                     if let Some(child) = opt.child.as_mut() {
                         child.redundant_by_parent(ctx.version, true);
                         child.retire(ctx.id, ctx.version);
+                        ctx.report_removal(child);
                         if child.is_default() {
                             bury(&mut opt.ghost, opt.child.take());
                         }
@@ -1915,12 +2345,43 @@ pub(crate) fn apply(
                     for object in &mut opt.ghost {
                         object.redundant_by_parent(ctx.version, true);
                         object.retire(ctx.id, ctx.version);
+                        if let Some(removed) = ctx.removed {
+                            object.identities(ctx.version, &mut removed.borrow_mut());
+                        }
                     }
                     // After the ghost's own reset, so that what joins it now
                     // is not reset twice.
                     shed(opt);
                     Ok(())
                 }
+            }
+        }
+        Shaped::Bare(Site::Refs { .. }) => {
+            let (InstanceOp::Leaf(leaf_op), Node::Refs(refs)) = (op, node) else {
+                return Err(Refusal::WrongShape {
+                    class: at.class.clone(),
+                    feature: at.feature.clone(),
+                    expected: "an identity reference",
+                    got: "something else",
+                });
+            };
+            match leaf_op {
+                LeafOp::Link(target) => {
+                    refs.link(&target, ctx.id, *ctx.lamport, ctx.version);
+                    Ok(())
+                }
+                LeafOp::Unlink(target) => {
+                    refs.unlink(&target, ctx.version);
+                    Ok(())
+                }
+                other => Err(Refusal::Leaf {
+                    class: at.class.clone(),
+                    feature: at.feature.clone(),
+                    mismatch: LeafMismatch {
+                        op: other.kind(),
+                        leaf: "identity reference",
+                    },
+                }),
             }
         }
         Shaped::Bare(Site::Leaf(_)) => {
@@ -1938,7 +2399,11 @@ pub(crate) fn apply(
                     class: at.class.clone(),
                     feature: at.feature.clone(),
                     mismatch,
-                })
+                })?;
+            if let Some(text) = ctx.text {
+                *text.borrow_mut() = leaf.text_at(ctx.version);
+            }
+            Ok(())
         }
         Shaped::Bare(Site::Object(_)) => {
             let (InstanceOp::Variant(class, inner), Node::Slot(slot)) = (op, node) else {
@@ -1964,7 +2429,8 @@ pub(crate) fn apply(
             let object = slot
                 .find_mut(class)
                 .expect("`ensure_variant` put one of this class here");
-            if !minted {
+            // A link reaches its source without touching it.
+            if !minted && !ctx.silent {
                 object.written_by(ctx);
             }
             apply_object(sem, object, ctx.below_class(), *inner, emit)
@@ -2011,7 +2477,9 @@ fn apply_object(
                 reason,
             })?;
             let mut emit = emit.field(name);
-            emit.update();
+            if !ctx.silent {
+                emit.update();
+            }
             let child = object
                 .fields
                 .entry(slot)
@@ -2033,19 +2501,81 @@ fn apply_object(
 /// list as it is now, so the cached order answers; any other replays the
 /// graph at the operation's version.
 fn target_at(seq: &SeqNode, ctx: Ctx<'_>, pos: usize, at: &At) -> Result<EventId, Refusal> {
-    let replayed: Vec<EventId>;
-    let order = if seq.positions.is_after_everything(ctx.version) {
-        seq.order_ref()
-    } else {
-        replayed = seq.positions.inner().eval(&ReadAt::new(ctx.version));
-        &replayed
-    };
+    let order = order_at(seq, ctx);
     order.get(pos).cloned().ok_or_else(|| Refusal::OutOfBounds {
         class: at.class.clone(),
         feature: at.feature.clone(),
         pos,
         len: order.len(),
     })
+}
+
+/// The order a position resolves in, as the operation's own writer saw it:
+/// the cached order for an operation that saw everything the list holds, a
+/// replay of the graph at the operation's version for any other.
+fn order_at<'s>(seq: &'s SeqNode, ctx: Ctx<'_>) -> std::borrow::Cow<'s, [EventId]> {
+    if seq.positions.is_after_everything(ctx.version) {
+        std::borrow::Cow::Borrowed(seq.order_ref())
+    } else {
+        std::borrow::Cow::Owned(
+            seq.positions
+                .inner()
+                .eval(&ReadAt::new(ctx.version))
+                .expect("an ordering graph never folds, so every version reads"),
+        )
+    }
+}
+
+/// The entry a position written under the revision in force names (SI.14,
+/// F6): the `pos`th of the entries the writer saw that no rebase hides,
+/// answered with its place among every entry, which is what the ordering
+/// graph is told.
+fn served_target(
+    seq: &SeqNode,
+    ctx: Ctx<'_>,
+    pos: usize,
+    at: &At,
+) -> Result<(usize, EventId), Refusal> {
+    let order = order_at(seq, ctx);
+    let served: Vec<(usize, &EventId)> = order
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| !seq.hides(id))
+        .collect();
+    served
+        .get(pos)
+        .map(|(raw, id)| (*raw, (*id).clone()))
+        .ok_or_else(|| Refusal::OutOfBounds {
+            class: at.class.clone(),
+            feature: at.feature.clone(),
+            pos,
+            len: served.len(),
+        })
+}
+
+/// Where an insert written under the revision in force goes among every
+/// entry (SI.14, F6): right after the served entry before it, at the front
+/// for the first position.
+fn served_insert(seq: &SeqNode, ctx: Ctx<'_>, pos: usize, at: &At) -> Result<usize, Refusal> {
+    if pos == 0 {
+        return Ok(0);
+    }
+    let order = order_at(seq, ctx);
+    let served: Vec<usize> = order
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| !seq.hides(id))
+        .map(|(raw, _)| raw)
+        .collect();
+    if pos > served.len() {
+        return Err(Refusal::OutOfBounds {
+            class: at.class.clone(),
+            feature: at.feature.clone(),
+            pos,
+            len: served.len(),
+        });
+    }
+    Ok(served[pos - 1] + 1)
 }
 
 /// Put an object of this class in the slot if there is not one already,

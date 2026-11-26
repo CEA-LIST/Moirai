@@ -1,3 +1,0 @@
-tests/dt21_outage.rs::dt21_outage_r1p_recovery ok
-tests/dt21_outage.rs::dt21_outage_r2c_matched_control ok
-tests/dt21_outage.rs::dt21_outage_r2p_causal_control ok

@@ -27,10 +27,10 @@
 //!   fixed `LISTEN_PORT` and `PEERS_FILE` binds nothing on that port before
 //!   it is told its peers, and binds it once after. Under Zenoh the node's
 //!   token is seen there. `nw16a/p5.rs` and `nw16a/bind_shim.c`.
-//! - P5b (round 2): with `LISTEN_PORT=0` and `PEERS_FILE`, a second bind of
-//!   the kernel-chosen port is made to fail as a port taken in the gap
-//!   fails; under Zenoh the node stops, non-zero, naming the port, and never
-//!   listens elsewhere; under TCP the same device changes nothing.
+//! - P5b (round 2, rewritten by NW.30): with `LISTEN_PORT=0` and `PEERS_FILE`,
+//!   a second bind of the kernel-chosen port is made to fail as a port taken
+//!   in the gap fails; on both transports the node never makes that bind,
+//!   runs, and listens on the socket of its report.
 //! - B: a node given `BOOTNODE_URL` under Zenoh stops, non-zero, with a log
 //!   that names `MOIRAI_TRANSPORT=tcp`; under TCP the same node runs (its
 //!   discovery fails against an address nothing listens on).
@@ -55,7 +55,6 @@ use nw16a::{
 mod p5;
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::PathBuf;
 use std::thread;
 
@@ -832,13 +831,13 @@ fn p5a_with_a_fixed_port_and_peers_file_nothing_is_bound_before_the_session_tcp(
     p5a_fixed(Transport::Tcp);
 }
 
-/// P5b: `LISTEN_PORT=0` with `PEERS_FILE`, the one path that keeps the gap.
-/// The preloaded library makes the gap certain: once the kernel has chosen
-/// the node's port, a second bind of that port fails as it fails when
-/// another process took the port after the node let it go. Under Zenoh the
-/// node must then stop, non-zero, naming the port, and never listen
-/// anywhere else; under TCP, whose listener is bound once and kept, the same
-/// library changes nothing (the device's own control).
+/// P5b: `LISTEN_PORT=0` with `PEERS_FILE`. The preloaded library refuses a
+/// second bind of a port the kernel chose for the node, as the kernel
+/// refuses it when another process took the port after the node let it go.
+/// Since NW.30 (vault `spec/items/NW.30.md`) both transports keep the socket
+/// they reported, so the library refuses nothing, the node runs, and the
+/// listener on its reported port is the one of its report. Before NW.30 the
+/// Zenoh node released the port and bound it again, and stopped here.
 fn p5b(transport: Transport) {
     let point = "P5b";
     let binary = ok(point, transport, node_binary());
@@ -867,134 +866,58 @@ fn p5b(transport: Transport) {
     let reported = ok(point, transport, node.pending_mut().await_ports());
     let port = reported.listen_port;
     let http = reported.http_port.expect("checked in await_ports");
-    let tcp_listener = (transport == Transport::Tcp).then(|| {
-        the_listener(reported.pid, port).unwrap_or_else(|why| {
-            panic!(
-                "{point} on Tcp: a reported {port}, where its listener is bound before the report \
-                 as at d28b6d7, but {why}"
-            )
-        })
+    let at = the_listener(reported.pid, port).unwrap_or_else(|why| {
+        panic!(
+            "{point} on {transport:?}: a reported {port}, which it holds from its report, but {why}"
+        )
     });
-    let offset = fs::metadata(&node.pending().log)
-        .map(|m| m.len() as usize)
-        .unwrap_or(0);
     // A lone node, told no peers.
     ok(point, transport, node.pending().tell_peers(&[]));
 
-    match transport {
-        Transport::Zenoh => {
-            let deadline = Instant::now() + p5::TO_EXIT;
-            let mut listened: BTreeSet<u16> = BTreeSet::new();
-            let mut reports: BTreeSet<u16> = BTreeSet::new();
-            let exit = loop {
-                listened.extend(p5::held_listen_ports(reported.pid));
-                if let Some(Ok(r)) = nw16a::read_ports_file(&node.pending().ports) {
-                    reports.insert(r.listen_port);
-                }
-                if let Ok(Some(status)) = node.pending_mut().child.try_wait() {
-                    break Some(status);
-                }
-                if Instant::now() > deadline {
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            };
-            let text = fs::read_to_string(&node.pending().log).unwrap_or_default();
-            let after = text.get(offset..).unwrap_or("").to_string();
-            let binds = node.binds();
-            println!(
-                "NW16A P5b Zenoh: a reported {port}; binds {:?}, refused {:?}; LISTEN ports held \
-                 {listened:?}; exit {exit:?}; printed after PEERS_FILE:\n{after}",
-                binds.done, binds.refused
-            );
-            let elsewhere: BTreeSet<u16> = listened
-                .iter()
-                .copied()
-                .filter(|p| *p != http && *p != port)
-                .collect();
-            assert!(
-                elsewhere.is_empty(),
-                "{point} on Zenoh: a reported port {port}, its session could not bind it, and a \
-                 listened on {elsewhere:?}: it ran on another port; log after PEERS_FILE:\n{after}"
-            );
-            assert!(
-                reports.iter().all(|p| *p == port),
-                "{point} on Zenoh: a reported port {port}, then rewrote PORTS_FILE to {reports:?}"
-            );
-            assert!(
-                binds.refused.contains(&port),
-                "NW16A GAP WITNESS: a never bound its reported port {port} a second time (binds \
-                 {:?}), so this run did not exercise the gap; P5b inconclusive",
-                binds.done
-            );
-            // A node still running is killed when `node` is dropped.
-            let status = exit.unwrap_or_else(|| {
-                panic!(
-                    "{point} on Zenoh: a's session could not bind its reported port {port} \
-                     (taken in the gap) and a still runs after {:?}; log after PEERS_FILE:\n{after}",
-                    p5::TO_EXIT
-                )
-            });
-            assert!(
-                !status.success(),
-                "{point} on Zenoh: a's session could not bind its reported port {port} and a \
-                 exited with {status}, which is not a failure; log after PEERS_FILE:\n{after}"
-            );
-            assert!(
-                p5::names_port(&after, port),
-                "{point} on Zenoh: a's session could not bind its reported port {port} and a \
-                 stopped ({status}) without naming {port} in what it printed after PEERS_FILE \
-                 appeared:\n{after}"
-            );
-        }
-        Transport::Tcp => {
-            let bind_log = node.bind_log.clone();
-            let node = node.into_node(&reported);
-            let cluster = ok(
-                point,
-                transport,
-                Cluster::from_nodes(transport, vec![node], scratch, binary),
-            );
-            ok(point, transport, cluster.await_health(0));
-            std::thread::sleep(nw16a::QUIET);
-            let binds = p5::Binds::read(&bind_log);
-            println!(
-                "NW16A P5b Tcp: a reported {port}; binds {:?}, refused {:?}",
-                binds.done, binds.refused
-            );
-            assert!(
-                binds.refused.is_empty(),
-                "{point} on Tcp: the library refused binds {:?} of a node whose listener is bound \
-                 once and kept",
-                binds.refused
-            );
-            let now = the_listener(cluster.nodes[0].pid, port).unwrap_or_else(|why| {
-                panic!("{point} on Tcp: a runs, but on the port it reported, {port}, {why}")
-            });
-            let at = tcp_listener.expect("read at the report under TCP");
-            assert_eq!(
-                now.inode, at.inode,
-                "{point} on Tcp: a's listener on {port} was inode {} at the report and is {} now",
-                at.inode, now.inode
-            );
-            let held = p5::held_listen_ports(cluster.nodes[0].pid);
-            assert_eq!(
-                held,
-                BTreeSet::from([http, port]),
-                "{point} on Tcp: a holds LISTEN sockets on {held:?}"
-            );
-            ok(point, transport, cluster.await_health(0));
-        }
-    }
+    let bind_log = node.bind_log.clone();
+    let node = node.into_node(&reported);
+    let cluster = ok(
+        point,
+        transport,
+        Cluster::from_nodes(transport, vec![node], scratch, binary),
+    );
+    ok(point, transport, cluster.await_health(0));
+    std::thread::sleep(nw16a::QUIET);
+    let binds = p5::Binds::read(&bind_log);
+    println!(
+        "NW16A P5b {transport:?}: a reported {port}; binds {:?}, refused {:?}",
+        binds.done, binds.refused
+    );
+    assert!(
+        binds.refused.is_empty(),
+        "{point} on {transport:?}: the library refused binds {:?} of a node that must keep the \
+         socket it reported",
+        binds.refused
+    );
+    let now = the_listener(cluster.nodes[0].pid, port).unwrap_or_else(|why| {
+        panic!("{point} on {transport:?}: a runs, but on the port it reported, {port}, {why}")
+    });
+    assert_eq!(
+        now.inode, at.inode,
+        "{point} on {transport:?}: a's listener on {port} was inode {} at the report and is {} now",
+        at.inode, now.inode
+    );
+    let held = p5::held_listen_ports(cluster.nodes[0].pid);
+    assert_eq!(
+        held,
+        BTreeSet::from([http, port]),
+        "{point} on {transport:?}: a holds LISTEN sockets on {held:?}"
+    );
+    ok(point, transport, cluster.await_health(0));
 }
 
 #[test]
-fn p5b_with_port_0_and_peers_file_a_lost_rebind_stops_the_node_naming_its_port_zenoh() {
+fn p5b_with_port_0_and_peers_file_the_node_keeps_the_socket_it_reported_zenoh() {
     p5b(Transport::Zenoh);
 }
 
 #[test]
-fn p5b_with_port_0_and_peers_file_a_lost_rebind_stops_the_node_naming_its_port_tcp() {
+fn p5b_with_port_0_and_peers_file_the_node_keeps_the_socket_it_reported_tcp() {
     p5b(Transport::Tcp);
 }
 

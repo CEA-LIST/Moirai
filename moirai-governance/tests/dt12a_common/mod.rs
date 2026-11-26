@@ -44,25 +44,28 @@ use moirai_governance::{
     key::ReplicaKeypair,
     policy::{Credential, Policy, Role},
 };
+#[path = "../dt164/side.rs"]
+mod side;
+pub use side::{Bootstrap, Kept, LogId, Stability, Wire};
 use moirai_protocol::{
     broadcast::{
         internalizer::{Interner, SharedInterner, lock_interner},
         message::EventMessage,
-        tcsb::{IsTcsbTest, Tcsb},
+        tcsb::Tcsb,
     },
-    clock::version_vector::Version,
+    clock::{causal_frontier::CausalFrontier, version_vector::Version},
     crdt::{
         eval::Eval,
         query::{QueryOperation, Read},
-        replicated_data_type::{ReplicatedDataType, UsesUnstableService},
+        redundancy::RedundancyRelation,
+        replicated_data_type::CausalCompaction,
     },
     event::{Event, tag::Tag, tagged_op::TaggedOp},
     governance::{
         hash::Hash,
         signature::{Authorship, EventSignature},
     },
-    log_id::LogId,
-    replica::{IsReplica, Replica},
+    replica::{IsReplica, Replica, ReplicaIdx},
     state::{
         effect_context::EffectContext, log::IsLog, po_log::VecLog, unstable_state::IsUnstableCore,
     },
@@ -174,9 +177,21 @@ pub fn finish_all(cases: Vec<Checks>) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reg(pub i64);
 
-impl ReplicatedDataType for Reg {
-    type StableState = Vec<Reg>;
-    type Rejection = Infallible;
+crate::kept_data_type!(Reg);
+
+impl<U> CausalCompaction<U> for Reg
+where
+    U: IsUnstableCore<Self>,
+{
+    /// 388715b's `Vec` stable state pruned itself by the same rule (every
+    /// stable operation precedes the new one); 5be63b1 asks the data type.
+    fn compact_stable(
+        stable: &mut Kept<Reg>,
+        rdnt: RedundancyRelation<Reg>,
+        new_tagged_op: &TaggedOp<Reg>,
+    ) {
+        stable.0.retain(|o| !rdnt(o, None, false, new_tagged_op));
+    }
 
     /// The multi-value register's rule: a write supersedes what it has seen
     /// and keeps what is concurrent with it.
@@ -190,18 +205,17 @@ impl ReplicatedDataType for Reg {
     }
 }
 
-impl<U> UsesUnstableService<U> for Reg where U: IsUnstableCore<Self> {}
-
-impl<U> Eval<Read<Vec<i64>>, U> for Reg
+impl<U> Eval<Kept<Reg>, U, Read<Vec<i64>>> for Reg
 where
     U: IsUnstableCore<Self>,
 {
     fn execute_query(
-        _q: &Read<Vec<i64>>,
-        stable: &Vec<Reg>,
+        stable: &Kept<Reg>,
         unstable: &U,
+        _q: &Read<Vec<i64>>,
     ) -> <Read<Vec<i64>> as QueryOperation>::Response {
         let mut values: Vec<i64> = stable
+            .0
             .iter()
             .map(|r| r.0)
             .chain(unstable.iter().map(|t| t.op().0))
@@ -268,14 +282,14 @@ pub fn by_ids(version: &Version) -> BTreeMap<String, usize> {
             version
                 .resolver()
                 .resolve(idx)
-                .map(|id| (id.to_owned(), seq))
+                .map(|id| (id.to_string(), seq))
         })
         .collect()
 }
 
 impl IsLog for Rec {
     type Command = Reg;
-    type Op = Reg;
+    type Update = Reg;
     type Rejection = Infallible;
 
     fn prepare(&self, command: Reg) -> Reg {
@@ -313,7 +327,7 @@ impl IsLog for Rec {
         }
         self.delivered.push(Delivery {
             value: event.op().0,
-            origin: event.id().origin_id().to_owned(),
+            origin: event.id().origin_id().to_string(),
             seq: event.id().seq(),
             version,
             authorship: event.authorship(),
@@ -325,9 +339,9 @@ impl IsLog for Rec {
         self.inner.effect(event, ctx);
     }
 
-    fn stabilize(&mut self, version: &Version) {
-        self.stable = Some(by_ids(version));
-        self.inner.stabilize(version);
+    fn stabilize(&mut self, frontier: &CausalFrontier) {
+        self.stable = Some(by_ids(&Version::from((frontier, ReplicaIdx(0)))));
+        self.inner.stabilize(frontier);
     }
 
     fn redundant_by_parent(&mut self, version: &Version, conservative: bool) {
@@ -499,6 +513,8 @@ pub struct Node {
     pub host: PlaneHost<R>,
     pub interner: SharedInterner,
     pub logs: BTreeMap<&'static str, usize>,
+    /// S9: model-store's replica holds no log id; the node keeps each hosted log's.
+    pub log_ids: BTreeMap<&'static str, LogId>,
 }
 
 impl Node {
@@ -509,6 +525,7 @@ impl Node {
             host: PlaneHost::open(gov.cert.clone()),
             interner: Interner::new().into_shared(),
             logs: BTreeMap::new(),
+            log_ids: BTreeMap::new(),
         }
     }
 
@@ -551,16 +568,17 @@ impl Node {
         let id = self.id.clone();
         let interner = self.interner.clone();
         let phrase = self.phrase;
+        self.log_ids.insert(label, log_id.clone());
         let log_id = log_id.clone();
         let index = self.host.subscribe(move |oracle| {
-            let mut replica = <R as IsReplica<Rec>>::bootstrap_with_log_id_and_interner(
+            let mut replica = R::bootstrap_with_log_id_and_interner(
                 id.clone(),
                 &[id.as_str()],
-                log_id,
+                log_id.clone(),
                 interner,
             );
             if signed {
-                replica.set_authenticator(Box::new(ModelSigner::new(key(phrase))));
+                replica.set_authenticator(Box::new(ModelSigner::new(key(phrase))), log_id.as_str());
             }
             replica.set_oracle(oracle);
             replica
@@ -568,6 +586,12 @@ impl Node {
         if self.logs.insert(label, index).is_some() {
             harness_error("setup", format!("{} hosts {label} twice", self.phrase));
         }
+    }
+
+    pub fn log_id(&self, label: &str) -> &LogId {
+        self.log_ids.get(label).unwrap_or_else(|| {
+            harness_error("setup", format!("{} does not host {label}", self.phrase))
+        })
     }
 
     pub fn r(&self, label: &str) -> &R {
@@ -616,7 +640,7 @@ impl Node {
 
     /// Where this node's member table puts a principal.
     pub fn index_of(&self, phrase: &str) -> Option<usize> {
-        lock_interner(&self.interner).get(&pid(phrase)).map(|i| i.0)
+        lock_interner(&self.interner).get(&moirai_protocol::replica::ReplicaId::from(pid(phrase))).map(|i| i.0)
     }
 
     pub fn knows(&self, phrase: &str) -> bool {
@@ -629,11 +653,8 @@ impl Node {
 // -----------------------------------------------------------------------------
 
 /// A serde round trip, as every frame between two nodes takes.
-pub fn wire<T: Serialize + DeserializeOwned>(value: &T) -> T {
-    let bytes = serde_json::to_vec(value)
-        .unwrap_or_else(|e| harness_error("wire", format!("cannot encode: {e}")));
-    serde_json::from_slice(&bytes)
-        .unwrap_or_else(|e| harness_error("wire", format!("cannot decode: {e}")))
+pub fn wire<T: Wire>(value: &T) -> T {
+    value.wire()
 }
 
 /// One event frame from another node.
@@ -703,7 +724,7 @@ pub enum Row {
 
 pub fn row(node: &Node, label: &str, phrase: &str) -> Row {
     let tcsb = node.r(label).tcsb();
-    let Some(idx) = lock_interner(tcsb.interner()).get(&pid(phrase)) else {
+    let Some(idx) = tcsb.interner().get(&moirai_protocol::replica::ReplicaId::from(pid(phrase))) else {
         return Row::Absent;
     };
     let clock = tcsb.matrix_clock();
@@ -720,7 +741,7 @@ pub fn row(node: &Node, label: &str, phrase: &str) -> Row {
 /// believes that principal has delivered.
 pub fn row_of(node: &Node, label: &str, phrase: &str) -> BTreeMap<String, usize> {
     let tcsb = node.r(label).tcsb();
-    let Some(idx) = lock_interner(tcsb.interner()).get(&pid(phrase)) else {
+    let Some(idx) = tcsb.interner().get(&moirai_protocol::replica::ReplicaId::from(pid(phrase))) else {
         return BTreeMap::new();
     };
     tcsb.matrix_clock()
@@ -748,7 +769,7 @@ pub fn record(message: &EventMessage<Reg>) -> Issued {
     let event = message.event();
     Issued {
         value: event.op().0,
-        origin: event.id().origin_id().to_owned(),
+        origin: event.id().origin_id().to_string(),
         seq: event.id().seq(),
         vv: by_ids(event.version()),
     }

@@ -40,13 +40,15 @@
 
 use std::convert::Infallible;
 
+#[path = "dt164/side.rs"]
+mod side;
+use side::{Bootstrap, Kept, LogId, Stability};
 use moirai_protocol::{
     crdt::{
         eval::Eval,
         query::QueryOperation,
-        replicated_data_type::{ReplicatedDataType, UsesUnstableService},
+        replicated_data_type::CausalCompaction,
     },
-    log_id::LogId,
     state::unstable_state::IsUnstableCore,
 };
 use serde::{Deserialize, Serialize};
@@ -64,7 +66,7 @@ use moirai_governance::{
     verdict::Verdict,
 };
 #[cfg(not(feature = "crypto"))]
-use moirai_protocol::broadcast::{internalizer::lock_interner, tcsb::IsTcsbTest};
+use moirai_protocol::broadcast::internalizer::lock_interner;
 use moirai_protocol::{
     broadcast::{message::EventMessage, tcsb::Tcsb},
     crdt::query::Read,
@@ -79,23 +81,20 @@ use moirai_protocol::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Tally(i64);
 
-impl ReplicatedDataType for Tally {
-    type StableState = Vec<Tally>;
-    type Rejection = Infallible;
-}
+crate::kept_data_type!(Tally);
 
-impl<U> UsesUnstableService<U> for Tally where U: IsUnstableCore<Self> {}
+impl<U> CausalCompaction<U> for Tally where U: IsUnstableCore<Self> {}
 
-impl<U> Eval<Read<i64>, U> for Tally
+impl<U> Eval<Kept<Tally>, U, Read<i64>> for Tally
 where
     U: IsUnstableCore<Self>,
 {
     fn execute_query(
-        _q: &Read<i64>,
-        stable: &Vec<Tally>,
+        stable: &Kept<Tally>,
         unstable: &U,
+        _q: &Read<i64>,
     ) -> <Read<i64> as QueryOperation>::Response {
-        stable.iter().map(|t| t.0).sum::<i64>() + unstable.iter().map(|t| t.op().0).sum::<i64>()
+        stable.0.iter().map(|t| t.0).sum::<i64>() + unstable.iter().map(|t| t.op().0).sum::<i64>()
     }
 }
 
@@ -199,7 +198,7 @@ fn ask(plane: &SharedPlane, message: &EventMessage<Op>, bootstrap: bool) -> Verd
     let authenticator = Namer;
     // P-API: the receiving log's id, through the entry point every governed
     // `Tcsb` attests with.
-    let attestation = EventAuthenticator::<Op>::attest_for(&authenticator, &log_id(), event);
+    let attestation = EventAuthenticator::<Op>::attest_for(&authenticator, log_id().as_str(), event);
     let request = AdmissionRequest::new(event.id(), event.gref(), event.predecessors())
         .with_authorship(attestation.authorship)
         .with_lamport(*event.lamport())
@@ -216,7 +215,7 @@ fn ask(plane: &SharedPlane, message: &EventMessage<Op>, bootstrap: bool) -> Verd
 /// authenticator installed.
 fn bootstrap(id: &str, members: &[&str]) -> Node {
     let mut replica = Node::bootstrap_with_log_id(id.to_string(), members, log_id());
-    replica.set_authenticator(authenticator_for(id));
+    replica.set_authenticator(authenticator_for(id), log_id().as_str());
     replica
 }
 
@@ -308,8 +307,8 @@ fn name_of(message: &EventMessage<Op>) -> Hash {
 /// Where a replica id sits in this replica's index space.
 #[cfg(not(feature = "crypto"))]
 fn index_of(replica: &Node, id: &str) -> moirai_protocol::replica::ReplicaIdx {
-    lock_interner(replica.tcsb().interner())
-        .get(id)
+    replica.tcsb().interner()
+        .get(&moirai_protocol::replica::ReplicaId::from(id.to_string()))
         .unwrap_or_else(|| panic!("{id} was never interned here"))
 }
 

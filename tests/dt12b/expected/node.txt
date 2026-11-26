@@ -1,2 +1,0 @@
-tests/dt12b_node_boundary.rs::dt12b_c3_node_forged_tie_admits_nothing ok
-tests/dt12b_node_boundary.rs::dt12b_c3_node_signed_tie_releases_a_fenced_write ok

@@ -26,13 +26,12 @@ mod dt14_common;
 use dt14_common::{Checks, Json};
 use moirai_interp::testing::{BT_DESCRIPTOR, JSON_DESCRIPTOR};
 use moirai_interp::{ModelLog, ModelOp};
-use moirai_protocol::broadcast::tcsb::Tcsb;
-use moirai_protocol::log_id::LogId;
-use moirai_protocol::replica::{IsReplica, Replica};
+use moirai_network::generic::LogReplica;
+use moirai_network::log_id::LogId;
 use moirai_semantics::metamodel_digest;
 use serde_json::Value;
 
-type Rep = Replica<ModelLog, Tcsb<ModelOp>>;
+type Rep = LogReplica<ModelLog>;
 
 const F1: &str = "d14f1d14f1d14f1d14f1d14f1d14f1d1_json";
 
@@ -54,7 +53,7 @@ fn bytes(hex: &str) -> Option<[u8; 32]> {
 /// A log opened by `Install` under `descriptor`, with one write in it.
 fn opened(descriptor: &str, with_write: bool) -> Rep {
     let mut replica: Rep =
-        Replica::bootstrap_with_log_id("a".to_string(), &["a"], LogId::parse(F1).expect("an id"));
+        LogReplica::bootstrap_with_log_id("a".to_string(), &["a"], LogId::parse(F1).expect("an id"));
     replica
         .send(ModelOp::Install {
             model_id: F1.to_string(),
@@ -157,7 +156,7 @@ fn dt14_json_transfer_header() {
 
     // HK-4: a log nobody opened names no document and no rules.
     let unopened: Rep =
-        Replica::bootstrap_with_log_id("b".to_string(), &["b"], LogId::parse(F1).expect("an id"));
+        LogReplica::bootstrap_with_log_id("b".to_string(), &["b"], LogId::parse(F1).expect("an id"));
     let h = hook(unopened.state());
     c.check(
         "HK-4",

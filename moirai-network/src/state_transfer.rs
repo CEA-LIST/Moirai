@@ -17,9 +17,12 @@
 //! [`GenericNode`]: crate::generic::GenericNode
 //! [`QueryableLog`]: crate::query::QueryableLog
 
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize, Serializer};
 
+use moirai_protocol::broadcast::tcsb::StateSnapshot;
 use moirai_protocol::state::log::IsLog;
+
+use crate::log_id::LogId;
 
 /// A log that can be handed to a replica joining an existing session.
 ///
@@ -54,7 +57,9 @@ where
     }
 
     fn import_log(value: serde_json::Value) -> Option<Self> {
-        serde_json::from_value(value).ok()
+        crate::json_decode::from_value(value)
+            .map_err(|e| eprintln!("Refusing an unreadable transferred log: {e}"))
+            .ok()
     }
 }
 
@@ -87,36 +92,35 @@ where
 /// already accounts for. It also means the encoded form can be *larger* than
 /// the input for something small or incompressible, so [`LogPayload::encode`]
 /// keeps whichever is smaller. That makes the encoded size never exceed the
-/// plain size, which is what lets `MAX_STATE_TRANSFER_BYTES` stay a bound on
-/// the frame as well as on memory.
-///
-/// # Why `Plain` carries text (DT.20)
-///
-/// The donor's statement covers the SHA-256 of the exact uncompressed bytes it
-/// serialized (note 28 section 3.5), and a re-serialized value is not what the
-/// donor hashed. So `Plain` carries those bytes as a string, and a joiner
-/// hashes the string it was handed and parses from that same string.
+/// plain size, which is what lets `MAX_STATE_TRANSFER_LOG_BYTES` stay a bound
+/// on the message as well as on memory.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "encoding", content = "log")]
 pub enum LogPayload {
-    /// The JSON [`TransferableLog::export_log`] produced, as the exact text
-    /// the donor serialized.
-    Plain(String),
+    /// The JSON [`TransferableLog::export_log`] produced, verbatim.
+    Plain(serde_json::Value),
     /// The same JSON, zlib-deflated and base64-encoded.
     Deflate(String),
 }
 
-/// Largest log this replica will *inflate* from a `StateResponse`, in bytes.
+/// Largest log [`LogPayload::decode`] will *inflate*, in bytes, for a caller
+/// that names no bound of its own.
 ///
-/// Compression cuts both ways: the relay bounds a frame at 1 MiB, and at the
-/// ratios measured above 1 MiB of base64 deflate expands to something on the
-/// order of a gigabyte. Bounding the reader rather than trusting the sender is
-/// the same discipline the relay's `read_frame` and the bootnode's `read_body`
+/// Compression cuts both ways: at the ratios measured above a few megabytes
+/// of base64 deflate expand to something on the order of a gigabyte.
+/// Bounding the reader rather than trusting the sender is the same
+/// discipline the relay's `read_frame` and the bootnode's `read_body`
 /// already apply, and for the same reason: the socket is unauthenticated.
 ///
-/// Deliberately equal to the donor-side ceiling in `generic.rs`. A payload a
-/// donor would refuse to send is one a joiner should refuse to accept.
-const MAX_INFLATED_BYTES: u64 = 768 * 1024;
+/// This default does not bound a node's state transfer. A node joining by
+/// state transfer names its own bound to [`LogPayload::decode_within`], its
+/// donor-side ceiling (`MAX_STATE_TRANSFER_LOG_BYTES` in `generic.rs`, 128
+/// MiB): a payload a donor would refuse to send is one a joiner should
+/// refuse to accept. That ceiling, not this one, is the one sized for a
+/// 5,000-object model's logs (21 MB for the copy, 62 to 88 MB for the cut
+/// source), which a relay session carries as chunk frames since SI.13 (D2).
+/// The logs this default admits are smaller.
+const MAX_INFLATED_BYTES: u64 = 48 * 1024 * 1024;
 
 impl LogPayload {
     /// Encode an exported log, given the serialised form of it that the caller
@@ -131,13 +135,6 @@ impl LogPayload {
 
         use base64::Engine as _;
 
-        // `serde_json` writes UTF-8, so the first arm is the one taken; the
-        // value is the fallback for bytes that are not text.
-        let plain = || {
-            LogPayload::Plain(
-                String::from_utf8(serialized.to_vec()).unwrap_or_else(|_| log.to_string()),
-            )
-        };
         let mut encoder =
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         let deflated = encoder
@@ -146,60 +143,164 @@ impl LogPayload {
         let Ok(deflated) = deflated else {
             // Writing to a `Vec` does not fail for any reason worth a distinct
             // wire form; send it uncompressed and let the ceiling do its job.
-            return plain();
+            return LogPayload::Plain(log);
         };
         let encoded = base64::engine::general_purpose::STANDARD.encode(deflated);
         if encoded.len() < serialized.len() {
             LogPayload::Deflate(encoded)
         } else {
-            plain()
+            LogPayload::Plain(log)
         }
     }
 
-    /// Recover the exported log, or `None` if this payload cannot be read.
+    /// Recover the exported log, or `None` if this payload cannot be read
+    /// or would inflate past [`MAX_INFLATED_BYTES`].
     ///
     /// `None` rather than an error type because the one caller already has a
     /// defined answer for a log it cannot parse — fall back to a delta sync —
     /// and a peer built from a different model is the likeliest cause either
     /// way.
     pub fn decode(self) -> Option<serde_json::Value> {
-        serde_json::from_slice(&self.uncompressed()?).ok()
+        self.decode_within(MAX_INFLATED_BYTES)
     }
 
-    /// The exact uncompressed bytes this payload carries: the `Plain` text as
-    /// it travelled, or the `Deflate` form inflated under
-    /// [`MAX_INFLATED_BYTES`]. `None` for a payload that does not inflate, or
-    /// inflates past the bound.
-    ///
-    /// What a donor's statement hashes (note 28 section 3.5), and what a joiner
-    /// parses after the hash matched: never a re-serialization.
-    pub fn uncompressed(&self) -> Option<Vec<u8>> {
-        use std::io::Read;
-
-        use base64::Engine as _;
-
+    /// [`Self::decode`], refusing a payload that would inflate past `limit`
+    /// bytes rather than allocating it.
+    pub fn decode_within(self, limit: u64) -> Option<serde_json::Value> {
         match self {
-            LogPayload::Plain(text) => Some(text.as_bytes().to_vec()),
-            LogPayload::Deflate(text) => {
-                let deflated = base64::engine::general_purpose::STANDARD
-                    .decode(text)
-                    .ok()?;
-                let mut raw = Vec::new();
-                // One byte past the limit, so an oversized payload is detected
-                // rather than silently truncated into something that might
-                // still parse — the same shape as `moirai-bootnode`'s
-                // `read_body`.
-                flate2::read::ZlibDecoder::new(&deflated[..])
-                    .take(MAX_INFLATED_BYTES + 1)
-                    .read_to_end(&mut raw)
-                    .ok()?;
-                if raw.len() as u64 > MAX_INFLATED_BYTES {
-                    return None;
-                }
-                Some(raw)
-            }
+            LogPayload::Plain(value) => crate::json_decode::checked_value(value)
+                .map_err(|e| eprintln!("Refusing an unreadable plain log: {e}"))
+                .ok(),
+            LogPayload::Deflate(text) => crate::json_decode::decode(&inflate(&text, limit)?)
+                .map_err(|e| eprintln!("Refusing an unreadable inflated log: {e}"))
+                .ok(),
         }
     }
+
+    /// This payload as a [`StateFrame`] carries it: `Plain` as the exact text
+    /// of the value, a JSON string (DT.20), `Deflate` as it is.
+    pub fn to_wire(&self) -> LogPayload {
+        match self {
+            LogPayload::Plain(value) => {
+                LogPayload::Plain(serde_json::Value::String(value.to_string()))
+            }
+            LogPayload::Deflate(text) => LogPayload::Deflate(text.clone()),
+        }
+    }
+}
+
+/// Base64, then zlib, refusing an output past `limit` bytes rather than
+/// allocating it.
+fn inflate(text: &str, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    use base64::Engine as _;
+
+    let deflated = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()?;
+    let mut raw = Vec::new();
+    // One byte past the limit, so an oversized payload is detected rather
+    // than silently truncated into something that might still parse — the
+    // same shape as `moirai-bootnode`'s `read_body`.
+    flate2::read::ZlibDecoder::new(&deflated[..])
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut raw)
+        .ok()?;
+    (raw.len() as u64 <= limit).then_some(raw)
+}
+
+/// A `StateResponse` as it travels (DT.20, note 28 sections 3.4 and 3.5): the
+/// donor's statement and signature, `null` for both from an unsigned donor,
+/// beside the exact snapshot text and log bytes the statement hashes. `log`'s
+/// `Plain` carries that text as a JSON string, never a value, so a joiner
+/// hashes the string it was handed and parses from that same string.
+///
+/// The frame every `StateResponse` line decodes into. `TransportMessage`'s
+/// `StateResponse` variant is the in-process form of an unsigned answer, and
+/// travels as this frame ([`StateFrame::unsigned`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateFrame {
+    /// The bytes of a [`TransferStatement`], lowercase hexadecimal, or `null`.
+    #[serde(default, with = "hex_wire::optional")]
+    pub statement: Option<Vec<u8>>,
+    /// The donor's Ed25519 signature over `statement`, lowercase hexadecimal,
+    /// or `null`.
+    #[serde(default, with = "hex_wire::optional")]
+    pub signature: Option<Vec<u8>>,
+    /// The donor's serialized snapshot, the exact text it hashed.
+    pub snapshot_bytes: String,
+    /// The donor's log, via [`TransferableLog::export_log`], compressed unless
+    /// compressing it does not help; `Plain` as text.
+    pub log: LogPayload,
+    /// The log this snapshot belongs to.
+    pub log_id: LogId,
+}
+
+impl StateFrame {
+    /// An unsigned answer, as the in-process `StateResponse` travels.
+    pub fn unsigned<O: Serialize>(
+        snapshot: &StateSnapshot<O>,
+        log: &LogPayload,
+        log_id: &LogId,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
+            statement: None,
+            signature: None,
+            snapshot_bytes: serde_json::to_string(snapshot)?,
+            log: log.to_wire(),
+            log_id: log_id.clone(),
+        })
+    }
+
+    /// This frame as the in-process `StateResponse` holds it: the snapshot
+    /// parsed from its text and `Plain` text parsed into its value; the
+    /// frame back when either does not read.
+    pub(crate) fn into_unsigned<O: DeserializeOwned>(
+        self,
+    ) -> Result<(StateSnapshot<O>, LogPayload, LogId), Self> {
+        let Ok(snapshot) = crate::json_decode::decode(self.snapshot_bytes.as_bytes()) else {
+            return Err(self);
+        };
+        let log = match self.log {
+            LogPayload::Plain(serde_json::Value::String(ref text)) => {
+                match crate::json_decode::decode(text.as_bytes()) {
+                    Ok(value) => LogPayload::Plain(value),
+                    Err(_) => return Err(self),
+                }
+            }
+            LogPayload::Plain(_) => return Err(self),
+            LogPayload::Deflate(text) => LogPayload::Deflate(text),
+        };
+        Ok((snapshot, log, self.log_id))
+    }
+
+    /// The exact uncompressed log bytes this frame carries: the `Plain` text as
+    /// it travelled, or the `Deflate` form inflated under `limit`. `None` for
+    /// a `Plain` value that is not text, or a payload that does not inflate
+    /// within the bound. What a donor's statement hashes, and what a joiner
+    /// parses after the hash matched: never a re-serialization.
+    pub(crate) fn log_bytes(&self, limit: u64) -> Option<Vec<u8>> {
+        match &self.log {
+            LogPayload::Plain(serde_json::Value::String(text)) => Some(text.as_bytes().to_vec()),
+            LogPayload::Plain(_) => None,
+            LogPayload::Deflate(text) => inflate(text, limit),
+        }
+    }
+}
+
+/// `TransportMessage::StateResponse`'s wire form: the unsigned [`StateFrame`].
+pub(crate) fn serialize_unsigned_response<O: Serialize, S: Serializer>(
+    snapshot: &StateSnapshot<O>,
+    log: &LogPayload,
+    log_id: &LogId,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::Error as _;
+
+    StateFrame::unsigned(snapshot, log, log_id)
+        .map_err(S::Error::custom)?
+        .serialize(serializer)
 }
 
 /// Field 0 of a transfer statement (note 28 section 3.4): the 25 raw bytes of
@@ -471,11 +572,8 @@ pub(crate) fn digest_of(bytes: &[u8]) -> ([u8; 32], u64) {
 }
 
 /// The 32 key bytes a principal's display id names (64 hexadecimal
-/// characters), or `None` for an id that is not a key.
-///
-/// Public because a rules digest is spelled the same way (lowercase
-/// hexadecimal SHA-256), and an application's [`TransferHeaderFn`] reads the
-/// digests it reports through this one parser rather than its own (DT.14).
+/// characters), or `None` for an id that is not a key. A governance hash is
+/// spelled the same way (`GET /api/governance/ops/{hash}`).
 pub fn key_bytes_of(id: &str) -> Option<[u8; 32]> {
     let text = id.as_bytes();
     if text.len() != 64 {

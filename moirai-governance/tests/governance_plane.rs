@@ -99,11 +99,14 @@ use moirai_governance::{
     verdict::Verdict,
     view::GovView,
 };
+#[path = "dt164/side.rs"]
+mod side;
+use side::{Bootstrap, Kept, LogId, Stability};
 use moirai_protocol::{
     broadcast::{
         internalizer::{Interner, lock_interner},
         message::EventMessage,
-        tcsb::{IsTcsbTest, Tcsb},
+        tcsb::Tcsb,
     },
     clock::{
         matrix_clock::MatrixClock,
@@ -112,7 +115,7 @@ use moirai_protocol::{
     crdt::{
         eval::Eval,
         query::{QueryOperation, Read},
-        replicated_data_type::{ReplicatedDataType, UsesUnstableService},
+        replicated_data_type::CausalCompaction,
     },
     event::{Event, id::EventId},
     governance::{
@@ -121,8 +124,7 @@ use moirai_protocol::{
         hash::{HASH_LEN, Hash},
         signature::{Authorship, EventAuthenticator},
     },
-    log_id::LogId,
-    replica::{IsReplica, Replica, ReplicaIdOwned, ReplicaIdx},
+    replica::{IsReplica, Replica, ReplicaIdx},
     state::{po_log::VecLog, unstable_state::IsUnstableCore},
 };
 
@@ -137,23 +139,20 @@ struct Tally(i64);
 /// Every contribution survives: nothing here is ever redundant, so the
 /// rendered value is the sum of the whole log and a missing delivery is
 /// visible as an arithmetic difference rather than as a shape change.
-impl ReplicatedDataType for Tally {
-    type StableState = Vec<Tally>;
-    type Rejection = Infallible;
-}
+crate::kept_data_type!(Tally);
 
-impl<U> UsesUnstableService<U> for Tally where U: IsUnstableCore<Self> {}
+impl<U> CausalCompaction<U> for Tally where U: IsUnstableCore<Self> {}
 
-impl<U> Eval<Read<i64>, U> for Tally
+impl<U> Eval<Kept<Tally>, U, Read<i64>> for Tally
 where
     U: IsUnstableCore<Self>,
 {
     fn execute_query(
-        _q: &Read<i64>,
-        stable: &Vec<Tally>,
+        stable: &Kept<Tally>,
         unstable: &U,
+        _q: &Read<i64>,
     ) -> <Read<i64> as QueryOperation>::Response {
-        stable.iter().map(|t| t.0).sum::<i64>() + unstable.iter().map(|t| t.op().0).sum::<i64>()
+        stable.0.iter().map(|t| t.0).sum::<i64>() + unstable.iter().map(|t| t.op().0).sum::<i64>()
     }
 }
 
@@ -228,7 +227,7 @@ fn bootstrap(id: &str, members: &[&str]) -> Node {
     // Checking a signature needs no secret, so a replica whose id no key spells
     // still holds its peers to the same standard.
     let signer = identity_of(id).map_or_else(ModelSigner::verifier, ModelSigner::new);
-    replica.set_authenticator(Box::new(signer));
+    replica.set_authenticator(Box::new(signer), log_id().as_str());
     replica
 }
 
@@ -353,7 +352,7 @@ fn stored(replica: &Node, wanted: i64) -> Option<&Event<Op>> {
 /// matrix-clock column, the governance plane folds the key it spells. A test
 /// that names a replica `"j"` and then approves a keypair has approved somebody
 /// else, and the column would stay masked for a reason that looks like a bug.
-fn member_id(seed: u8) -> ReplicaIdOwned {
+fn member_id(seed: u8) -> String {
     keypair(seed).public().display_id()
 }
 
@@ -389,7 +388,7 @@ fn mesh_round(nodes: &mut [Node]) {
 /// The rows this replica counts, in index order.
 fn admitted_indices(replica: &Node) -> Vec<ReplicaIdx> {
     let clock = replica.tcsb().matrix_clock();
-    let len = lock_interner(replica.tcsb().interner()).resolver().len();
+    let len = replica.tcsb().interner().resolver().len();
     (0..len)
         .map(ReplicaIdx)
         .filter(|idx| clock.is_admitted(*idx))
@@ -398,8 +397,8 @@ fn admitted_indices(replica: &Node) -> Vec<ReplicaIdx> {
 
 /// Where a replica id sits in this replica's index space.
 fn index_of(replica: &Node, id: &str) -> ReplicaIdx {
-    lock_interner(replica.tcsb().interner())
-        .get(id)
+    replica.tcsb().interner()
+        .get(&moirai_protocol::replica::ReplicaId::from(id.to_string()))
         .unwrap_or_else(|| panic!("{id} was never interned here"))
 }
 
@@ -416,9 +415,9 @@ fn index_of(replica: &Node, id: &str) -> ReplicaIdx {
     reason = "the unmasked full scan is exactly what makes this an independent \
               reference, in the same discipline as the in-crate tests"
 )]
-fn reference_frontier(replica: &Node) -> Vec<(ReplicaIdOwned, Seq)> {
+fn reference_frontier(replica: &Node) -> Vec<(String, Seq)> {
     let clock = replica.tcsb().matrix_clock();
-    let resolver = lock_interner(replica.tcsb().interner()).resolver().clone();
+    let resolver = replica.tcsb().interner().resolver().clone();
     let admitted = admitted_indices(replica);
 
     let mut interner = Interner::new();
@@ -451,7 +450,7 @@ fn reference_frontier(replica: &Node) -> Vec<(ReplicaIdOwned, Seq)> {
             let id = resolver
                 .resolve(*idx)
                 .expect("an admitted index resolves in its own resolver")
-                .to_owned();
+                .to_string();
             (id, min.seq_by_idx(ReplicaIdx(col)))
         })
         .collect()
@@ -624,7 +623,7 @@ fn an_unapproved_principal_constrains_nothing() {
         }
         fresh.set_oracle(fresh_plane.oracle());
         fresh
-            .adopt(a.snapshot(), a.log().clone())
+            .try_adopt(a.snapshot(), a.log().clone())
             .expect("a fresh replica adopts");
         assert!(
             !fresh
@@ -886,7 +885,7 @@ fn the_folding_frontier_is_exactly_the_minimum_over_the_admitted_rows() {
     // "the enlarged set governs operations delivered after the approval" looks
     // like from outside.
     joiner
-        .adopt(a.snapshot(), a.log().clone())
+        .try_adopt(a.snapshot(), a.log().clone())
         .expect("a fresh replica adopts");
     let from_joiner = joiner.send(Tally(1)).expect("a tally is always enabled");
     a.receive(from_joiner);
@@ -934,7 +933,7 @@ fn the_deletion_query_answers_over_the_merged_set_and_can_answer_lower_than_the_
     // rather than read from any mask.
     let mut interner = Interner::new();
     for id in ["a", "b", "c"] {
-        interner.intern(id);
+        interner.intern(&moirai_protocol::replica::ReplicaId::from(id.to_string()));
     }
     let resolver = interner.resolver().clone();
     let mut constructed = MatrixClock::new(ReplicaIdx(0), resolver.clone());
@@ -1144,7 +1143,7 @@ fn a_held_operation_does_not_leave_this_replica() {
         "a delta sync relayed an operation the holder refused to apply"
     );
     assert!(
-        b.snapshot().suffix().is_empty(),
+        b.snapshot().outbox().is_empty(),
         "a state transfer handed a joiner an operation the donor refused to apply"
     );
 
@@ -1155,7 +1154,7 @@ fn a_held_operation_does_not_leave_this_replica() {
     b.drain_ready();
     assert_eq!(b.stability().held, 0);
     assert_eq!(b.pull(c.since()).batch().events().len(), 1);
-    assert_eq!(b.snapshot().suffix().len(), 1);
+    assert_eq!(b.snapshot().outbox().len(), 1);
 }
 
 /// gm2b, from the D2 validation plan.
@@ -1387,7 +1386,7 @@ fn a_gref_survives_receive_pull_and_snapshot_unchanged() {
     // structure over in memory.
     let json = serde_json::to_string(&b.snapshot()).expect("a snapshot serializes");
     let restored = serde_json::from_str(&json).expect("a snapshot deserializes");
-    d.adopt(restored, b.log().clone())
+    d.try_adopt(restored, b.log().clone())
         .expect("a fresh replica adopts");
     let at_d = stored(&d, 9).expect("D adopted the suffix");
     assert_eq!(at_d.gref(), &gref, "the gref did not survive `snapshot`");
@@ -1447,7 +1446,7 @@ fn a_hold_names_the_governance_operations_that_would_lift_it() {
     );
 
     let mut interner = Interner::new();
-    let (idx, _) = interner.intern("a");
+    let (idx, _) = interner.intern(&moirai_protocol::replica::ReplicaId::from("a"));
     let origin = EventId::new(idx, 1, interner.resolver().clone());
     let request = AdmissionRequest::new(&origin, &cut, &[]);
     assert_eq!(
@@ -1820,7 +1819,7 @@ struct Trajectory {
     /// `known_replicas` at each founder at the end.
     known: [usize; 3],
     /// The reported frontier at each founder at the end, ids included.
-    frontiers: Vec<Vec<(ReplicaIdOwned, Seq)>>,
+    frontiers: Vec<Vec<(String, Seq)>>,
 }
 
 /// Run the three-replica session `gm11` compares, with or without the observer.
@@ -1926,8 +1925,8 @@ fn three_replica_session(with_observer: bool) -> (Trajectory, Option<(bool, bool
         }
         // P-API: the member table's guard is released before `index_of` takes
         // it again (a `SharedInterner` is a mutex).
-        let seated = lock_interner(nodes[0].tcsb().interner())
-            .get(&observer_id)
+        let seated = nodes[0].tcsb().interner()
+            .get(&moirai_protocol::replica::ReplicaId::from(observer_id.as_str()))
             .is_some();
         observed = Some((
             seated,
@@ -2745,7 +2744,7 @@ fn a_signature_under_another_principals_id_is_refused() {
     // bootstrap exemption does not save it: the frame carries a signature, so
     // the claim is refuted rather than absent.
     let mut impostor = writer(&member, &members, &writers_plane);
-    impostor.set_authenticator(Box::new(ModelSigner::new(keypair(7))));
+    impostor.set_authenticator(Box::new(ModelSigner::new(keypair(7))), log_id().as_str());
     let frame = impostor
         .send_in_context(Tally(42), writers_plane.gref(), Vec::new())
         .expect("a tally is always enabled");
@@ -2781,11 +2780,7 @@ fn rewrite_gref(message: &EventMessage<Op>, gref: Gref) -> EventMessage<Op> {
         event.predecessors().to_vec(),
     )
     .with_signature(event.signature().copied());
-    EventMessage::new(
-        rewritten,
-        message.resolver().clone(),
-        message.log_id().clone(),
-    )
+    EventMessage::new(rewritten, message.resolver().clone())
 }
 
 /// A revocation does not freeze causal stability for the rest of the session.
@@ -2940,7 +2935,7 @@ fn a_replica_holding_refused_work_refuses_a_state_transfer() {
     assert_eq!(total(&joiner), 0);
 
     let refused = joiner
-        .adopt(donor.snapshot(), donor.log().clone())
+        .try_adopt(donor.snapshot(), donor.log().clone())
         .expect_err("a replica holding refused work is not a fresh joiner");
     assert_eq!(refused.held, 1);
     assert_eq!(refused.delivered, 0, "the hole the old guard read through");
@@ -3045,7 +3040,7 @@ fn ask(plane: &SharedPlane, message: &EventMessage<Op>, bootstrap: bool) -> Verd
     let verifier = ModelSigner::verifier();
     // P-API: the receiving log's id, through the entry point every governed
     // `Tcsb` attests with (note 28 section 2.2).
-    let attestation = EventAuthenticator::<Op>::attest_for(&verifier, &log_id(), event);
+    let attestation = EventAuthenticator::<Op>::attest_for(&verifier, log_id().as_str(), event);
     let request = AdmissionRequest::new(event.id(), event.gref(), event.predecessors())
         .with_authorship(attestation.authorship)
         .with_lamport(*event.lamport())

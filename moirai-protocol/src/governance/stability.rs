@@ -37,7 +37,7 @@
 //! prune that fires too early discards evidence that was still needed, and a
 //! prune that never fires only costs memory the bound already caps.
 
-use crate::{clock::version_vector::Seq, replica::ReplicaId};
+use crate::clock::version_vector::Seq;
 
 /// The model plane's causally stable frontier, asked one principal at a time.
 ///
@@ -50,7 +50,7 @@ pub trait StableFrontier {
     ///
     /// Zero for a principal the answering replica cannot place, which is the
     /// conservative answer — see the module header.
-    fn stable_seq(&self, id: &ReplicaId) -> Seq;
+    fn stable_seq(&self, id: &str) -> Seq;
 }
 
 /// A frontier that has nothing stable in it.
@@ -62,17 +62,10 @@ pub trait StableFrontier {
 pub struct NothingStable;
 
 impl StableFrontier for NothingStable {
-    fn stable_seq(&self, _id: &ReplicaId) -> Seq {
+    fn stable_seq(&self, _id: &str) -> Seq {
         0
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_empty_frontier_holds_every_prune_back() {
-        assert_eq!(NothingStable.stable_seq("anybody"), 0);
-    }
-}
+mod tests;

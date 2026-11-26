@@ -1,1 +1,0 @@
-tests/dt20_vector.rs::dt20_vec_the_statement_writer_reproduces_the_vector ok

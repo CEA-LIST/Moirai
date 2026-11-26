@@ -24,9 +24,6 @@
 mod dt20_common;
 
 use dt20_common::*;
-use moirai_protocol::broadcast::internalizer::lock_interner;
-use moirai_protocol::broadcast::tcsb::IsTcsbTest;
-use moirai_protocol::log_id::LogId;
 
 fn not_counted(r: Row) -> bool {
     r != Row::Counted
@@ -83,7 +80,7 @@ fn serve(donor: &mut Peer, requester: &str, log: &LogId) -> Option<String> {
 fn agrees(joiner: &Peer, log: &LogId, line: &str) -> bool {
     let snapshot = snapshot_of_line(line);
     let tcsb = joiner.log(log).tcsb();
-    let ours = lock_interner(tcsb.interner()).resolver().clone();
+    let ours = tcsb.interner().resolver();
     ours.agrees_with(snapshot.resolver())
 }
 

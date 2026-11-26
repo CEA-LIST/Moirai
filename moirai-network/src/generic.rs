@@ -3,7 +3,7 @@
 //! This module provides [`GenericNode`], which is parameterised with a single
 //! log type `L` that implements [`IsLog`].
 //!
-//! The operation type `L::Op` must satisfy the transport bounds:
+//! The operation type `L::Update` must satisfy the transport bounds:
 //! `Serialize + DeserializeOwned + Clone + Debug + Send + 'static`
 //!
 
@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
 
+use crate::message::{BatchMessage, EventMessage};
 #[cfg(not(feature = "crypto"))]
 use moirai_governance::Namer;
 #[cfg(feature = "crypto")]
@@ -29,14 +30,14 @@ use moirai_governance::{GovOp, ModelSigner, PublicKey, ReplicaKeypair, Signature
 use moirai_governance::{GovernanceError, SharedPlane, SignedGovOp};
 use moirai_protocol::broadcast::batch::Batch;
 use moirai_protocol::broadcast::internalizer::{lock_interner, Interner, SharedInterner};
-use moirai_protocol::broadcast::message::{BatchMessage, EventMessage};
-use moirai_protocol::broadcast::tcsb::{IsTcsb, StateSnapshot, Tcsb};
+use moirai_protocol::broadcast::tcsb::StateSnapshot;
+
+use crate::log_id::LogId;
 use moirai_protocol::governance::admission::AdmissionOracle;
 use moirai_protocol::governance::gref::Gref;
 use moirai_protocol::governance::hash::Hash as GovHash;
 use moirai_protocol::governance::signature::EventAuthenticator;
-use moirai_protocol::log_id::LogId;
-use moirai_protocol::replica::{IsReplica, IssueError, Replica, ReplicaIdx};
+use moirai_protocol::replica::{IssueError, ReplicaIdx};
 use moirai_protocol::state::log::IsLog;
 
 use crate::any_transport::AnyTransport;
@@ -47,16 +48,16 @@ use crate::discovery::{Discovery, DiscoveryConfig};
 use crate::governance_api::{self, Submitted};
 use crate::query::QueryableLog;
 use crate::state_transfer::{
-    digest_of, fresh_nonce, key_bytes_of, LogPayload, TransferHeaderFn, TransferRefusal,
-    TransferStatement, TransferableLog,
+    digest_of, fresh_nonce, key_bytes_of, LogPayload, StateFrame, TransferHeaderFn,
+    TransferRefusal, TransferStatement, TransferableLog,
 };
 use crate::transport::{CrdtTransport, PeerId, TransportMessage, MAX_GOVERNANCE_BATCH};
 use crate::HashMap;
 
-/// A replica over the transport `MOIRAI_TRANSPORT` names: TCP, routed per
-/// peer, unless it says `zenoh`. The alias to build a node with unless there
-/// is a reason not to.
-pub type Node<L> = GenericNode<L, AnyTransport<<L as IsLog>::Op>>;
+/// A replica over the transport `MOIRAI_TRANSPORT` names: Zenoh when it is
+/// unset or says `zenoh`, TCP routed per peer when it says `tcp`. The alias to
+/// build a node with unless there is a reason not to.
+pub type Node<L> = GenericNode<L, AnyTransport<<L as IsLog>::Update>>;
 
 /// Former name of [`Node`], from when TCP was the only way to reach a peer.
 #[deprecated(
@@ -68,7 +69,7 @@ pub type TcpNode<L> = Node<L>;
 /// One hosted log together with its causal bookkeeping: the per-model bundle a
 /// node keeps, which is not a peer, a process or a connection. See
 /// [`GenericNode`].
-pub type LogReplica<L> = Replica<L, Tcsb<<L as IsLog>::Op>>;
+pub use crate::log_replica::LogReplica;
 
 /// What a governed log runs with: the node's one plane's admission gate, and
 /// the authenticator that signs as the node's identity and verifies every
@@ -112,8 +113,13 @@ pub type DescribeFn = fn(&str) -> Result<ServedDescriptor, String>;
 /// name is whatever the application reads out of it.
 pub type NameFn = fn(&ServedDescriptor) -> Option<String>;
 
-/// The application's look inside a bound log: the descriptor's text, once
-/// the log carries one, or `None` while it does not.
+/// The application's look inside a bound log: the text of the descriptor
+/// the log was opened with, once the log carries one, or `None` while it
+/// does not. The one a binding's key is checked against: a rebase (SI.14)
+/// that put the log under another descriptor since is the log's own, and
+/// the binding follows it through the descriptor in force that
+/// [`GenericNode::enable_rebase`]'s hook reads, without being read as a
+/// contradiction of the key.
 ///
 /// The node calls this on every pass for each bound log it has not yet
 /// compared with the model's own history — every join under a metamodel it
@@ -126,6 +132,45 @@ pub type NameFn = fn(&ServedDescriptor) -> Option<String>;
 ///
 /// See [`GenericNode::enable_descriptor_adoption`].
 pub type AdoptFn<L> = fn(&LogReplica<L>) -> Option<String>;
+
+/// The application's migration hook (SI.12): given a hosted log, the id
+/// minted for its successor and the descriptor the successor is to be opened
+/// under, the operation that cuts the source and the operations that open
+/// and fill the successor, in that order; or the reason it refuses, in which
+/// case nothing is written. See [`GenericNode::enable_migration`].
+///
+/// As with every other hook, the node reads inside neither the log nor the
+/// operations: what a migration maps, and what it refuses, is the
+/// application's.
+pub type MigrateFn<L> = fn(
+    &LogReplica<L>,
+    &LogId,
+    &ServedDescriptor,
+) -> Result<(<L as IsLog>::Update, Vec<<L as IsLog>::Update>), String>;
+
+/// The application's migration status of a hosted log, served verbatim on
+/// `GET /api/model/{id}/migration`. See [`GenericNode::enable_migration`].
+pub type MigrationFn<L> = fn(&LogReplica<L>) -> serde_json::Value;
+
+/// The application's rebase hook (SI.14): given a hosted log, the revision of
+/// its descriptor it is to be put under in place, and the names of what the
+/// revision removes, the one operation that does so, written on the log
+/// itself; or the reason it refuses, in which case nothing is written. See
+/// [`GenericNode::enable_rebase`].
+pub type RebaseFn<L> =
+    fn(&LogReplica<L>, &ServedDescriptor, &[String]) -> Result<<L as IsLog>::Update, String>;
+
+/// How many times the descriptor a hosted log is under has changed: a node
+/// serves the model under the descriptor in force, and checks this number
+/// on every pass to know when to look again. See
+/// [`GenericNode::enable_rebase`].
+pub type GenerationFn<L> = fn(&LogReplica<L>) -> u64;
+
+/// The application's check of the operations only a migration writes:
+/// `Err(reason)` refuses an adapter-submitted operation on any log, the
+/// default log and logs with no binding included. See
+/// [`GenericNode::enable_migration`].
+pub type MigrationOnlyFn<O> = fn(&O) -> Result<(), String>;
 
 /// How long a replica with no history waits on one donor before asking another,
 /// and how long it waits before starting a fresh round once every peer has been
@@ -147,43 +192,46 @@ pub type AdoptFn<L> = fn(&LogReplica<L>) -> Option<String>;
 /// retry on an event that will not recur reintroduces ask-once.
 const STATE_TRANSFER_RETRY: Duration = Duration::from_secs(2);
 
-/// Largest serialised log this replica will put in a `StateResponse`.
+/// Largest frame this node writes as one frame on purpose: a `Batch` frame
+/// above it goes out one `Event` frame per event instead (see
+/// `broadcast_batch`).
 ///
-/// # Why there has to be one
+/// # Why there is one
 ///
-/// A `StateResponse` is a single newline-delimited frame, and over a relay the
-/// relay reads it with a cap: `MAX_FRAME_BYTES = 1 MiB` in
-/// `moirai-relay/src/main.rs`, where an over-long frame is an *error* rather
-/// than a truncation, because truncating would feed the remainder back as the
-/// next frame. So the donor's own relay session is what dies, and the joiner —
-/// still with no history — re-asks every [`STATE_TRANSFER_RETRY`] and kills it
-/// again. Without a ceiling here the failure mode of a large model is a loop
-/// that takes the donor off the relay rather than a refusal anybody can act on.
-///
-/// # Why this number
-///
-/// Below the relay's 1 MiB, with the rest left for the `snapshot` beside the
-/// log and the relay envelope around both. It is checked against the log
-/// *before* compression, which is the conservative direction twice over:
-/// [`LogPayload::encode`] keeps whichever of the compressed and plain forms is
-/// smaller, so what goes on the wire is never larger than what is measured
-/// here, and the number is simultaneously a bound on the memory a joiner needs
-/// to hold the log — which compression does not reduce.
-///
-/// Uniform across transports rather than per route: the donor answers a
-/// `StateRequest` without knowing whether the reply will go direct or be
-/// relayed, and a direct connection reads the whole frame into memory with no
-/// cap of its own (`direct_transport.rs`), so a ceiling is wanted there too.
-///
-/// # What it does not fix
-///
-/// A session whose model genuinely exceeds this cannot transfer state at all,
-/// and no ordered feature compacts — see the eg-walker finding — so that is
-/// reachable by session age alone rather than only by model size. Chunking is
-/// the answer and it is phase 3; this makes the failure clean and diagnosable
-/// in the meantime, which is what the joiner's existing `StateUnavailable`
-/// handling was already written for.
+/// It was the ceiling on one state transfer while a frame had to cross a
+/// relay whole: `moirai-relay` reads at most `MAX_FRAME_BYTES = 1 MiB` as one
+/// frame (`moirai-relay/src/main.rs`) and ends the session of a sender that
+/// writes more. A relay session now carries any message as chunk frames
+/// under that bound (`relay_transport.rs`, SI.13 D2), so the state transfer
+/// has its own, larger ceiling, [`MAX_STATE_TRANSFER_LOG_BYTES`]. This one
+/// stays the bound under which a batch is still one frame, so that a peer
+/// that delivers it delivers the edit in one step.
 const MAX_STATE_TRANSFER_BYTES: usize = 768 * 1024;
+
+/// Largest serialised log this replica will put in a `StateResponse`, and
+/// accept from one.
+///
+/// A bound on memory, not on frames: a relay session writes a message above
+/// its frame bound as chunk frames under it, reassembled by the receiver
+/// before the node sees the message (SI.13 D2), and a direct link reads a
+/// frame of any length. So the logs of a 5,000-object model and of its copy
+/// transfer whole (measured in SI.13's runs: 21 MB for the copy, 62 to 88 MB
+/// for the cut source, whose stable prefix a delta sync cannot carry), and a
+/// joiner of either no longer falls back to a delta sync.
+///
+/// The joiner inflates a payload up to this bound and no further
+/// ([`LogPayload::decode_within`]): a payload a donor would refuse to send is
+/// one a joiner should refuse to accept.
+const MAX_STATE_TRANSFER_LOG_BYTES: usize = 128 * 1024 * 1024;
+
+/// How long one pass of the event loop spends applying a migration's copy
+/// once its answer has been sent (SI.13 D1): short, so that every request
+/// the HTTP API sends the loop meanwhile is answered well inside its
+/// deadline.
+const COPY_STEP: Duration = Duration::from_millis(50);
+
+/// How many of a copy's events go out in one batch while it is applied.
+const COPY_BROADCAST_EVERY: usize = 512;
 
 // Alias for these bounds, needed to transport operations over the network (e.g. via HTTP API).
 pub trait NetworkOp: Serialize + DeserializeOwned + Clone + Debug + Send + 'static {}
@@ -207,9 +255,9 @@ impl<T> NetworkOp for T where T: Serialize + DeserializeOwned + Clone + Debug + 
 /// because causal stability is per log. What the logs share is the member
 /// table ([`SharedInterner`]), because that describes the session and not any
 /// one model.
-pub struct GenericNode<L: IsLog, T: CrdtTransport<Op = L::Op>>
+pub struct GenericNode<L: IsLog, T: CrdtTransport<Op = L::Update>>
 where
-    L::Op: NetworkOp,
+    L::Update: NetworkOp,
 {
     replica_id: String,
     /// The logs this node hosts, one per model.
@@ -246,7 +294,7 @@ where
     ///
     /// Ids only, and nothing more is knowable here: which metamodel a log is
     /// bound to lives in that log's first operation, which this node does not
-    /// hold, and `L::Op` is opaque to this type anyway.
+    /// hold, and `L::Update` is opaque to this type anyway.
     ///
     /// An id leaves the set when [`host_log`] starts hosting it, so a model
     /// this node has joined stops being offered as one it could join.
@@ -256,8 +304,8 @@ where
     /// [`host_log`]: GenericNode::host_log
     seen_not_hosted: BTreeSet<LogId>,
     transport: T,
-    adapter_op_rx: Receiver<Intake<L::Op>>,
-    adapter_op_tx: Sender<Intake<L::Op>>,
+    adapter_op_rx: Receiver<Intake<L::Update>>,
+    adapter_op_tx: Sender<Intake<L::Update>>,
     /// Minted once per node process and the first half of every version this
     /// node serves; see [`version_of`]. A version is a count of deliveries,
     /// and a count restarts from zero with the process, so without this a
@@ -326,7 +374,7 @@ where
     /// called on create only, never on join: the header travels with the
     /// log, and the creator writes it exactly once.
     descriptor_key_fn: Option<fn(&serde_json::Value) -> Option<String>>,
-    register_fn: Option<RegisterFn<L::Op>>,
+    register_fn: Option<RegisterFn<L::Update>>,
     /// The application's naming hook, installed by
     /// [`Self::enable_model_naming`]: the name a create gives the id it
     /// mints. `None` mints the bare form.
@@ -337,14 +385,36 @@ where
     /// `register_fn` writes. `None` guards nothing. What it protects is the
     /// application's business; the node knows nothing about the shape of an
     /// operation.
-    op_guard_fn: Option<OpGuardFn<L::Op>>,
+    op_guard_fn: Option<OpGuardFn<L::Update>>,
+    /// The application's two migration hooks, installed together by
+    /// [`Self::enable_migration`]; `None` until then, and both migration
+    /// routes answer [`MigrateRefused::NotEnabled`].
+    migrate_fn: Option<MigrateFn<L>>,
+    migration_fn: Option<MigrationFn<L>>,
+    /// The application's check of what only a migration writes, run on
+    /// every adapter-submitted operation once [`Self::enable_migration`]
+    /// installed it.
+    migration_only_fn: Option<MigrationOnlyFn<L::Update>>,
+    /// The application's rebase hooks, installed together by
+    /// [`Self::enable_rebase`]; `None` until then, and a rebase answers
+    /// [`MigrateRefused::NotEnabled`].
+    rebase_fn: Option<RebaseFn<L>>,
+    generation_fn: Option<GenerationFn<L>>,
+    /// The descriptor in force in a log, which a confirmed binding follows;
+    /// [`AdoptFn`]'s shape, read after a rebase rather than at the opening.
+    in_force_fn: Option<AdoptFn<L>>,
+    /// The copies this node planned, by the model each migrated (SI.13 D1):
+    /// the successor, the operations still to apply, and how far it got.
+    /// Kept once finished, without its plan, so the source's status goes on
+    /// reporting it.
+    copies: BTreeMap<LogId, CopyJob<L::Update>>,
     /// Outbound reporting, when `DASHBOARD_URL` was configured. `None` is the
     /// pre-existing behaviour in full: no thread, no request, and the delivery
     /// trace left switched off.
-    dashboard: Option<DashboardSink<L::Op>>,
+    dashboard: Option<DashboardSink<L::Update>>,
     /// The operations behind events not yet reported. Empty and untouched while
     /// `dashboard` is `None`.
-    ops_by_event: OpsByEvent<L::Op>,
+    ops_by_event: OpsByEvent<L::Update>,
     last_report: Option<Instant>,
     last_state_render: Option<Instant>,
     started_at: Instant,
@@ -384,7 +454,7 @@ struct HostedLog<L: IsLog> {
     /// Log of all operations delivered to this log (for the operations
     /// endpoint). Display only: it over-counts remote operations while both
     /// peers dial each other.
-    operation_log: Vec<L::Op>,
+    operation_log: Vec<L::Update>,
     /// Operations *originated* here and accepted by the CRDT.
     ///
     /// Separate from `operation_log`, which counts deliveries. This one is
@@ -431,12 +501,18 @@ struct Binding {
     /// described and its key compared with this one, nothing here knows
     /// whether the claim is true. `false` at registration for a create and a
     /// join alike, and set once the comparison has been made — after which
-    /// there is nothing left to compare, because one log holds one metamodel
-    /// for its whole life.
+    /// there is nothing left to compare: one log is opened under one
+    /// metamodel, and the one way it changes afterwards, a rebase (SI.14),
+    /// is the log's own, which the binding then follows (`generation`).
     ///
     /// It is what keeps [`GenericNode::resolve_bindings`] from describing
     /// every hosted model's descriptor on every pass of the event loop.
     confirmed: bool,
+    /// The application's generation of the descriptor in force the binding
+    /// follows ([`GenerationFn`]): a rebase puts the model under another
+    /// descriptor, which the binding then follows (SI.14, M21). Zero for a
+    /// log no rebase has moved.
+    generation: u64,
 }
 
 /// Whether a bound log's metamodel is one this node can serve.
@@ -492,15 +568,16 @@ enum BindingState {
     /// is not. See [`BoundDescriptor::Disputed`].
     ///
     /// Terminal, and it exists so that a disagreement is reported once
-    /// instead of on every pass of the event loop: one log holds one
-    /// metamodel for its whole life, so a descriptor that did not match will
-    /// not be replaced by one that does.
+    /// instead of on every pass of the event loop: one log is opened under
+    /// one metamodel, so a descriptor that did not match will not be
+    /// replaced by one that does; a rebase does not make a foreign binding
+    /// follow it.
     Foreign,
 }
 
 impl<L: IsLog> HostedLog<L>
 where
-    L::Op: NetworkOp,
+    L::Update: NetworkOp,
 {
     fn new(replica: LogReplica<L>) -> Self {
         Self {
@@ -533,8 +610,7 @@ where
     }
 
     /// `true` while this log holds nothing at all: nothing delivered, nothing
-    /// waiting in its inbox, nothing retained in its outbox, nothing held by
-    /// its admission gate.
+    /// waiting in its inbox, nothing retained in its outbox.
     ///
     /// Stricter than [`has_no_history`], and the condition a *sibling* must
     /// meet before another log may adopt a donor's ordering: `Tcsb` re-seats
@@ -572,13 +648,12 @@ mod cost {
     use std::sync::Arc;
 
     use deepsize::{Context, DeepSizeOf};
-    use moirai_protocol::broadcast::tcsb::IsTcsbTest;
 
     use super::*;
 
     impl<L: IsLog> DeepSizeOf for HostedLog<L>
     where
-        L::Op: NetworkOp + DeepSizeOf,
+        L::Update: NetworkOp + DeepSizeOf,
     {
         /// The log's causal bookkeeping (inbox, outbox, matrix clock, the
         /// stable version, the log id, and the shared member table once per
@@ -604,7 +679,6 @@ mod cost {
         fn deep_size_of_children(&self, context: &mut Context) -> usize {
             self.donor.deep_size_of_children(context)
                 + self.donors_tried.deep_size_of_children(context)
-                + self.retired.capacity() * std::mem::size_of::<[u8; 32]>()
         }
     }
 
@@ -621,7 +695,7 @@ mod cost {
     /// and on the heap, walked with the context the caller is charging.
     fn entry_size<L: IsLog>(log_id: &LogId, log: &HostedLog<L>, context: &mut Context) -> usize
     where
-        L::Op: NetworkOp + DeepSizeOf,
+        L::Update: NetworkOp + DeepSizeOf,
     {
         std::mem::size_of::<LogId>()
             + log_id.deep_size_of_children(context)
@@ -641,7 +715,7 @@ mod cost {
 
     impl<L: IsLog> DeepSizeOf for Entries<'_, L>
     where
-        L::Op: NetworkOp + DeepSizeOf,
+        L::Update: NetworkOp + DeepSizeOf,
     {
         fn deep_size_of_children(&self, context: &mut Context) -> usize {
             self.0
@@ -656,16 +730,16 @@ mod cost {
 
     impl<L: IsLog> DeepSizeOf for Entry<'_, L>
     where
-        L::Op: NetworkOp + DeepSizeOf,
+        L::Update: NetworkOp + DeepSizeOf,
     {
         fn deep_size_of_children(&self, context: &mut Context) -> usize {
             entry_size(self.0, self.1, context)
         }
     }
 
-    impl<L: IsLog<Command = <L as IsLog>::Op>, T: CrdtTransport<Op = L::Op>> GenericNode<L, T>
+    impl<L: IsLog<Command = <L as IsLog>::Update>, T: CrdtTransport<Op = L::Update>> GenericNode<L, T>
     where
-        L::Op: NetworkOp + DeepSizeOf,
+        L::Update: NetworkOp + DeepSizeOf,
     {
         /// The deep size of the hosted-log map, `m(N)` in the plan: every
         /// entry's key and log, inline and on the heap, the member table
@@ -692,7 +766,7 @@ mod cost {
             let mut tables: Vec<*const Mutex<Interner>> = self
                 .logs
                 .values()
-                .map(|log| Arc::as_ptr(log.replica.tcsb().interner()))
+                .map(|log| Arc::as_ptr(log.replica.tcsb().shared_interner()))
                 .chain(std::iter::once(Arc::as_ptr(&self.interner)))
                 .collect();
             tables.sort_unstable();
@@ -772,15 +846,6 @@ impl TransferState {
     }
 }
 
-/// What a state response carries, as it arrived: nothing in it has been
-/// parsed into anything a hosted log holds (DT.20).
-struct TransferFrame {
-    statement: Option<Vec<u8>>,
-    signature: Option<Vec<u8>>,
-    snapshot_bytes: String,
-    payload: LogPayload,
-}
-
 /// The donor's delivered frontier as a snapshot states it: its own row, by
 /// principal key, ascending, zero entries omitted (note 28 section 3.4 field 9
 /// and section 3.6 step 10). `None` when a member with a non-zero count is not
@@ -788,11 +853,10 @@ struct TransferFrame {
 fn frontier_of<O>(snapshot: &StateSnapshot<O>) -> Option<Vec<([u8; 32], u64)>> {
     let resolver = snapshot.resolver();
     let mut frontier = snapshot
-        .matrix_clock()
-        .origin_version()
+        .delivered()
         .iter()
         .filter(|(_, seq)| *seq != 0)
-        .map(|(idx, seq)| Some((key_bytes_of(resolver.resolve(idx)?)?, seq as u64)))
+        .map(|(idx, seq)| Some((key_bytes_of(resolver.resolve(idx)?.as_ref())?, seq as u64)))
         .collect::<Option<Vec<_>>>()?;
     frontier.sort_unstable();
     Some(frontier)
@@ -930,6 +994,43 @@ impl Display for ServeRefused {
 
 impl std::error::Error for ServeRefused {}
 
+/// Why [`GenericNode::migrate`] declined, or the migration status could not
+/// be read. Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrateRefused {
+    /// No migration hooks, or no registration hooks, were installed; see
+    /// [`GenericNode::enable_migration`].
+    NotEnabled,
+    /// The node does not host the model.
+    NotHosted(LogId),
+    /// The `metamodel_id` names no descriptor this node holds: the successor
+    /// is opened from the descriptor, so it has to be here.
+    UnknownMetamodel(serde_json::Value),
+    /// The application refused the migration, and said why.
+    Refused(String),
+    /// The model is the successor of a copy this node is still writing
+    /// (SI.13, M14): migrating it now would cut it short of the copy, so it
+    /// can be migrated once the copy is whole. Says which copy and how far
+    /// it got.
+    CopyInProgress(String),
+}
+
+impl Display for MigrateRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotEnabled => write!(f, "model migration is not enabled on this node"),
+            Self::NotHosted(log_id) => write!(f, "model {log_id} is not hosted here"),
+            Self::UnknownMetamodel(id) => {
+                write!(f, "this node holds no descriptor for metamodel {id}")
+            }
+            Self::Refused(why) => write!(f, "the migration was refused: {why}"),
+            Self::CopyInProgress(why) => write!(f, "the migration was refused: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for MigrateRefused {}
+
 impl From<HostError> for RegisterRefused {
     fn from(error: HostError) -> Self {
         match error {
@@ -1046,6 +1147,115 @@ impl Claim {
     }
 }
 
+/// The reply handle of a control command that writes, carrying the
+/// command's [`Claim`] (SI.13, M13).
+///
+/// A registration, a descriptor, a migration, a pause or a resume is settled
+/// with the event loop as an operation is: the loop takes the claim before it
+/// carries the command out, and the HTTP API abandons it when its caller can
+/// wait no longer, so a command answered as not taken in time is never
+/// carried out. The claim travels inside the reply handle rather than beside
+/// it, so a command's variant keeps the fields it had, and `send` is
+/// [`Sender::send`].
+pub(crate) struct Claimed<T> {
+    claim: Claim,
+    sender: Sender<T>,
+}
+
+impl<T> Claimed<T> {
+    /// A handle answering on `sender`, settled through `claim`.
+    pub(crate) fn new(claim: Claim, sender: Sender<T>) -> Self {
+        Self { claim, sender }
+    }
+
+    /// The event loop's side of the claim: `true` when the command is now
+    /// the loop's to carry out, `false` when its adapter gave up on it first.
+    pub(crate) fn take(&self) -> bool {
+        self.claim.take()
+    }
+
+    /// Answer the command.
+    pub(crate) fn send(&self, answer: T) -> Result<(), mpsc::SendError<T>> {
+        self.sender.send(answer)
+    }
+}
+
+/// What a rebase answers once this node has delivered it (SI.14, M15): the
+/// model itself, under the revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rebased {
+    /// The model's id, which a rebase keeps.
+    pub model_id: LogId,
+}
+
+/// What a migration answers once the cut is written (SI.13 D1): the
+/// successor, and whether its copy was whole by the route's deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Migrated {
+    /// The successor's id.
+    pub model_id: LogId,
+    /// `true` when every operation of the copy was applied before the
+    /// answer; `false` when the event loop goes on applying it in later
+    /// steps, or when it stopped.
+    pub whole: bool,
+    /// Why the copy stopped before the answer, when an operation of it was
+    /// refused: the cut stands, and nothing more of the copy is applied.
+    pub stopped: Option<String>,
+}
+
+/// A migration planned against this node's replica of a model, nothing of
+/// it written yet: the successor, the cut, and the successor's operations.
+struct MigrationPlan<O> {
+    successor: LogId,
+    key: String,
+    metamodel_id: serde_json::Value,
+    cut: O,
+    ops: Vec<O>,
+    /// When planning began.
+    started: Instant,
+    /// How long planning took.
+    planned: Duration,
+}
+
+/// A copy this node planned (SI.13 D1): the successor and how far it got,
+/// and, while it is still being written, the operations of its plan still
+/// to apply. Once finished only the first four fields are kept, so the plan
+/// and any operations it never applied are freed.
+struct CopyJob<O> {
+    successor: LogId,
+    applied: usize,
+    of: usize,
+    /// Why the successor's intake refused an operation of the plan, which
+    /// stops the copy. Not expected: the plan is the successor's own.
+    failed: Option<String>,
+    /// `None` once the copy is finished.
+    writing: Option<Writing<O>>,
+}
+
+/// The part of a [`CopyJob`] kept only while it is being written.
+struct Writing<O> {
+    /// The operations of the plan still to apply, in order.
+    pending: std::vec::IntoIter<O>,
+    /// When the migration began, for the log lines that report it.
+    started: Instant,
+}
+
+impl<O> CopyJob<O> {
+    /// Whether nothing more will be applied.
+    fn finished(&self) -> bool {
+        self.applied == self.of || self.failed.is_some()
+    }
+
+    /// The progress a status reports under `copy`.
+    fn progress(&self) -> serde_json::Value {
+        let mut progress = json!({ "applied": self.applied, "of": self.of });
+        if let Some(failed) = &self.failed {
+            progress["failed"] = json!(failed);
+        }
+        progress
+    }
+}
+
 /// One operation submitted by an adapter, with a oneshot reply channel.
 pub struct OpEnvelope<O> {
     pub op: O,
@@ -1083,17 +1293,17 @@ pub enum Intake<O> {
 pub(crate) enum ControlCmd {
     Pause {
         peer_id: String,
-        reply: Sender<OpResult>,
+        reply: Claimed<OpResult>,
     },
     Resume {
         peer_id: String,
-        reply: Sender<OpResult>,
+        reply: Claimed<OpResult>,
     },
     PauseAll {
-        reply: Sender<OpResult>,
+        reply: Claimed<OpResult>,
     },
     ResumeAll {
-        reply: Sender<OpResult>,
+        reply: Claimed<OpResult>,
     },
     Peers {
         reply: Sender<serde_json::Value>,
@@ -1109,7 +1319,7 @@ pub(crate) enum ControlCmd {
         reply: Sender<serde_json::Value>,
     },
     Leave {
-        reply: Sender<OpResult>,
+        reply: Claimed<OpResult>,
     },
     /// The hosted models, for `GET /api/models`.
     Models {
@@ -1119,7 +1329,7 @@ pub(crate) enum ControlCmd {
     Register {
         model_id: Option<LogId>,
         metamodel_id: serde_json::Value,
-        reply: Sender<Result<Registered, RegisterRefused>>,
+        reply: Claimed<Result<Registered, RegisterRefused>>,
     },
     /// One model's state, with the version it was read at; `None` when the
     /// node does not host it.
@@ -1164,29 +1374,49 @@ pub(crate) enum ControlCmd {
     /// holds, so the HTTP thread asks for the change rather than making it.
     AddMetamodel {
         text: String,
-        reply: Sender<Result<Served, ServeRefused>>,
+        reply: Claimed<Result<Served, ServeRefused>>,
     },
     /// Whether the node hosts a log.
     Hosts {
         log_id: LogId,
         reply: Sender<bool>,
     },
+    /// `POST /api/model/{id}/migrate`. See [`GenericNode::migrate_by`].
+    Migrate {
+        log_id: LogId,
+        metamodel_id: serde_json::Value,
+        /// Until when the loop may go on applying the copy before it
+        /// answers: the route's own deadline.
+        deadline: Instant,
+        reply: Claimed<Result<Migrated, MigrateRefused>>,
+    },
+    /// `POST /api/model/{id}/migrate` with `"strategy": "rebase"`. See
+    /// [`GenericNode::rebase`].
+    Rebase {
+        log_id: LogId,
+        metamodel_id: serde_json::Value,
+        drops: Vec<String>,
+        reply: Claimed<Result<Rebased, MigrateRefused>>,
+    },
+    /// `GET /api/model/{id}/migration`: the application's status of one
+    /// hosted log.
+    Migration {
+        log_id: LogId,
+        reply: Sender<Result<serde_json::Value, MigrateRefused>>,
+    },
     /// `POST /api/governance`: the decoded operations, in input order. `None`
     /// back from a node without a plane. See
     /// [`GenericNode::submit_governance`].
     GovernanceSubmit {
         ops: Vec<Submitted>,
-        /// See [`Claim`]: an abandoned submission is never applied.
-        claim: Claim,
-        reply: Sender<Option<serde_json::Value>>,
+        reply: Claimed<Option<serde_json::Value>>,
     },
     /// A validated local admin decision, signed at the event loop's current
     /// heads and submitted through the same door as offline operations.
     #[cfg(feature = "crypto")]
     GovernanceAdmin {
         op: Box<GovOp>,
-        claim: Claim,
-        reply: Sender<Result<Option<serde_json::Value>, &'static str>>,
+        reply: Claimed<Result<Option<serde_json::Value>, &'static str>>,
     },
     /// `GET /api/governance`; `None` without a plane.
     GovernanceView {
@@ -1311,9 +1541,9 @@ pub struct BatchResult {
     pub version: Option<String>,
 }
 
-impl<L: IsLog<Command = <L as IsLog>::Op>, T: CrdtTransport<Op = L::Op>> GenericNode<L, T>
+impl<L: IsLog<Command = <L as IsLog>::Update>, T: CrdtTransport<Op = L::Update>> GenericNode<L, T>
 where
-    L::Op: NetworkOp,
+    L::Update: NetworkOp,
 {
     fn unit_result_to_op_result<E: Display>(
         result: Result<(), E>,
@@ -1353,7 +1583,7 @@ where
         log_id: LogId,
     ) -> Self {
         let interner = Interner::new().into_shared();
-        let replica: LogReplica<L> = IsReplica::bootstrap_with_log_id_and_interner(
+        let replica: LogReplica<L> = LogReplica::bootstrap_with_log_id_and_interner(
             replica_id.clone(),
             members,
             log_id.clone(),
@@ -1390,6 +1620,13 @@ where
             register_fn: None,
             name_fn: None,
             op_guard_fn: None,
+            migrate_fn: None,
+            migration_fn: None,
+            migration_only_fn: None,
+            rebase_fn: None,
+            generation_fn: None,
+            in_force_fn: None,
+            copies: BTreeMap::new(),
             dashboard: None,
             ops_by_event: OpsByEvent::default(),
             last_report: None,
@@ -1421,7 +1658,7 @@ where
         if self.logs.contains_key(&log_id) {
             return Err(HostError::AlreadyHosted(log_id));
         }
-        let mut replica: LogReplica<L> = IsReplica::bootstrap_with_log_id_and_interner(
+        let mut replica: LogReplica<L> = LogReplica::bootstrap_with_log_id_and_interner(
             self.replica_id.clone(),
             &[self.replica_id.as_str()],
             log_id.clone(),
@@ -1629,24 +1866,23 @@ where
     /// The gate and the authenticator one hosted log runs with: the node's
     /// plane's oracle, which shares the plane rather than copying it, and the
     /// node's identity. `None` on an ungoverned node.
-    fn log_governance(&self) -> Option<LogGovernance<L::Op>> {
+    fn log_governance(&self) -> Option<LogGovernance<L::Update>> {
         let plane = self.plane.as_ref()?;
         #[cfg(feature = "crypto")]
-        let authenticator: Box<dyn EventAuthenticator<L::Op>> = Box::new(
+        let authenticator: Box<dyn EventAuthenticator<L::Update>> = Box::new(
             self.identity
                 .clone()
                 .map_or_else(ModelSigner::verifier, ModelSigner::new),
         );
         #[cfg(not(feature = "crypto"))]
-        let authenticator: Box<dyn EventAuthenticator<L::Op>> = Box::new(Namer);
+        let authenticator: Box<dyn EventAuthenticator<L::Update>> = Box::new(Namer);
         Some((plane.oracle(), authenticator))
     }
 
     /// Install `governance` on `replica`; nothing on an ungoverned node.
-    fn govern(replica: &mut LogReplica<L>, governance: Option<LogGovernance<L::Op>>) {
+    fn govern(replica: &mut LogReplica<L>, governance: Option<LogGovernance<L::Update>>) {
         if let Some((oracle, authenticator)) = governance {
-            replica.set_oracle(oracle);
-            replica.set_authenticator(authenticator);
+            replica.set_governance(oracle, authenticator);
         }
     }
 
@@ -1886,6 +2122,9 @@ where
                 Ok(served) if served.key == key => BindingState::Held,
                 _ => BindingState::Foreign,
             };
+            // Confirmed against the descriptor the log was opened with, and
+            // left at generation zero: `follow_descriptors` below moves it
+            // to the descriptor in force when a rebase was delivered first.
             if let Some(binding) = self
                 .logs
                 .get_mut(&log_id)
@@ -1920,6 +2159,7 @@ where
                 ),
             }
         }
+        self.follow_descriptors();
     }
 
     /// Bind a log joined by id alone to the descriptor its own history
@@ -2019,7 +2259,7 @@ where
     pub fn enable_registration(
         &mut self,
         descriptor_key_fn: fn(&serde_json::Value) -> Option<String>,
-        register_fn: RegisterFn<L::Op>,
+        register_fn: RegisterFn<L::Update>,
     ) {
         self.descriptor_key_fn = Some(descriptor_key_fn);
         self.register_fn = Some(register_fn);
@@ -2056,7 +2296,7 @@ where
     /// disagree.
     ///
     /// [`enable_registration`]: GenericNode::enable_registration
-    pub fn enable_op_guard(&mut self, guard: OpGuardFn<L::Op>) {
+    pub fn enable_op_guard(&mut self, guard: OpGuardFn<L::Update>) {
         self.op_guard_fn = Some(guard);
     }
 
@@ -2144,6 +2384,7 @@ where
             // against — for a create too, whose opening operation carries
             // the descriptor it was written from.
             confirmed: false,
+            generation: 0,
         };
         if let Some(log) = self.logs.get_mut(&log_id) {
             log.binding = Some(binding);
@@ -2182,6 +2423,509 @@ where
         })
     }
 
+    /// Install the application's migration hooks (SI.12): `migrate` plans a
+    /// migration of a hosted log, `status` reads one log's migration status,
+    /// and `migration_only` refuses, at every adapter intake, the operations
+    /// only a migration writes (a cut, say), so that no client can write
+    /// one through `POST /api/model/{id}/op` or `/ops`, nor through the
+    /// default log's routes. Needs [`Self::enable_registration`] too, whose
+    /// key hook is what a migration's `metamodel_id` is resolved through.
+    ///
+    /// Purely additive: without it both migration routes answer 501 and
+    /// nothing else changes.
+    pub fn enable_migration(
+        &mut self,
+        migrate: MigrateFn<L>,
+        status: MigrationFn<L>,
+        migration_only: MigrationOnlyFn<L::Update>,
+    ) {
+        self.migrate_fn = Some(migrate);
+        self.migration_fn = Some(status);
+        self.migration_only_fn = Some(migration_only);
+    }
+
+    /// Install the application's rebase hooks (SI.14): `rebase` plans the
+    /// rebase of a hosted log onto a revision of its descriptor, and
+    /// `generation` tells the node when the descriptor a log is under has
+    /// changed, which a rebase delivered from any replica does. Needs
+    /// [`Self::enable_registration`] too, whose key hook resolves a rebase's
+    /// `metamodel_id`, and [`Self::enable_descriptor_adoption`] with
+    /// [`Self::enable_metamodel_upload`], through which a log's binding
+    /// follows the descriptor in force: the model is listed under it, and
+    /// served it on its metamodel route, on a node that did not hold it too.
+    ///
+    /// `in_force` reads the descriptor a log is under now, where the
+    /// adoption hook ([`AdoptFn`]) reads the one it was opened with: a
+    /// binding is confirmed against the latter, so a join under the opening
+    /// descriptor's key that catches up past a rebase is not foreign, and
+    /// then follows the former.
+    ///
+    /// Purely additive: without it a rebase answers 501 and nothing else
+    /// changes.
+    pub fn enable_rebase(
+        &mut self,
+        rebase: RebaseFn<L>,
+        generation: GenerationFn<L>,
+        in_force: AdoptFn<L>,
+    ) {
+        self.rebase_fn = Some(rebase);
+        self.generation_fn = Some(generation);
+        self.in_force_fn = Some(in_force);
+    }
+
+    /// Rebase a hosted model in place onto the revision `metamodel_id`
+    /// names, removing what `drops` names: the primitive behind
+    /// `POST /api/model/{id}/migrate` with `"strategy": "rebase"` (SI.14,
+    /// M15).
+    ///
+    /// The application's hook plans it against this node's replica of the
+    /// model; the operation is written on the model's own log and broadcast,
+    /// and the model's binding follows the revision before this answers, so
+    /// the first read after the answer lists the model under it. Refused,
+    /// with nothing written, when the model is not hosted, when it is the
+    /// successor of a copy this node is still writing, when the node holds
+    /// no descriptor for `metamodel_id`, and when the hook or the model's
+    /// own intake refuses.
+    pub fn rebase(
+        &mut self,
+        log_id: &LogId,
+        metamodel_id: serde_json::Value,
+        drops: &[String],
+    ) -> Result<Rebased, MigrateRefused> {
+        let (Some(rebase), Some(descriptor_key)) = (self.rebase_fn, self.descriptor_key_fn) else {
+            return Err(MigrateRefused::NotEnabled);
+        };
+        let Some(log) = self.logs.get(log_id) else {
+            return Err(MigrateRefused::NotHosted(log_id.clone()));
+        };
+        if let Some(job) = self.copy_writing(log_id) {
+            return Err(MigrateRefused::CopyInProgress(format!(
+                "model {log_id} is a migration's copy still being written here ({} of {} \
+                 operations): it can be migrated once its copy is whole",
+                job.applied, job.of
+            )));
+        }
+        let unknown = || MigrateRefused::UnknownMetamodel(metamodel_id.clone());
+        let key = descriptor_key(&metamodel_id).ok_or_else(unknown)?;
+        let held = self
+            .descriptors()
+            .iter()
+            .find(|held| held.key == key)
+            .cloned()
+            .ok_or_else(unknown)?;
+        let op = rebase(&log.replica, &held, drops).map_err(MigrateRefused::Refused)?;
+        let event = self.apply_local(log_id, op).map_err(|reason| {
+            MigrateRefused::Refused(format!(
+                "the rebase was refused, so nothing was written: {reason}"
+            ))
+        })?;
+        self.broadcast(TransportMessage::Event { event });
+        self.follow_descriptors();
+        eprintln!(
+            "[{}] rebased model {} in place onto metamodel {}",
+            self.replica_id, log_id, held.key
+        );
+        Ok(Rebased {
+            model_id: log_id.clone(),
+        })
+    }
+
+    /// Let every confirmed binding follow the descriptor its log has in
+    /// force, once the application says it changed ([`GenerationFn`]): the
+    /// log's own descriptor is served, and the binding takes its key and its
+    /// listing entry (SI.14, M21). A binding the model's history
+    /// contradicted stays foreign; a descriptor that cannot be served leaves
+    /// the binding where it was, reported once.
+    fn follow_descriptors(&mut self) {
+        let (Some(adopt), Some(generation)) = (self.in_force_fn, self.generation_fn) else {
+            return;
+        };
+        let moved: Vec<(LogId, u64, Option<String>)> =
+            self.logs
+                .iter()
+                .filter_map(|(log_id, log)| {
+                    let binding = log.binding.as_ref().filter(|binding| {
+                        binding.confirmed && binding.state == BindingState::Held
+                    })?;
+                    let now = generation(&log.replica);
+                    (now != binding.generation).then(|| (log_id.clone(), now, adopt(&log.replica)))
+                })
+                .collect();
+        for (log_id, now, text) in moved {
+            let outcome = text.map(|text| self.add_metamodel(text));
+            let Some(binding) = self
+                .logs
+                .get_mut(&log_id)
+                .and_then(|log| log.binding.as_mut())
+            else {
+                continue;
+            };
+            binding.generation = now;
+            match outcome {
+                Some(Ok(served)) => {
+                    eprintln!(
+                        "[{}] model {} is now under metamodel {}{}",
+                        self.replica_id,
+                        log_id,
+                        served.key,
+                        if served.added {
+                            ", now served here"
+                        } else {
+                            ""
+                        }
+                    );
+                    binding.key = Some(served.key);
+                    binding.metamodel_id = served.listing;
+                }
+                Some(Err(refused)) => eprintln!(
+                    "[{}] model {} is now under a descriptor that cannot be served here: {}",
+                    self.replica_id, log_id, refused
+                ),
+                None => {}
+            }
+        }
+    }
+
+    /// The refusal of an adapter-submitted operation that only a migration
+    /// writes; `Ok` when no migration hooks are installed.
+    fn check_migration_only(&self, op: &L::Update) -> Result<(), String> {
+        self.migration_only_fn.map_or(Ok(()), |check| check(op))
+    }
+
+    /// Migrate a hosted model to a new one under the descriptor
+    /// `metamodel_id` names, and apply the whole copy before answering:
+    /// [`Self::migrate_by`] with no deadline, which the route uses instead.
+    ///
+    /// Refused as [`Self::migrate_by`] is, and also when an operation of the
+    /// copy was refused, which stopped it: the cut then stands, and the
+    /// source's status reports the stop under `copy.failed`.
+    pub fn migrate(
+        &mut self,
+        log_id: &LogId,
+        metamodel_id: serde_json::Value,
+    ) -> Result<LogId, MigrateRefused> {
+        let plan = self.plan_migration(log_id, metamodel_id)?;
+        let successor = self.begin_migration(log_id, plan)?;
+        self.advance_copy(log_id, None);
+        match self.copies.get(log_id).and_then(|job| job.failed.clone()) {
+            Some(failed) => Err(MigrateRefused::Refused(format!(
+                "the cut is written, but the copy into {successor} stopped: {failed}"
+            ))),
+            None => Ok(successor),
+        }
+    }
+
+    /// Migrate a hosted model to a new one under the descriptor
+    /// `metamodel_id` names: the primitive behind
+    /// `POST /api/model/{id}/migrate` (SI.12, SI.13 D1).
+    ///
+    /// The application's hook plans it against this node's replica of the
+    /// model, with a freshly minted id for the successor: the cut, and the
+    /// successor's operations. The cut is written first and broadcast, so
+    /// the model is frozen at the very read the copy was planned from and
+    /// every replica learns of the successor from it; the successor is
+    /// hosted, bound to the descriptor as a created model is, and its
+    /// operations are then applied in order and broadcast as they are, until
+    /// the copy is whole or `deadline` passes, whichever is first. The answer
+    /// says which ([`Migrated::whole`]); past the deadline the event loop
+    /// applies the rest in short steps ([`COPY_STEP`]), each followed by
+    /// everything else the loop serves, and the source's status reports the
+    /// progress under `copy` ([`Self::migration_status`]).
+    ///
+    /// The successor is hosted fresh and this node writes nothing else to it
+    /// until the copy is whole (an adapter's write to it is refused
+    /// meanwhile), so its `n`th operation is this node's event `n` on it: the
+    /// plan's links among the copied objects name their targets by those
+    /// events (`@<seq>.<step>`), which every replica resolves against the
+    /// event's origin, this node.
+    ///
+    /// Refused, with nothing written, when the model is not hosted, when it
+    /// is the successor of a copy this node is still writing (it can be
+    /// migrated once that copy is whole), when the node holds no descriptor
+    /// for `metamodel_id`, when the hook refuses, and when the model's own
+    /// intake refuses the cut. Once the cut is written it stands: an
+    /// operation of the plan the successor's intake refused would stop the
+    /// copy, which the status then reports under `copy.failed` and the
+    /// answer under [`Migrated::stopped`].
+    pub fn migrate_by(
+        &mut self,
+        log_id: &LogId,
+        metamodel_id: serde_json::Value,
+        deadline: Instant,
+    ) -> Result<Migrated, MigrateRefused> {
+        let plan = self.plan_migration(log_id, metamodel_id)?;
+        self.carry_out_migration(log_id, plan, deadline)
+    }
+
+    /// Write a planned migration and apply its copy until `deadline`: the
+    /// part of [`Self::migrate_by`] that writes.
+    fn carry_out_migration(
+        &mut self,
+        log_id: &LogId,
+        plan: MigrationPlan<L::Update>,
+        deadline: Instant,
+    ) -> Result<Migrated, MigrateRefused> {
+        let model_id = self.begin_migration(log_id, plan)?;
+        let whole = self.advance_copy(log_id, Some(deadline));
+        let job = self.copies.get(log_id);
+        if let Some((job, writing)) = job.and_then(|job| Some((job, job.writing.as_ref()?))) {
+            eprintln!(
+                "[{}] answering the migration of model {} at its deadline: {} of {} operations \
+                 copied, {} ms after it began",
+                self.replica_id,
+                log_id,
+                job.applied,
+                job.of,
+                writing.started.elapsed().as_millis()
+            );
+        }
+        let stopped = job.and_then(|job| job.failed.clone());
+        Ok(Migrated {
+            model_id,
+            whole,
+            stopped,
+        })
+    }
+
+    /// Plan a migration against this node's replica of the model, writing
+    /// nothing: the application's hook, with a freshly minted id for the
+    /// successor. See [`Self::migrate_by`].
+    fn plan_migration(
+        &self,
+        log_id: &LogId,
+        metamodel_id: serde_json::Value,
+    ) -> Result<MigrationPlan<L::Update>, MigrateRefused> {
+        let (Some(migrate), Some(descriptor_key)) = (self.migrate_fn, self.descriptor_key_fn)
+        else {
+            return Err(MigrateRefused::NotEnabled);
+        };
+        let Some(log) = self.logs.get(log_id) else {
+            return Err(MigrateRefused::NotHosted(log_id.clone()));
+        };
+        if let Some(job) = self.copy_writing(log_id) {
+            return Err(MigrateRefused::CopyInProgress(format!(
+                "model {log_id} is a migration's copy still being written here ({} of {} \
+                 operations): it can be migrated once its copy is whole",
+                job.applied, job.of
+            )));
+        }
+        let unknown = || MigrateRefused::UnknownMetamodel(metamodel_id.clone());
+        let key = descriptor_key(&metamodel_id).ok_or_else(unknown)?;
+        let held = self
+            .descriptors()
+            .iter()
+            .find(|held| held.key == key)
+            .cloned()
+            .ok_or_else(unknown)?;
+        let successor = self.mint_model_id(&held);
+        let started = Instant::now();
+        let (cut, ops) =
+            migrate(&log.replica, &successor, &held).map_err(MigrateRefused::Refused)?;
+        Ok(MigrationPlan {
+            successor,
+            key,
+            metamodel_id,
+            cut,
+            ops,
+            started,
+            planned: started.elapsed(),
+        })
+    }
+
+    /// Host a planned migration's successor, write and broadcast the cut,
+    /// and keep the successor's operations as a copy to apply. See
+    /// [`Self::migrate_by`].
+    fn begin_migration(
+        &mut self,
+        log_id: &LogId,
+        plan: MigrationPlan<L::Update>,
+    ) -> Result<LogId, MigrateRefused> {
+        let MigrationPlan {
+            successor,
+            key,
+            metamodel_id,
+            cut,
+            ops,
+            started,
+            planned,
+        } = plan;
+        self.host_log(successor.clone())
+            .map_err(|error| MigrateRefused::Refused(error.to_string()))?;
+        if let Some(log) = self.logs.get_mut(&successor) {
+            log.binding = Some(Binding {
+                key: Some(key),
+                metamodel_id: metamodel_id.clone(),
+                state: BindingState::Held,
+                // Checked by `resolve_bindings` against the descriptor the
+                // successor's first operation carries, as a create is.
+                confirmed: false,
+                generation: 0,
+            });
+        }
+        let cut = match self.apply_local(log_id, cut) {
+            Ok(cut) => cut,
+            Err(reason) => {
+                // Nothing was applied to the successor yet: dropping it drops
+                // every trace of it.
+                self.logs.remove(&successor);
+                return Err(MigrateRefused::Refused(format!(
+                    "the cut was refused, so nothing was written: {reason}"
+                )));
+            }
+        };
+        self.broadcast(TransportMessage::Event { event: cut });
+        eprintln!(
+            "[{}] migrated model {} to {} under metamodel {}: the cut is written, {} operations \
+             to copy (planned in {} ms, cut in {} ms)",
+            self.replica_id,
+            log_id,
+            successor,
+            metamodel_id,
+            ops.len(),
+            planned.as_millis(),
+            (started.elapsed() - planned).as_millis()
+        );
+        self.copies.insert(
+            log_id.clone(),
+            CopyJob {
+                successor: successor.clone(),
+                of: ops.len(),
+                applied: 0,
+                failed: None,
+                writing: Some(Writing {
+                    pending: ops.into_iter(),
+                    started,
+                }),
+            },
+        );
+        Ok(successor)
+    }
+
+    /// Apply the copy of `source`'s migration, broadcasting its events as it
+    /// goes, until it is whole or `until` passes; at least one operation
+    /// when any is left, so a successor never waits a pass with no history.
+    /// Answers whether the copy is whole.
+    fn advance_copy(&mut self, source: &LogId, until: Option<Instant>) -> bool {
+        let Some(mut job) = self.copies.remove(source) else {
+            return true;
+        };
+        let Some(mut writing) = job.writing.take() else {
+            let whole = job.applied == job.of;
+            self.copies.insert(source.clone(), job);
+            return whole;
+        };
+        let mut events = Vec::new();
+        while !job.finished() {
+            let Some(op) = writing.pending.next() else {
+                break;
+            };
+            match self.apply_local(&job.successor, op) {
+                Ok(event) => {
+                    events.push(event);
+                    job.applied += 1;
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "[{}] the copy of model {} into {} stopped at operation {} of {}: {}",
+                        self.replica_id,
+                        source,
+                        job.successor,
+                        job.applied + 1,
+                        job.of,
+                        reason
+                    );
+                    job.failed = Some(format!(
+                        "operation {} of {} was refused: {reason}",
+                        job.applied + 1,
+                        job.of
+                    ));
+                }
+            }
+            if events.len() >= COPY_BROADCAST_EVERY {
+                self.broadcast_batch(std::mem::take(&mut events));
+            }
+            if until.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
+        }
+        self.broadcast_batch(events);
+        let whole = job.applied == job.of;
+        if whole {
+            eprintln!(
+                "[{}] the copy of model {} into {} is whole: {} operations, {} ms after the \
+                 migration began",
+                self.replica_id,
+                source,
+                job.successor,
+                job.of,
+                writing.started.elapsed().as_millis()
+            );
+        }
+        if !job.finished() {
+            job.writing = Some(writing);
+        }
+        self.copies.insert(source.clone(), job);
+        whole
+    }
+
+    /// One step of every copy still being applied, [`COPY_STEP`] at most in
+    /// all; called once per pass of the event loop.
+    fn advance_copies(&mut self) {
+        let open: Vec<LogId> = self
+            .copies
+            .iter()
+            .filter(|(_, job)| !job.finished())
+            .map(|(source, _)| source.clone())
+            .collect();
+        if open.is_empty() {
+            return;
+        }
+        let until = Instant::now() + COPY_STEP;
+        for source in open {
+            self.advance_copy(&source, Some(until));
+            if Instant::now() >= until {
+                break;
+            }
+        }
+    }
+
+    /// Why an adapter may not write to `log_id` now: it is the successor of
+    /// a copy this node is still applying, whose plan names its objects by
+    /// this node's own events on it, in order.
+    fn copy_in_progress(&self, log_id: &LogId) -> Option<String> {
+        self.copy_writing(log_id).map(|job| {
+            format!(
+                "model {log_id} is a migration's copy still being written here ({} of {} \
+                 operations): a local write waits until it is whole",
+                job.applied, job.of
+            )
+        })
+    }
+
+    /// The copy this node is still writing into `log_id`, when `log_id` is
+    /// the successor of one.
+    fn copy_writing(&self, log_id: &LogId) -> Option<&CopyJob<L::Update>> {
+        self.copies
+            .values()
+            .find(|job| job.successor == *log_id && !job.finished())
+    }
+
+    /// The application's migration status of a hosted log, with the progress
+    /// of the copy this node planned of it, when it planned one, under
+    /// `copy` (SI.13, M9).
+    fn migration_status(&self, log_id: &LogId) -> Result<serde_json::Value, MigrateRefused> {
+        let status = self.migration_fn.ok_or(MigrateRefused::NotEnabled)?;
+        let log = self
+            .logs
+            .get(log_id)
+            .ok_or_else(|| MigrateRefused::NotHosted(log_id.clone()))?;
+        let mut answer = status(&log.replica);
+        if let (Some(job), Some(fields)) = (self.copies.get(log_id), answer.as_object_mut()) {
+            fields.insert("copy".to_string(), job.progress());
+        }
+        Ok(answer)
+    }
+
     /// A fresh id for a model created under `descriptor`: named by the
     /// application's naming hook when it gives a name, bare otherwise.
     fn mint_model_id(&self, descriptor: &ServedDescriptor) -> LogId {
@@ -2201,6 +2945,7 @@ where
                 metamodel_id: serde_json::Value::Null,
                 state: BindingState::Pending,
                 confirmed: false,
+                generation: 0,
             });
         }
         eprintln!(
@@ -2270,7 +3015,7 @@ where
     }
 
     /// Get a sender that can be used to submit ops from other threads.
-    pub fn op_sender(&self) -> Sender<Intake<L::Op>> {
+    pub fn op_sender(&self) -> Sender<Intake<L::Update>> {
         self.adapter_op_tx.clone()
     }
 
@@ -2279,7 +3024,7 @@ where
     /// The HTTP implementation lives in `http_api.rs` and communicates with the
     /// generic node through channels.
     pub fn start_http(&self, port: u16) {
-        crate::http_api::start_http_api::<L::Op>(
+        crate::http_api::start_http_api::<L::Update>(
             port,
             self.replica_id.clone(),
             self.default_log.clone(),
@@ -2298,7 +3043,7 @@ where
     ///
     /// [`start_http`]: GenericNode::start_http
     pub fn start_http_on(&self, listener: TcpListener) {
-        crate::http_api::start_http_api_on::<L::Op>(
+        crate::http_api::start_http_api_on::<L::Update>(
             listener,
             self.replica_id.clone(),
             self.default_log.clone(),
@@ -2363,7 +3108,7 @@ where
     /// Ask `peer` for everything of `log_id`, compacted state included, under
     /// `nonce`, which the caller has made the log's outstanding request.
     fn request_state_transfer(&mut self, log_id: &LogId, peer: &PeerId, nonce: [u8; 32]) {
-        let msg = TransportMessage::StateRequest {
+        let msg = TransportMessage::StateRequestFrame {
             id: self.replica_id.clone(),
             log_id: log_id.clone(),
             nonce,
@@ -2390,7 +3135,7 @@ where
         requester: &str,
         log_id: &LogId,
         nonce: [u8; 32],
-    ) -> TransportMessage<L::Op> {
+    ) -> TransportMessage<L::Update> {
         let Some(log) = self.logs.get(log_id) else {
             // Not a joiner of anything held here. Stamped with the default
             // log — the transport's contract is "the log the donor hosts" —
@@ -2449,15 +3194,15 @@ where
             }
         };
         let log_bytes = raw.len();
-        if log_bytes > MAX_STATE_TRANSFER_BYTES {
+        if log_bytes > MAX_STATE_TRANSFER_LOG_BYTES {
             eprintln!(
                 "[{}] refusing a state transfer of log {} to {}: the log is {} bytes, ceiling is {}",
-                self.replica_id, ours, requester, log_bytes, MAX_STATE_TRANSFER_BYTES
+                self.replica_id, ours, requester, log_bytes, MAX_STATE_TRANSFER_LOG_BYTES
             );
             return TransportMessage::StateUnavailable {
                 reason: format!(
                     "this replica's log is {log_bytes} bytes, above the \
-                     {MAX_STATE_TRANSFER_BYTES} byte ceiling on one state transfer"
+                     {MAX_STATE_TRANSFER_LOG_BYTES} byte ceiling on one state transfer"
                 ),
                 log_id: ours,
             };
@@ -2483,34 +3228,33 @@ where
         // The table is the node's, so every hosted log grows the row on its
         // next touch. A requester that never adopts this answer stays a silent
         // member and holds stability for good, as any silent member does.
-        lock_interner(&self.interner).intern(requester);
+        lock_interner(&self.interner).intern(&requester.into());
         let snapshot = log.replica.snapshot();
-        // The snapshot travels as the exact text this node hashes (DT.20, note
-        // 28 section 3.5), so it is serialized once, here, and never again.
-        let snapshot_bytes = match serde_json::to_string(&snapshot) {
-            Ok(text) => text,
-            Err(e) => {
-                return TransportMessage::StateUnavailable {
-                    reason: format!("this replica's snapshot could not be serialised: {e}"),
+        let payload = LogPayload::encode(exported, &raw);
+        // A governed donor with a key signs the exact bytes it sends (DT.20);
+        // any other answer is unsigned and travels as the unsigned frame.
+        match self.sign_transfer(requester, nonce, log_id, log, &snapshot, &raw) {
+            Some((statement, signature, snapshot_bytes)) => {
+                TransportMessage::StateResponseFrame(StateFrame {
+                    statement: Some(statement),
+                    signature: Some(signature),
+                    snapshot_bytes,
+                    log: payload.to_wire(),
                     log_id: ours,
-                };
+                })
             }
-        };
-        let (statement, signature) = self
-            .sign_transfer(requester, nonce, log, &snapshot, &snapshot_bytes, &raw)
-            .unzip();
-        TransportMessage::StateResponse {
-            statement,
-            signature,
-            snapshot_bytes,
-            log: LogPayload::encode(exported, &raw),
-            log_id: ours,
+            None => TransportMessage::StateResponse {
+                snapshot,
+                log: payload,
+                log_id: ours,
+            },
         }
     }
 
-    /// The statement a governed donor with a key signs about one transfer, and
-    /// its signature (DT.20, note 28 section 3.4): every field taken here, in
-    /// the pass that took the snapshot, after the requester was interned.
+    /// The statement a governed donor with a key signs about one transfer, its
+    /// signature, and the exact snapshot text it covers (DT.20, note 28
+    /// section 3.4): every field taken here, in the pass that took the
+    /// snapshot, after the requester was interned.
     ///
     /// `None`, and the answer travels unsigned, on an ungoverned node, on a
     /// governed node with no key, and for a requester or a member whose id is
@@ -2521,13 +3265,16 @@ where
         &self,
         requester: &str,
         nonce: [u8; 32],
+        log_id: &LogId,
         log: &HostedLog<L>,
-        snapshot: &StateSnapshot<L::Op>,
-        snapshot_bytes: &str,
+        snapshot: &StateSnapshot<L::Update>,
         log_bytes: &[u8],
-    ) -> Option<(Vec<u8>, Vec<u8>)> {
+    ) -> Option<(Vec<u8>, Vec<u8>, String)> {
         let plane = self.plane.as_ref()?;
         let identity = self.identity.as_ref()?;
+        // The snapshot travels as the exact text this node hashes (note 28
+        // section 3.5), so it is serialized once, here, and never again.
+        let snapshot_bytes = serde_json::to_string(snapshot).ok()?;
         let (snapshot_sha256, snapshot_len) = digest_of(snapshot_bytes.as_bytes());
         let (log_sha256, log_len) = digest_of(log_bytes);
         let gref = plane.gref();
@@ -2535,7 +3282,7 @@ where
             requester: key_bytes_of(requester)?,
             donor: *identity.public().as_bytes(),
             nonce,
-            log_id: log.replica.log_id().as_str().to_owned(),
+            log_id: log_id.as_str().to_owned(),
             // What the donor's own log retains, read through the
             // application's hook; zeros when it has none, which no joiner's
             // header check accepts.
@@ -2553,7 +3300,7 @@ where
         };
         let bytes = statement.to_bytes();
         let signature = identity.sign(&bytes).to_bytes().to_vec();
-        Some((bytes, signature))
+        Some((bytes, signature, snapshot_bytes))
     }
 
     /// The lite build holds no keys, so its answers travel unsigned.
@@ -2562,11 +3309,11 @@ where
         &self,
         _requester: &str,
         _nonce: [u8; 32],
+        _log_id: &LogId,
         _log: &HostedLog<L>,
-        _snapshot: &StateSnapshot<L::Op>,
-        _snapshot_bytes: &str,
+        _snapshot: &StateSnapshot<L::Update>,
         _log_bytes: &[u8],
-    ) -> Option<(Vec<u8>, Vec<u8>)> {
+    ) -> Option<(Vec<u8>, Vec<u8>, String)> {
         None
     }
 
@@ -2578,7 +3325,7 @@ where
     /// ([`Self::verify_transfer`]) and refuses on the first that fails,
     /// changing nothing but the refusal count and writing nothing: the retry
     /// timer, not the refusal, sends the next request.
-    fn receive_state(&mut self, log_id: &LogId, from: &PeerId, frame: TransferFrame) {
+    fn receive_state(&mut self, log_id: &LogId, from: &PeerId, frame: StateFrame) {
         let Some(import) = self.import_log else {
             eprintln!(
                 "[{}] {} sent a state transfer but this replica cannot accept one",
@@ -2593,18 +3340,44 @@ where
             }
             return;
         }
-        let snapshot = match serde_json::from_str(&frame.snapshot_bytes) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
+        match frame.into_unsigned() {
+            Ok((snapshot, log, _)) => self.receive_unsigned_state(log_id, from, snapshot, log),
+            Err(_) => {
                 eprintln!(
-                    "[{}] could not read the snapshot {} sent ({e}); falling back to a delta sync",
+                    "[{}] could not read the state transfer {} sent; falling back to a delta sync",
                     self.replica_id, from
                 );
                 self.request_delta_sync(log_id, from);
-                return;
             }
+        }
+    }
+
+    /// An answer with no statement, as the in-process `StateResponse` holds
+    /// it. A governed node refuses it: it names no nonce, so it answers no
+    /// request (note 28 section 3.6 step 1). An ungoverned node adopts it as
+    /// before DT.20.
+    fn receive_unsigned_state(
+        &mut self,
+        log_id: &LogId,
+        from: &PeerId,
+        snapshot: StateSnapshot<L::Update>,
+        payload: LogPayload,
+    ) {
+        let Some(import) = self.import_log else {
+            eprintln!(
+                "[{}] {} sent a state transfer but this replica cannot accept one",
+                self.replica_id, from
+            );
+            return;
         };
-        match frame.payload.decode().and_then(import) {
+        if self.plane.is_some() {
+            self.refuse_transfer(log_id, from, TransferRefusal::Unsolicited);
+            return;
+        }
+        match payload
+            .decode_within(MAX_STATE_TRANSFER_LOG_BYTES as u64)
+            .and_then(|value| snapshot.resolver().with_members(|| import(value)))
+        {
             Some(state) => self.adopt_state(log_id, from, snapshot, state),
             None => {
                 eprintln!(
@@ -2614,6 +3387,20 @@ where
                 self.request_delta_sync(log_id, from);
             }
         }
+    }
+
+    /// The log a frame carries, parsed from its exact bytes and imported,
+    /// detached, against the snapshot's members.
+    fn import_transferred(
+        frame: &StateFrame,
+        snapshot: &StateSnapshot<L::Update>,
+        import: fn(serde_json::Value) -> Option<L>,
+    ) -> Option<L> {
+        let bytes = frame.log_bytes(MAX_STATE_TRANSFER_LOG_BYTES as u64)?;
+        let value = crate::json_decode::decode(&bytes)
+            .map_err(|e| eprintln!("Refusing an unreadable transferred log: {e}"))
+            .ok()?;
+        snapshot.resolver().with_members(|| import(value))
     }
 
     /// Steps 1 to 12 of note 28 section 3.6, in that order, on a governed
@@ -2626,9 +3413,9 @@ where
         &self,
         log_id: &LogId,
         from: &PeerId,
-        frame: &TransferFrame,
+        frame: &StateFrame,
         import: fn(serde_json::Value) -> Option<L>,
-    ) -> Result<(StateSnapshot<L::Op>, L), TransferRefusal> {
+    ) -> Result<(StateSnapshot<L::Update>, L), TransferRefusal> {
         let (Some(plane), Some(log)) = (self.plane.as_ref(), self.logs.get(log_id)) else {
             return Err(TransferRefusal::Unsolicited);
         };
@@ -2700,19 +3487,17 @@ where
 
         // 7. The exact uncompressed log bytes, inflated under the bound.
         let log_bytes = frame
-            .payload
-            .uncompressed()
+            .log_bytes(MAX_STATE_TRANSFER_LOG_BYTES as u64)
             .ok_or(TransferRefusal::LogMismatch)?;
         if digest_of(&log_bytes) != (statement.log_sha256, statement.log_len) {
             return Err(TransferRefusal::LogMismatch);
         }
 
         // 8. Both parse, from those same bytes, into detached values.
-        let snapshot: StateSnapshot<L::Op> =
-            serde_json::from_str(&frame.snapshot_bytes).map_err(|_| TransferRefusal::Unreadable)?;
-        let state = serde_json::from_slice(&log_bytes)
-            .ok()
-            .and_then(import)
+        let snapshot: StateSnapshot<L::Update> =
+            crate::json_decode::decode(frame.snapshot_bytes.as_bytes())
+                .map_err(|_| TransferRefusal::Unreadable)?;
+        let state = Self::import_transferred(frame, &snapshot, import)
             .ok_or(TransferRefusal::Unreadable)?;
 
         // 9. The header, the rules and the table, through the application's
@@ -2765,14 +3550,17 @@ where
                 let Some(id) = resolver.resolve(ReplicaIdx(i)) else {
                     return Err(TransferRefusal::Unreadable);
                 };
-                if counted && id != self.replica_id && !governance.counts_principal(id) {
+                if counted
+                    && id.as_ref() != self.replica_id
+                    && !governance.counts_principal(id.as_ref())
+                {
                     return Err(TransferRefusal::MaskDisagrees);
                 }
             }
         }
 
         // 12. Every suffix event under DT.18's v2 domain, with this log's id.
-        if log.replica.tcsb().refuted_in_suffix(&snapshot) > 0 {
+        if log.replica.refuted_in_suffix(&snapshot) > 0 {
             return Err(TransferRefusal::SuffixSignature);
         }
         Ok((snapshot, state))
@@ -2831,12 +3619,19 @@ where
         &mut self,
         log_id: &LogId,
         from: &PeerId,
-        snapshot: StateSnapshot<L::Op>,
+        snapshot: StateSnapshot<L::Update>,
         state: L,
     ) {
         let Some(log) = self.logs.get(log_id) else {
             return;
         };
+        if let Err(member) = snapshot.validate_members() {
+            eprintln!(
+                "[{}] refusing state from {}: unknown snapshot member {}",
+                self.replica_id, from, member
+            );
+            return;
+        }
         // A second donor's answer to the same request must not undo the first.
         // `adopt` replaces rather than merges, so re-adopting after delivering
         // anything would silently roll the log back.
@@ -2874,7 +3669,7 @@ where
         let Some(log) = self.logs.get_mut(log_id) else {
             return;
         };
-        if let Err(refused) = log.replica.adopt(snapshot, state) {
+        if let Err(refused) = log.replica.try_adopt(snapshot, state) {
             eprintln!(
                 "[{}] did not adopt {}'s state for log {}: {}; falling back to a \
                  delta sync",
@@ -2902,7 +3697,6 @@ where
         // round trip.
         self.request_delta_sync(log_id, from);
     }
-
     /// Connect to known peers, then pull history from each new link.
     ///
     /// The pull is what makes a late joiner work. `Hello` travels dialer ->
@@ -2925,7 +3719,7 @@ where
 
     /// Apply an operation to the default log: send to the CRDT, then broadcast
     /// to peers.
-    pub fn apply_op(&mut self, op: L::Op) -> OpResult {
+    pub fn apply_op(&mut self, op: L::Update) -> OpResult {
         let default_log = self.default_log.clone();
         self.apply_op_to(&default_log, op)
     }
@@ -2934,9 +3728,22 @@ where
     /// when one is installed, runs before a registered log applies anything,
     /// and is handed the descriptor that log was registered under. `None`
     /// names the default log, which is never guarded; neither is a log hosted
-    /// with no binding.
-    fn submit_op(&mut self, log_id: Option<LogId>, op: L::Op) -> OpResult {
+    /// with no binding. What only a migration writes is refused on every log
+    /// (see [`Self::enable_migration`]).
+    fn submit_op(&mut self, log_id: Option<LogId>, op: L::Update) -> OpResult {
         let log_id = log_id.unwrap_or_else(|| self.default_log.clone());
+        if let Err(reason) = self.check_migration_only(&op) {
+            return OpResult {
+                success: false,
+                message: reason,
+            };
+        }
+        if let Some(reason) = self.copy_in_progress(&log_id) {
+            return OpResult {
+                success: false,
+                message: reason,
+            };
+        }
         let checked = self.intake_guard(&log_id).and_then(|guard| match guard {
             Some((guard, descriptor)) => guard(&log_id, &descriptor, &op),
             None => Ok(()),
@@ -2955,7 +3762,7 @@ where
     /// (no guard installed, the default log, a log hosted with no binding),
     /// and `Err` when the log is bound to a descriptor this node no longer
     /// holds, which refuses every operation.
-    fn intake_guard(&self, log_id: &LogId) -> Result<Option<IntakeGuard<L::Op>>, String> {
+    fn intake_guard(&self, log_id: &LogId) -> Result<Option<IntakeGuard<L::Update>>, String> {
         let Some(guard) = self.op_guard_fn else {
             return Ok(None);
         };
@@ -3144,7 +3951,7 @@ where
     pub fn submit_batch(
         &mut self,
         log_id: Option<LogId>,
-        ops: Vec<L::Op>,
+        ops: Vec<L::Update>,
         base: Option<&str>,
     ) -> BatchResult {
         let log_id = log_id.unwrap_or_else(|| self.default_log.clone());
@@ -3179,6 +3986,23 @@ where
                     Some(version),
                 );
             }
+        }
+        for (index, op) in ops.iter().enumerate() {
+            if let Err(reason) = self.check_migration_only(op) {
+                return answer(
+                    BatchOutcome::Refused,
+                    0,
+                    Some(index),
+                    format!(
+                        "operation {} of {of} refused, so none was applied: {reason}",
+                        index + 1
+                    ),
+                    Some(version),
+                );
+            }
+        }
+        if let Some(reason) = self.copy_in_progress(&log_id) {
+            return answer(BatchOutcome::Refused, 0, Some(0), reason, Some(version));
         }
         let guard = match self.intake_guard(&log_id) {
             Ok(guard) => guard,
@@ -3240,7 +4064,7 @@ where
     /// guarded, this is not.
     ///
     /// [`submit_op`]: GenericNode::submit_op
-    pub fn apply_op_to(&mut self, log_id: &LogId, op: L::Op) -> OpResult {
+    pub fn apply_op_to(&mut self, log_id: &LogId, op: L::Update) -> OpResult {
         match self.apply_local(log_id, op) {
             Ok(event_msg) => {
                 self.broadcast(TransportMessage::Event { event: event_msg });
@@ -3262,11 +4086,15 @@ where
     ///
     /// On a governed node the operation declares both contexts it is issued
     /// under, as `eab1c73`'s `apply_op` did: the plane's current heads and the
-    /// log's causal frontier. [`IsReplica::send`] stamps an empty governance
+    /// log's causal frontier. [`LogReplica::send`] stamps an empty governance
     /// cut, which a governed receiver can neither resolve nor fetch, and which
     /// reads as concurrent with every revocation. An ungoverned node keeps that
     /// path exactly.
-    fn apply_local(&mut self, log_id: &LogId, op: L::Op) -> Result<EventMessage<L::Op>, String> {
+    fn apply_local(
+        &mut self,
+        log_id: &LogId,
+        op: L::Update,
+    ) -> Result<EventMessage<L::Update>, String> {
         // Taken, and owned, before the log is borrowed, so the plane's read
         // lock is released before the gate this operation passes takes it.
         let cut = self.plane.as_ref().map(SharedPlane::gref);
@@ -3322,7 +4150,7 @@ where
         Ok(event_msg)
     }
 
-    fn broadcast(&mut self, msg: TransportMessage<L::Op>) {
+    fn broadcast(&mut self, msg: TransportMessage<L::Update>) {
         if let Err(e) = self.transport.broadcast(msg) {
             eprintln!("[{}] Broadcast failed: {}", self.replica_id, e);
         }
@@ -3338,13 +4166,13 @@ where
     /// needs nothing new to read it.
     ///
     /// One frame per event instead when the batch frame would be larger than
-    /// [`MAX_STATE_TRANSFER_BYTES`], which is under what a relay reads as one
-    /// frame (see there): delivered whole, a peer is only exposed again to a
-    /// half-applied edit, while an oversized frame would take the sender off
-    /// the relay.
+    /// [`MAX_STATE_TRANSFER_BYTES`] (see there): delivered whole, a peer is
+    /// only exposed again to a half-applied edit. A relay session would carry
+    /// the larger frame as chunks; the bound is kept for the peers that read
+    /// one frame per step.
     ///
     /// [`handle_transport_message`]: GenericNode::handle_transport_message
-    fn broadcast_batch(&mut self, mut events: Vec<EventMessage<L::Op>>) {
+    fn broadcast_batch(&mut self, mut events: Vec<EventMessage<L::Update>>) {
         let Some(last) = events.last() else {
             return;
         };
@@ -3385,7 +4213,7 @@ where
     /// time this path on its own.
     ///
     /// [`apply_op_to`]: GenericNode::apply_op_to
-    pub fn handle_transport_message(&mut self, from: PeerId, msg: TransportMessage<L::Op>) {
+    pub fn handle_transport_message(&mut self, from: PeerId, msg: TransportMessage<L::Update>) {
         match msg {
             // A model frame's missing governance is asked before the frame is
             // handed over, because the log takes the message by value, and
@@ -3440,9 +4268,9 @@ where
                         let Some(id) = version.resolver().resolve(idx) else {
                             continue;
                         };
-                        if seq > frontier.get(id).copied().unwrap_or(0) {
+                        if seq > frontier.get(id.as_ref()).copied().unwrap_or(0) {
                             let asked = log.ask_back_frontiers.entry(from.clone()).or_default();
-                            let last = asked.entry(id.to_owned()).or_default();
+                            let last = asked.entry(id.to_string()).or_default();
                             if seq > *last {
                                 *last = seq;
                                 needs_sync = true;
@@ -3465,7 +4293,14 @@ where
                     self.request_delta_sync(&log_id, &from);
                 }
             }
-            TransportMessage::StateRequest { id, log_id, nonce } => {
+            TransportMessage::StateRequest { id, log_id } => {
+                let nonce = [0; 32];
+                self.handle_transport_message(
+                    from,
+                    TransportMessage::StateRequestFrame { id, log_id, nonce },
+                );
+            }
+            TransportMessage::StateRequestFrame { id, log_id, nonce } => {
                 if !self.logs.contains_key(&log_id) {
                     self.frames_not_hosted += 1;
                     self.note_not_hosted(&log_id);
@@ -3479,9 +4314,7 @@ where
                 }
             }
             TransportMessage::StateResponse {
-                statement,
-                signature,
-                snapshot_bytes,
+                snapshot,
                 log,
                 log_id,
             } => {
@@ -3490,12 +4323,16 @@ where
                 // that predates the check, or a misrouted frame, must not make
                 // this node adopt a log it does not host.
                 if self.logs.contains_key(&log_id) {
-                    let frame = TransferFrame {
-                        statement,
-                        signature,
-                        snapshot_bytes,
-                        payload: log,
-                    };
+                    self.receive_unsigned_state(&log_id, &from, snapshot, log);
+                } else {
+                    self.frames_not_hosted += 1;
+                    self.note_not_hosted(&log_id);
+                }
+            }
+            TransportMessage::StateResponseFrame(frame) => {
+                // As above.
+                let log_id = frame.log_id.clone();
+                if self.logs.contains_key(&log_id) {
                     self.receive_state(&log_id, &from, frame);
                 } else {
                     self.frames_not_hosted += 1;
@@ -3732,7 +4569,6 @@ where
         for (log_id, log) in &self.logs {
             let counts: Vec<serde_json::Value> = log
                 .replica
-                .tcsb()
                 .held_by_origin()
                 .into_iter()
                 .map(|(principal, count)| json!({ "principal": principal, "count": count }))
@@ -3762,7 +4598,7 @@ where
     /// it declaring the same cut, and a peer is asked for each hash once.
     fn missing_governance_in(
         plane: Option<&SharedPlane>,
-        batch: &BatchMessage<L::Op>,
+        batch: &BatchMessage<L::Update>,
     ) -> Vec<GovHash> {
         let Some(plane) = plane else {
             return Vec::new();
@@ -3781,7 +4617,7 @@ where
     /// Keep the operation behind `event`, so a delivery record can be joined
     /// with what was actually applied. Local operations only — see
     /// [`OpsByEvent`]. No-op unless a dashboard is attached.
-    fn remember_op(&mut self, event: &moirai_protocol::event::Event<L::Op>) {
+    fn remember_op(&mut self, event: &moirai_protocol::event::Event<L::Update>) {
         if self.dashboard.is_none() {
             return;
         }
@@ -3899,8 +4735,7 @@ where
         self.run_until(&AtomicBool::new(false));
     }
 
-    /// Run until a host requests a clean stop. A history-enabled host uses
-    /// this for SIGTERM; the handler itself only sets the atomic flag.
+    /// Run until a host requests a clean stop; the caller only sets the flag.
     pub fn run_until(&mut self, stop: &AtomicBool) {
         // The delivery trace is thread-local and delivery happens on this
         // thread, so it can only be switched on from here.
@@ -3948,6 +4783,9 @@ where
             while let Ok(cmd) = self.ctrl_rx.try_recv() {
                 self.handle_control_cmd(cmd);
             }
+
+            // --- A migration's copy, one short step at a time ---
+            self.advance_copies();
 
             // --- Governance moved by a hand other than this loop's ---
             self.follow_governance();
@@ -4196,6 +5034,9 @@ where
     fn handle_control_cmd(&mut self, cmd: ControlCmd) {
         match cmd {
             ControlCmd::Pause { peer_id, reply } => {
+                if !reply.take() {
+                    return;
+                }
                 let result = Self::unit_result_to_op_result(
                     self.transport.pause_peer(&peer_id),
                     format!("Paused peer '{}'", peer_id),
@@ -4204,6 +5045,9 @@ where
                 let _ = reply.send(result);
             }
             ControlCmd::Resume { peer_id, reply } => {
+                if !reply.take() {
+                    return;
+                }
                 let result = match self.transport.resume_peer(&peer_id) {
                     Ok(()) => {
                         let buffered = self.transport.drain_buffer(&peer_id);
@@ -4229,6 +5073,9 @@ where
                 let _ = reply.send(result);
             }
             ControlCmd::PauseAll { reply } => {
+                if !reply.take() {
+                    return;
+                }
                 let result = Self::unit_result_to_op_result(
                     self.transport.pause_all(),
                     "All peers paused".to_string(),
@@ -4237,6 +5084,9 @@ where
                 let _ = reply.send(result);
             }
             ControlCmd::ResumeAll { reply } => {
+                if !reply.take() {
+                    return;
+                }
                 // Collect paused peer IDs first
                 let paused: Vec<String> = self
                     .transport
@@ -4314,7 +5164,9 @@ where
                 metamodel_id,
                 reply,
             } => {
-                let _ = reply.send(self.register(model_id, metamodel_id));
+                if reply.take() {
+                    let _ = reply.send(self.register(model_id, metamodel_id));
+                }
             }
             ControlCmd::QueryLog { log_id, reply } => {
                 let _ = reply.send(self.state_read(&log_id));
@@ -4341,19 +5193,18 @@ where
                 let _ = reply.send(self.bound_descriptor(&log_id));
             }
             ControlCmd::AddMetamodel { text, reply } => {
-                let _ = reply.send(self.add_metamodel(text));
+                if reply.take() {
+                    let _ = reply.send(self.add_metamodel(text));
+                }
             }
-            ControlCmd::Hosts { log_id, reply } => {
-                let _ = reply.send(self.logs.contains_key(&log_id));
-            }
-            ControlCmd::GovernanceSubmit { ops, claim, reply } => {
-                if claim.take() {
+            ControlCmd::GovernanceSubmit { ops, reply } => {
+                if reply.take() {
                     let _ = reply.send(self.submit_governance(ops));
                 }
             }
             #[cfg(feature = "crypto")]
-            ControlCmd::GovernanceAdmin { op, claim, reply } => {
-                if claim.take() {
+            ControlCmd::GovernanceAdmin { op, reply } => {
+                if reply.take() {
                     let _ = reply.send(self.admin_governance(*op));
                 }
             }
@@ -4374,7 +5225,67 @@ where
                     .map(|plane| governance_api::lookup(&plane.read(), &hash));
                 let _ = reply.send(answer);
             }
+            ControlCmd::Hosts { log_id, reply } => {
+                let _ = reply.send(self.logs.contains_key(&log_id));
+            }
+            ControlCmd::Migrate {
+                log_id,
+                metamodel_id,
+                deadline,
+                reply,
+            } => {
+                // Planned before it is taken, since a plan writes nothing,
+                // and taken only while what remains of the route's deadline
+                // still holds as long again: writing the cut reads the model
+                // as planning did, so the answer comes inside the route's
+                // bound (SI.13, M8). A migration not taken is dropped
+                // unanswered, which the route answers 504, and is never
+                // carried out.
+                if Instant::now() >= deadline {
+                    return;
+                }
+                let plan = match self.plan_migration(&log_id, metamodel_id) {
+                    Ok(plan) => plan,
+                    Err(refused) => {
+                        if reply.take() {
+                            let _ = reply.send(Err(refused));
+                        }
+                        return;
+                    }
+                };
+                if Instant::now() + plan.planned > deadline {
+                    eprintln!(
+                        "[{}] not taking the migration of model {}: planning it took {} ms, \
+                         more than is left of its deadline",
+                        self.replica_id,
+                        log_id,
+                        plan.planned.as_millis()
+                    );
+                    return;
+                }
+                if reply.take() {
+                    let _ = reply.send(self.carry_out_migration(&log_id, plan, deadline));
+                }
+            }
+            ControlCmd::Rebase {
+                log_id,
+                metamodel_id,
+                drops,
+                reply,
+            } => {
+                // One loop step, as a cut is: taken before it is carried
+                // out, and dropped unanswered when its route gave up first.
+                if reply.take() {
+                    let _ = reply.send(self.rebase(&log_id, metamodel_id, &drops));
+                }
+            }
+            ControlCmd::Migration { log_id, reply } => {
+                let _ = reply.send(self.migration_status(&log_id));
+            }
             ControlCmd::Leave { reply } => {
+                if !reply.take() {
+                    return;
+                }
                 // A replica has no shutdown path — `run()` never returns and
                 // the process is killed from outside — so departure cannot be
                 // announced on the way out. This is the announcement: stop
@@ -4504,13 +5415,13 @@ where
 // Convenience constructor
 // =============================================================================
 
-impl<L: IsLog<Command = <L as IsLog>::Op>> GenericNode<L, AnyTransport<L::Op>>
+impl<L: IsLog<Command = <L as IsLog>::Update>> GenericNode<L, AnyTransport<L::Update>>
 where
-    L::Op: NetworkOp,
+    L::Update: NetworkOp,
 {
-    /// Create a node over the transport `MOIRAI_TRANSPORT` names, the routing
-    /// composite when it is unset (convenience wrapper around
-    /// [`with_transport`]). Panics if the transport variables are refused.
+    /// Create a node over the transport `MOIRAI_TRANSPORT` names, Zenoh when
+    /// it is unset (convenience wrapper around [`with_transport`]). Panics if
+    /// the transport variables are refused.
     ///
     /// * `replica_id` — unique identifier for this replica.
     /// * `members` — all replica IDs in the cluster (including self).
@@ -4572,21 +5483,21 @@ where
     }
 }
 
-impl<L: IsLog + QueryableLog, T: CrdtTransport<Op = L::Op>> GenericNode<L, T>
+impl<L: IsLog + QueryableLog, T: CrdtTransport<Op = L::Update>> GenericNode<L, T>
 where
-    L::Op: NetworkOp,
+    L::Update: NetworkOp,
 {
     /// Enable the `GET /api/state` endpoint by wiring up the query function.
     /// Call this after `new()` and before `run()`.
     pub fn enable_state_query(&mut self) {
-        self.query_fn = Some(L::query_state_json);
-        self.identified_query_fn = Some(L::query_identified_state_json);
+        self.query_fn = Some(|replica| L::query_state_json(replica.inner()));
+        self.identified_query_fn = Some(|replica| L::query_identified_state_json(replica.inner()));
     }
 }
 
-impl<L: IsLog + TransferableLog, T: CrdtTransport<Op = L::Op>> GenericNode<L, T>
+impl<L: IsLog + TransferableLog, T: CrdtTransport<Op = L::Update>> GenericNode<L, T>
 where
-    L::Op: NetworkOp,
+    L::Update: NetworkOp,
 {
     /// Allow this replica to serve and to accept a state transfer.
     ///
@@ -4621,8 +5532,8 @@ mod tests {
     use super::*;
     use crate::transport::{PeerInfo, TransportResult};
     use crate::workload::Rng;
-    use moirai_crdt::set::ewflag_set::{EWFlagSet, EWFlagSetLog};
-    use moirai_protocol::broadcast::message::EventMessage;
+    use moirai_crdt::set::ewflag_set::EWFlagSetLog;
+    use moirai_crdt::set::update::SetUpdate as EWFlagSet;
     use moirai_protocol::crdt::query::Read;
 
     type Op = EWFlagSet<String>;
@@ -4743,7 +5654,7 @@ mod tests {
 
     /// A bare peer hosting one log, for frames that come from outside a node.
     fn peer(id: &str, log_id: LogId) -> LogReplica<Log> {
-        IsReplica::bootstrap_with_log_id(id.to_string(), &[id], log_id)
+        LogReplica::bootstrap_with_log_id(id.to_string(), &[id], log_id)
     }
 
     fn add(value: &str) -> Op {
@@ -4963,7 +5874,6 @@ mod tests {
             TransportMessage::StateRequest {
                 id: "b".to_string(),
                 log_id: theirs.clone(),
-                nonce: [0; 32],
             },
         );
 
@@ -5155,7 +6065,6 @@ mod tests {
             TransportMessage::StateRequest {
                 id: "joiner".to_string(),
                 log_id: third.clone(),
-                nonce: [0; 32],
             },
         );
 
@@ -5259,7 +6168,7 @@ mod tests {
         // starts from equal states.
         for _round in 0..4 {
             let mut frames: Vec<(usize, TransportMessage<Op>)> = Vec::new();
-            let mut reference_frames: Vec<(usize, usize, EventMessage<Op>)> = Vec::new();
+            let mut reference_frames: Vec<(usize, usize, _)> = Vec::new();
             for _ in 0..10 {
                 let model = rng.below(models.len());
                 let writer = rng.below(2);
@@ -5350,7 +6259,6 @@ mod tests {
             TransportMessage::StateRequest {
                 id: "joiner".to_string(),
                 log_id: model_id.clone(),
-                nonce: [0; 32],
             },
         );
         let (to, response) = creator
@@ -5548,13 +6456,10 @@ mod tests {
             TransportMessage::StateRequest {
                 id: "reader".to_string(),
                 log_id: uml(),
-                nonce: [0; 32],
             },
             TransportMessage::StateResponse {
-                statement: None,
-                signature: None,
-                snapshot_bytes: serde_json::to_string(&writer.snapshot()).expect("a snapshot"),
-                log: LogPayload::Plain("null".to_string()),
+                snapshot: writer.snapshot(),
+                log: LogPayload::Plain(serde_json::Value::Null),
                 log_id: uml(),
             },
         ]
@@ -5597,7 +6502,6 @@ mod tests {
             TransportMessage::StateRequest {
                 id: "n".to_string(),
                 log_id: bt(),
-                nonce: [0; 32],
             },
         );
         let (_, response) = donor
@@ -5906,8 +6810,9 @@ mod tests {
         assert_eq!((result.applied, result.version), (0, None));
     }
 
-    type ListOp = moirai_crdt::list::eg_walker::List<char>;
-    type ListLog = moirai_protocol::state::graph_log::GraphLog<ListOp>;
+    type ListOp = moirai_crdt::list::update::ListUpdate<char>;
+    type ListLog =
+        moirai_protocol::state::po_log::GraphLog<moirai_crdt::list::eg_walker::List<char>>;
     type ListNode = GenericNode<ListLog, RecordingTransport<ListOp>>;
 
     fn list_node(id: &str, log_id: LogId) -> ListNode {
@@ -6090,7 +6995,7 @@ mod tests {
     }
 
     fn peer_list(id: &str) -> LogReplica<ListLog> {
-        IsReplica::bootstrap_with_log_id(id.to_string(), &[id], bt())
+        LogReplica::bootstrap_with_log_id(id.to_string(), &[id], bt())
     }
 
     /// `ab`, written on the node and delivered to the peer.

@@ -19,10 +19,14 @@
 
 #[path = "../../moirai-governance/tests/dt12b_common/mod.rs"]
 mod dt12b_common;
+// DT.164a5a: the port design's shim (section 2.4), S1 and S8.
+#[path = "dt164/side.rs"]
+mod side;
 
 use dt12b_common::*;
 use moirai_governance::verdict::Verdict;
 use moirai_network::transport::TransportMessage;
+use side::{batch_envelope, envelope, opened, opened_batch, opened_since, since_envelope, Net};
 use moirai_protocol::{
     broadcast::message::EventMessage,
     governance::{hash::Hash, signature::Authorship},
@@ -53,19 +57,19 @@ fn read_line(line: &str) -> TransportMessage<Reg> {
 /// Hand a decoded model frame to the log the node hosts under `label`, as the
 /// node's handler does.
 fn dispatch(node: &mut Node, label: &str, message: TransportMessage<Reg>) {
-    let hosted = node.r(label).log_id().clone();
+    let hosted = node.log_id(label).net();
     match message {
         TransportMessage::Event { event } => {
             if *event.log_id() != hosted {
                 harness_error("wire", "an event line for another log");
             }
-            node.r_mut(label).receive(event);
+            node.r_mut(label).receive(opened(&event));
         }
         TransportMessage::Batch { batch } => {
             if *batch.log_id() != hosted {
                 harness_error("wire", "a batch line for another log");
             }
-            node.r_mut(label).receive_batch(batch);
+            node.r_mut(label).receive_batch(opened_batch(&batch));
         }
         _ => harness_error("wire", "only model frames are dispatched here"),
     }
@@ -74,7 +78,7 @@ fn dispatch(node: &mut Node, label: &str, message: TransportMessage<Reg>) {
 /// One event line from another node.
 fn send_line(to: &mut Node, label: &str, message: &EventMessage<Reg>) {
     let line = line_of(&TransportMessage::Event {
-        event: message.clone(),
+        event: envelope(message, to.log_id(label)),
     });
     dispatch(to, label, read_line(&line));
 }
@@ -82,12 +86,12 @@ fn send_line(to: &mut Node, label: &str, message: &EventMessage<Reg>) {
 /// Anti-entropy by lines: `to`'s sync request, `from`'s batch answer.
 fn sync_lines(from: &mut Node, to: &mut Node, label: &str) {
     let request = line_of(&TransportMessage::SyncRequest {
-        since: to.r(label).since(),
+        since: since_envelope(&to.r(label).since(), to.log_id(label)),
     });
     let TransportMessage::SyncRequest { since } = read_line(&request) else {
         harness_error("wire", "a sync request line decodes as one");
     };
-    let batch = from.r_mut(label).pull(since);
+    let batch = batch_envelope(&from.r_mut(label).pull(opened_since(&since)), from.log_id(label));
     let answer = line_of(&TransportMessage::Batch { batch });
     dispatch(to, label, read_line(&answer));
 }
@@ -155,13 +159,13 @@ fn forge_line(line: &str, op_value: i64, predecessors: &[Hash], keep_signature: 
 /// The event a decoded line carries whose operation is `op_value`.
 fn event_in(message: &TransportMessage<Reg>, op_value: i64) -> EventMessage<Reg> {
     match message {
-        TransportMessage::Event { event } if event.event().op().0 == op_value => event.clone(),
+        TransportMessage::Event { event } if event.event().op().0 == op_value => opened(event),
         TransportMessage::Batch { batch } => batch
             .batch()
             .events()
             .iter()
             .find(|e| e.op().0 == op_value)
-            .map(|e| EventMessage::new(e.clone(), batch.resolver().clone(), batch.log_id().clone()))
+            .map(|e| EventMessage::new(e.clone(), batch.resolver().clone()))
             .unwrap_or_else(|| harness_error("forge", "the batch must carry the edited event")),
         _ => harness_error("forge", "the line must carry the edited event"),
     }
@@ -254,11 +258,13 @@ fn dt12b_c3_node_forged_tie_admits_nothing() {
             );
         }
         let genuine = match carrier {
-            Carrier::Event => line_of(&TransportMessage::Event { event: ax.clone() }),
+            Carrier::Event => line_of(&TransportMessage::Event {
+                event: envelope(&ax, &f1()),
+            }),
             Carrier::Batch => {
                 let since = bob.r(A).since();
                 line_of(&TransportMessage::Batch {
-                    batch: alice.r_mut(A).pull(since),
+                    batch: batch_envelope(&alice.r_mut(A).pull(since), &f1()),
                 })
             }
         };
@@ -349,7 +355,9 @@ fn dt12b_c3_node_signed_tie_releases_a_fenced_write() {
             harness_error(&ctx, "A-TIE must name JO-W");
         }
         let decoded_tie = event_in(
-            &read_line(&line_of(&TransportMessage::Event { event: tie.clone() })),
+            &read_line(&line_of(&TransportMessage::Event {
+                event: envelope(&tie, &f1()),
+            })),
             102,
         );
         if attest_at(&f1(), &decoded_tie).0 != Authorship::Proven {

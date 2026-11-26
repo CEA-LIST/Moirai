@@ -34,16 +34,19 @@ use moirai_governance::{
     session::GenesisCertificate,
     verdict::Verdict,
 };
+#[path = "dt164/side.rs"]
+mod side;
+use side::{Bootstrap, Kept, LogId, Stability};
 use moirai_protocol::{
     broadcast::{
         internalizer::Interner,
         message::EventMessage,
-        tcsb::{IsTcsbTest, Tcsb},
+        tcsb::Tcsb,
     },
     crdt::{
         eval::Eval,
         query::{QueryOperation, Read},
-        replicated_data_type::{ReplicatedDataType, UsesUnstableService},
+        replicated_data_type::CausalCompaction,
     },
     event::id::EventId,
     governance::{
@@ -52,7 +55,6 @@ use moirai_protocol::{
         hash::{HASH_LEN, Hash},
         signature::{Authorship, EventAuthenticator},
     },
-    log_id::LogId,
     replica::{IsReplica, Replica},
     state::{po_log::VecLog, unstable_state::IsUnstableCore},
 };
@@ -185,23 +187,20 @@ fn unsigned_writer() -> Box<dyn EventAuthenticator<Tally>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Tally(i64);
 
-impl ReplicatedDataType for Tally {
-    type StableState = Vec<Tally>;
-    type Rejection = Infallible;
-}
+crate::kept_data_type!(Tally);
 
-impl<U> UsesUnstableService<U> for Tally where U: IsUnstableCore<Self> {}
+impl<U> CausalCompaction<U> for Tally where U: IsUnstableCore<Self> {}
 
-impl<U> Eval<Read<i64>, U> for Tally
+impl<U> Eval<Kept<Tally>, U, Read<i64>> for Tally
 where
     U: IsUnstableCore<Self>,
 {
     fn execute_query(
-        _q: &Read<i64>,
-        stable: &Vec<Tally>,
+        stable: &Kept<Tally>,
         unstable: &U,
+        _q: &Read<i64>,
     ) -> <Read<i64> as QueryOperation>::Response {
-        stable.iter().map(|t| t.0).sum::<i64>() + unstable.iter().map(|t| t.op().0).sum::<i64>()
+        stable.0.iter().map(|t| t.0).sum::<i64>() + unstable.iter().map(|t| t.op().0).sum::<i64>()
     }
 }
 
@@ -215,8 +214,8 @@ fn total(node: &Node) -> i64 {
     node.query(&Read::<i64>::new())
 }
 
-fn wire<T: Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
-    serde_json::from_slice(&serde_json::to_vec(value).expect("encode")).expect("decode")
+fn wire<T: side::Wire>(value: &T) -> T {
+    value.wire()
 }
 
 // -----------------------------------------------------------------------------
@@ -284,7 +283,7 @@ fn plane_with(f: &Fixture, then: &[&SignedGovOp]) -> SharedPlane {
 /// declaring an empty cut, with or without the receiver's bootstrap answer.
 fn unsigned_verdict(plane: &SharedPlane, seed: u8, bootstrap: bool) -> Verdict {
     let mut interner = Interner::new();
-    let (idx, _) = interner.intern(&member_id(seed));
+    let (idx, _) = interner.intern(&moirai_protocol::replica::ReplicaId::from(member_id(seed)));
     let origin = EventId::new(idx, 1, interner.resolver().clone());
     let gref = Gref::empty();
     let request = AdmissionRequest::new(&origin, &gref, &[])
@@ -407,7 +406,7 @@ fn dt12b_c10_fence_evidence_by_authorship() {
     ] {
         let plane = plane_with(&f, &[]);
         let mut interner = Interner::new();
-        let (idx, _) = interner.intern(&member_id(3));
+        let (idx, _) = interner.intern(&moirai_protocol::replica::ReplicaId::from(member_id(3)));
         let origin = EventId::new(idx, 1, interner.resolver().clone());
         let gref = Gref::empty();
         let predecessors = [subject];
@@ -447,7 +446,7 @@ fn dt12b_c10_unsigned_remote_writers_on_a_governed_log() {
 
     let writer = |id: &str, value: i64| -> EventMessage<Tally> {
         let mut node = Node::bootstrap_with_log_id(id.to_owned(), &members, log());
-        node.set_authenticator(unsigned_writer());
+        node.set_authenticator(unsigned_writer(), log().as_str());
         let message = node.send(Tally(value)).expect("a tally is always enabled");
         if message.event().signature().is_some() {
             harness_error("c10-replicas", "the writer must not sign");
@@ -459,7 +458,7 @@ fn dt12b_c10_unsigned_remote_writers_on_a_governed_log() {
 
     let plane = plane_with(&f, &[]);
     let mut governed = Node::bootstrap_with_log_id(a_id.clone(), &members, log());
-    governed.set_authenticator(receiver_authenticator());
+    governed.set_authenticator(receiver_authenticator(), log().as_str());
     governed.set_oracle(plane.oracle());
     governed.drain_ready();
     governed.receive(from_w.clone());
@@ -487,7 +486,7 @@ fn dt12b_c10_unsigned_remote_writers_on_a_governed_log() {
     );
 
     let mut ungoverned = Node::bootstrap_with_log_id(a_id.clone(), &members, log());
-    ungoverned.set_authenticator(receiver_authenticator());
+    ungoverned.set_authenticator(receiver_authenticator(), log().as_str());
     ungoverned.receive(from_w);
     ungoverned.receive(from_c);
     c.check(

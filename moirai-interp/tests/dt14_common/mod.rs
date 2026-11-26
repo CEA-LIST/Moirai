@@ -51,7 +51,7 @@ use moirai_interp::{InstanceOp, ModelLog, ModelOp};
 use moirai_network::generic::Node as GNode;
 use moirai_network::governance::{GenesisCertificate, ReplicaKeypair, SharedPlane, SignedGovOp};
 use moirai_network::transport::TransportMessage;
-use moirai_protocol::log_id::LogId;
+use moirai_network::log_id::LogId;
 use moirai_semantics::{MetamodelSemantics, from_descriptor, metamodel_digest};
 use serde_json::{Value, json};
 
@@ -833,6 +833,19 @@ pub struct Http {
     client: reqwest::blocking::Client,
 }
 
+/// DT.164a7 (T-D8): node_diff.sh's record of every answer this client got, one line each;
+/// with DT164_HTTP_LOG unset, nothing.
+fn dt164_tap(base: &str, method: &str, path: &str, status: u16, text: &str) {
+    if let Some(log) = std::env::var_os("DT164_HTTP_LOG") {
+        let line = format!("{base} {method} {path} {status} {}\n", json!(text));
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+    }
+}
+
 impl Default for Http {
     fn default() -> Self {
         Self::new()
@@ -857,6 +870,7 @@ impl Http {
             .map_err(|e| e.to_string())?;
         let status = response.status().as_u16();
         let text = response.text().map_err(|e| e.to_string())?;
+        dt164_tap(base, "GET", path, status, &text);
         Ok((status, text))
     }
 
@@ -877,6 +891,7 @@ impl Http {
             .map_err(|e| e.to_string())?;
         let status = response.status().as_u16();
         let text = response.text().map_err(|e| e.to_string())?;
+        dt164_tap(base, "POST", path, status, &text);
         Ok((
             status,
             serde_json::from_str(&text).unwrap_or(Value::String(text)),

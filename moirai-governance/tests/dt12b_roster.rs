@@ -33,7 +33,6 @@ use moirai_governance::{PlaneHost, SharedPlane, SignedGovOp};
 use moirai_protocol::{
     broadcast::{internalizer::Interner, tcsb::IssueRefused},
     governance::hash::{HASH_LEN, Hash},
-    log_id::LogId,
     replica::IsReplica,
 };
 
@@ -103,6 +102,7 @@ fn governed_node(phrase: &'static str, plane: SharedPlane, heads: &[Hash]) -> Re
             host,
             interner: Interner::new().into_shared(),
             logs: BTreeMap::new(),
+            log_ids: BTreeMap::new(),
         })
         .map_err(|e| format!("{e:?}"))
 }
@@ -330,7 +330,7 @@ fn dt12b_c5_restart_after_approval_reuses_the_original_roster() {
     jo.host_log(F3, &f3(), true);
     let refusal = jo.r(F3).issue_refusal();
     let p = prepared();
-    let attempt = jo.r_mut(F3).send(Reg(3001));
+    let attempt = jo.r_mut(F3).send_checked(Reg(3001));
     c.check(
         "C5-restart-refused",
         refusal == Some(IssueRefused::NotSynchronized)

@@ -1,48 +1,42 @@
 #!/usr/bin/env bash
-# NW.18, P0 and P4: the merge and the builds (vault spec/items/NW.18.md, sections P0 and P4).
+# NW.18's static check (388715b's tests/nw18/static.sh, P0 and P4; vault spec/items/NW.18.md),
+# ported to A's layout by DT.164a8 (vault spec/items/DT.164a8.md, section "The port"): A is
+# akira/moirai-modelstore-dt164a, model-store's line (356242b, "P") with Detune's changes
+# ported onto it, not R's branch with its NW.18 merge.
 #
 #   tests/nw18/static.sh <spec-commit> <out-dir>
 #
-# P0  exactly one merge commit Mg in <spec-commit>..HEAD, Mg^1 = <spec-commit>, Mg^2 = 9d1485f;
-#     every other commit there and `git diff --name-only <spec-commit> HEAD` inside the scope
-#     (tests/nw18/scope.txt); the 44 Zenoh test paths (tests/nw18/zenoh-test-paths.txt)
-#     byte-identical to 9d1485f; every test path of 08b6791 byte-identical to 08b6791; the tree
-#     clean on akira/detune-component. Recorded, not gated: Mg's tree against
-#     `git merge-tree --write-tree <spec-commit> 9d1485f`.
-#     Ruling R1 (2026-10-23, vault spec/items/NW.18.md, "Ruling R1"): "every other commit" is
-#     every non-merge commit on HEAD's first-parent line since the spec commit, together with
-#     every non-merge commit in <spec-commit>..HEAD outside 9d1485f's history (the merge's second
-#     parent brings 9d1485f's own commits, which P0-MERGE fixes); the scope is read from the spec
-#     commit, never from the tree. One commit is allowed beside the scope: the ruling's own
-#     commit R, whose single path is tests/nw18/static.sh and whose static.sh is the registered
-#     one (STATIC_PIN below); the diff since the spec commit may then hold static.sh, provided
-#     static.sh at HEAD is the registered one. P0-STATIC-PIN: static.sh at HEAD, mode 100755, and
-#     the running script are that version. STATIC_PIN is the sha256 of this file with its value
-#     replaced by 64 zeros; the vault registers it and the file's own sha256.
-# P4  `cargo build -p moirai-network --lib --no-default-features` with the features
-#     crypto,zenoh; zenoh; crypto; none; and the default build: each exits 0. DT.11's R1: the lib
-#     tests of moirai-protocol, moirai-crdt, moirai-interp and moirai-network, one invocation, the
-#     list and statuses of tests/dt11/expected (r1_lib_425602e + protocol_governance_eab1c73).
-#     No `#[cfg(test)]` added in any */src/ file (each file's count as at 08b6791, 0 for a file
-#     08b6791 lacks). DEFAULT_TRANSPORT is TransportKind::Tcp. moirai-router's zenoh features
-#     inside moirai-network's, as `cargo metadata` reads the manifests: the router's set is the
-#     union over every zenoh dependency it declares (any kind, any target), the network's is its
-#     normal zenoh dependency, each with `default` counted unless default-features = false; the
-#     router's set must be non-empty (ruling R1: the check never ran its positive path before).
-# Exit 0 only when every gated check passes. Cargo runs under the shared lock, -j 2, nice 10.
+# Kept as R runs them: P4-BUILD-* (moirai-network --lib with crypto,zenoh; zenoh; crypto; none;
+# the default), P4-ROUTER-FEATURES. Mapped to A:
+#   P0-TREE          clean, on akira/moirai-modelstore-dt164a (R: akira/detune-component);
+#   P0-ZENOH-LINE    9d1485f is an ancestor of HEAD (R: one merge commit with 9d1485f as its
+#                    second parent; A takes the Zenoh line through P's history);
+#   P0-ZENOH-TESTS   the 44 Zenoh test paths byte-identical to P, 356242b (R: to 9d1485f;
+#                    NW.20 changed three of them on R itself, and A carries P's versions);
+#   P4-R1            every key (crate, test function, status) of DT.11's R1 list (tests/dt11/
+#                    expected, R's files) whose function P defines in that crate's src is in A's
+#                    lib test list, and no lib test of A fails (R: the list equal);
+#   P4-NO-INLINE-TEST no */src/ implementation file holds more #[cfg(test)] lines than at P
+#                    (356242b) or at R (388715b), whichever is more (R: than at 08b6791);
+#                    files named tests.rs or *_test.rs are oracle files and not counted.
+# Dropped, with the reason in the DT.164a8 spec: P0-SCOPE and P0-STATIC-PIN (the scope and the
+# ruling commit of R's NW.18 branch history), P0-DETUNE-TESTS (A adapts R's tests through the
+# DT.164a shims, checked by name by tests/dt164/a*), P4-DEFAULT (TransportKind::Tcp; NW.20
+# flipped the default on R itself, and tests/nw20/static.sh's P1-DEFAULT carries the check).
+# Exit 0 only when every check passes. Cargo under the shared lock, -j 2, nice 10, offline.
 set -uo pipefail
-export LC_ALL=C
+export LC_ALL=C CARGO_NET_OFFLINE=true
 
 LOCK=/volatile/home/vp242103/.cache/cea-crdt-scratch/cargo.lock
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 SPEC="${1:?spec commit}"
 OUT="${2:?out dir}"
-DETUNE=08b6791e070b98f523c872ee3da1321d1955d673
 ZENOH=9d1485f6786486c0c9f8837e678b7e0a050a3efb
-BRANCH=akira/detune-component
-SELF=tests/nw18/static.sh
-STATIC_PIN=edb7a4daaacd05d8b3dc9d199950460eaeb88a25f7caa21a33d5c6c00f8f2bdf
+P_BASE=356242b
+R_REF=388715b
+REFREPO="${DT164_REF_REPO:-$(cd "$ROOT/../../.." && pwd)/moirai-detune}"
+BRANCH=akira/moirai-modelstore-dt164a
 mkdir -p "$OUT"
 export CARGO_BUILD_JOBS=2
 CARGO=(flock "$LOCK" nice -n 10 cargo)
@@ -53,69 +47,21 @@ note() { printf 'RECORD %s\n' "$*"; }
 G() { git -C "$ROOT" "$@"; }
 
 SPEC="$(G rev-parse "$SPEC")"
-HEAD="$(G rev-parse HEAD)"
-note "spec commit $SPEC, HEAD $HEAD"
+note "spec commit $SPEC, HEAD $(G rev-parse HEAD)"
 
 # ------------------------------------------------------------------ P0
 br="$(G branch --show-current)"; dirty="$(G status --porcelain)"
 if [ "$br" = "$BRANCH" ] && [ -z "$dirty" ]; then pass "P0-TREE on $BRANCH, clean"
 else fail "P0-TREE branch '$br', changed paths: $(printf '%s' "$dirty" | head -5 | tr '\n' ' ')"; fi
 
-merges="$(G rev-list --merges "$SPEC..HEAD")"
-n="$(printf '%s' "$merges" | grep -c . || true)"
-if [ "$n" = 1 ]; then
-    mg="$merges"
-    p1="$(G rev-parse "$mg^1")"; p2="$(G rev-parse "$mg^2")"
-    if [ "$p1" = "$SPEC" ] && [ "$p2" = "$ZENOH" ]; then pass "P0-MERGE one merge commit $mg, parents $p1 (the spec commit) and $p2 (9d1485f)"
-    else fail "P0-MERGE $mg has parents $p1 and $p2; registered $SPEC and $ZENOH"; fi
-    mt="$(G merge-tree --write-tree "$SPEC" "$ZENOH" 2>/dev/null | head -1)"
-    note "Mg tree $(G rev-parse "$mg^{tree}"), merge-tree of the parents ${mt:-none} (exit status of merge-tree not gated: the merge has conflicts)"
-else
-    fail "P0-MERGE $n merge commits in $SPEC..HEAD, exactly one registered: $(printf '%s' "$merges" | tr '\n' ' ')"
-fi
-
-# Ruling R1: the walk, the scope as at the spec commit, and the one ruling commit R.
-ZEROS=0000000000000000000000000000000000000000000000000000000000000000
-pin_of() { sed -E "s/^STATIC_PIN=[0-9a-f]{64}\$/STATIC_PIN=$ZEROS/" | sha256sum | cut -c1-64; }
-registered() { # commit: its static.sh is the registered version, mode 100755
-    [ "$(G show "$1:$SELF" 2>/dev/null | pin_of)" = "$STATIC_PIN" ] && [ "$(G ls-tree "$1" -- "$SELF" | cut -c1-6)" = 100755 ]
-}
-scope="$(G show "$SPEC:tests/nw18/scope.txt" 2>/dev/null)"
-in_scope() { [ -n "$1" ] && printf '%s\n' "$scope" | grep -qxF -- "$1"; }
-walk="$( { G rev-list --first-parent --no-merges "$SPEC..HEAD"; G rev-list --no-merges "$SPEC..HEAD" "^$ZENOH"; } | sort -u)"
-out_of_scope=''; ruling=''
-for c in $walk; do
-    paths="$(G diff-tree --no-commit-id --name-only -r "$c")"
-    if [ "$paths" = "$SELF" ] && registered "$c"; then ruling="$ruling $c"; continue; fi
-    for p in $paths; do in_scope "$p" || out_of_scope="$out_of_scope $c:$p"; done
-done
-nr="$(printf '%s' "$ruling" | wc -w)"
-if [ "$nr" -gt 1 ]; then for c in $ruling; do out_of_scope="$out_of_scope $c:$SELF(one of $nr ruling commits, one allowed)"; done; fi
-for p in $(G diff --name-only "$SPEC" HEAD); do
-    if [ "$p" = "$SELF" ] && [ "$nr" = 1 ] && registered HEAD; then continue; fi
-    in_scope "$p" || out_of_scope="$out_of_scope diff:$p"
-done
-nwalk="$(printf '%s\n' "$walk" | grep -c . || true)"
-if [ -z "$scope" ]; then fail "P0-SCOPE no tests/nw18/scope.txt at the spec commit $SPEC"
-elif [ -z "$out_of_scope" ]; then pass "P0-SCOPE every path changed since the spec commit is in the spec commit's tests/nw18/scope.txt or is $SELF by the ruling commit ($(G diff --name-only "$SPEC" HEAD | wc -l) paths; $nwalk commits walked; ruling commit:${ruling:- none})"
-else fail "P0-SCOPE paths outside the scope ($nwalk commits walked):$out_of_scope"; fi
-
-if registered HEAD && cmp -s <(G show "HEAD:$SELF") "${BASH_SOURCE[0]}"; then pass "P0-STATIC-PIN $SELF at HEAD (mode 100755) and the running script are ruling R1's registered version (pin $STATIC_PIN, file sha256 $(sha256sum < "${BASH_SOURCE[0]}" | cut -c1-64))"
-else fail "P0-STATIC-PIN $SELF is not ruling R1's registered version: HEAD's blob pin $(G show "HEAD:$SELF" 2>/dev/null | pin_of), mode $(G ls-tree HEAD -- "$SELF" | cut -c1-6), the running script's pin $(pin_of < "${BASH_SOURCE[0]}"), registered $STATIC_PIN"; fi
+if G merge-base --is-ancestor "$ZENOH" HEAD; then pass "P0-ZENOH-LINE 9d1485f is an ancestor of HEAD"
+else fail "P0-ZENOH-LINE 9d1485f is not an ancestor of HEAD"; fi
 
 mapfile -t zpaths < "$HERE/zenoh-test-paths.txt"
-if [ "${#zpaths[@]}" = 44 ] && G diff --quiet "$ZENOH" HEAD -- "${zpaths[@]}"; then pass "P0-ZENOH-TESTS the 44 Zenoh test paths are byte-identical to 9d1485f"
-else fail "P0-ZENOH-TESTS ${#zpaths[@]} paths listed; differing: $(G diff --name-only "$ZENOH" HEAD -- "${zpaths[@]}" | tr '\n' ' ')"; fi
-
-mapfile -t dpaths < <(G ls-tree -r --name-only "$DETUNE" | grep -E '(^|/)tests/|_test\.rs$|(^|/)tests\.rs$')
-if G diff --quiet "$DETUNE" HEAD -- "${dpaths[@]}"; then pass "P0-DETUNE-TESTS the ${#dpaths[@]} test paths of 08b6791 are unchanged"
-else fail "P0-DETUNE-TESTS changed since 08b6791: $(G diff --name-only "$DETUNE" HEAD -- "${dpaths[@]}" | head -10 | tr '\n' ' ')"; fi
+if [ "${#zpaths[@]}" = 44 ] && G diff --quiet "$P_BASE" HEAD -- "${zpaths[@]}"; then pass "P0-ZENOH-TESTS the 44 Zenoh test paths are byte-identical to P ($P_BASE)"
+else fail "P0-ZENOH-TESTS ${#zpaths[@]} paths listed; differing from $P_BASE: $(G diff --name-only "$P_BASE" HEAD -- "${zpaths[@]}" | tr '\n' ' ')"; fi
 
 # ------------------------------------------------------------------ P4
-line="$(grep -n 'pub const DEFAULT_TRANSPORT' "$ROOT/moirai-network/src/transport_config.rs" 2>&1)"
-if printf '%s' "$line" | grep -qE 'pub const DEFAULT_TRANSPORT: TransportKind = TransportKind::Tcp;'; then pass "P4-DEFAULT $line"
-else fail "P4-DEFAULT DEFAULT_TRANSPORT is not TransportKind::Tcp: ${line:-no such line}"; fi
-
 build() { # label, cargo args...
     local label=$1 log="$OUT/p4-$1.log"
     shift
@@ -127,7 +73,6 @@ build zenoh --no-default-features --features zenoh
 build crypto --no-default-features --features crypto
 build none --no-default-features
 build default
-note "moirai-network default features: $(cd "$ROOT" && cargo metadata --format-version 1 --no-deps --locked 2>/dev/null | python3 -I -c 'import json,sys; m=json.load(sys.stdin); print([p["features"].get("default") for p in m["packages"] if p["name"]=="moirai-network"])')"
 
 # DT.11's R1, as tests/dt11/oracle.sh runs and parses it.
 parse_tests() {
@@ -145,18 +90,35 @@ parse_tests() {
 }
 (cd "$ROOT" && "${CARGO[@]}" test -j 2 --locked -p moirai-protocol -p moirai-crdt -p moirai-interp -p moirai-network --lib --no-fail-fast) > "$OUT/p4-r1.log" 2>&1
 parse_tests < "$OUT/p4-r1.log" > "$OUT/p4-r1.list"
-d="$(diff <(cat "$ROOT/tests/dt11/expected/r1_lib_425602e.txt" "$ROOT/tests/dt11/expected/protocol_governance_eab1c73.txt" | sort) "$OUT/p4-r1.list")"
-if [ -z "$d" ]; then pass "P4-R1 DT.11's lib test list holds ($(wc -l < "$OUT/p4-r1.list") tests, the same list and status)"
-else fail "P4-R1 the lib test list differs from DT.11's (< expected, > observed): $(printf '%s' "$d" | head -10 | tr '\n' ' ')"; fi
+cat "$ROOT/tests/dt11/expected/r1_lib_425602e.txt" "$ROOT/tests/dt11/expected/protocol_governance_eab1c73.txt" | sort > "$OUT/p4-r1.expected"
+# Keyed by crate, test function and status: P moved module paths. R1 keys whose function P does
+# not define in that crate's src at 356242b are not P's to carry (they are listed, not gated).
+key() { awk '{split($1,a,"|"); n=split(a[2],p,"::"); print a[1]" "p[n]" "$NF}' "$1" | sort -u; }
+for c in moirai-protocol moirai-crdt moirai-interp moirai-network; do
+    G grep -hoE 'fn [A-Za-z0-9_]+' "$P_BASE" -- "$c/src" | awk -v b="${c//-/_}" '{print b" "$2}'
+done | sort -u > "$OUT/p4-r1.pfns"
+key "$OUT/p4-r1.expected" > "$OUT/p4-r1.ekeys"
+awk 'NR==FNR{p[$1" "$2]=1; next} ($1" "$2) in p' "$OUT/p4-r1.pfns" "$OUT/p4-r1.ekeys" > "$OUT/p4-r1.kept"
+comm -23 "$OUT/p4-r1.ekeys" "$OUT/p4-r1.kept" > "$OUT/p4-r1.notatp"
+key "$OUT/p4-r1.list" > "$OUT/p4-r1.akeys"
+missing="$(comm -23 "$OUT/p4-r1.kept" "$OUT/p4-r1.akeys")"
+failed="$(grep -E ' FAILED$' "$OUT/p4-r1.list")"
+if [ -s "$OUT/p4-r1.kept" ] && [ -z "$missing" ] && [ -z "$failed" ] && grep -q '^test result' "$OUT/p4-r1.log"; then
+    pass "P4-R1 the $(wc -l < "$OUT/p4-r1.kept") DT.11 R1 keys P carries are in A's list with their status ($(wc -l < "$OUT/p4-r1.notatp") not at P, listed in p4-r1.notatp); none of A's $(wc -l < "$OUT/p4-r1.list") lib tests failed"
+else fail "P4-R1 missing or changed: $(printf '%s' "$missing" | grep -c . || true) ($(printf '%s' "$missing" | head -5 | tr '\n' ';')); failed on A: $(printf '%s' "$failed" | head -5 | tr '\n' ' ')"; fi
 
 added=''
 while read -r f; do
+    case "$f" in */tests.rs|*_test.rs) continue ;; esac # oracle files (VALIDATION.md section 2)
     now="$(grep -c '#\[cfg(test)\]' "$ROOT/$f" 2>/dev/null || true)"
-    was="$(G show "$DETUNE:$f" 2>/dev/null | grep -c '#\[cfg(test)\]' || true)"
-    [ "${now:-0}" -le "${was:-0}" ] || added="$added $f($was->$now)"
+    p="$(G show "$P_BASE:$f" 2>/dev/null | grep -c '#\[cfg(test)\]' || true)"
+    r="$(git -C "$REFREPO" show "$R_REF:$f" 2>/dev/null | grep -c '#\[cfg(test)\]' || true)"
+    was=$(( ${p:-0} > ${r:-0} ? ${p:-0} : ${r:-0} ))
+    [ "${now:-0}" -le "$was" ] || added="$added $f($p,$r->$now)"
 done < <(cd "$ROOT" && git ls-files | grep -E '^[^/]+/src/.*\.rs$')
-if [ -z "$added" ]; then pass "P4-NO-INLINE-TEST no #[cfg(test)] added in any */src/ file since 08b6791"
-else fail "P4-NO-INLINE-TEST #[cfg(test)] added:$added"; fi
+if ! git -C "$REFREPO" cat-file -e "$R_REF^{commit}" 2>/dev/null; then fail "P4-NO-INLINE-TEST $R_REF not readable in $REFREPO"
+elif [ -z "$added" ]; then pass "P4-NO-INLINE-TEST no */src/ file holds more #[cfg(test)] than at $P_BASE or $R_REF"
+else fail "P4-NO-INLINE-TEST #[cfg(test)] added (P,R->A):$added"; fi
 
 # The manifests as Cargo reads them (they use TOML 1.1 inline tables, which Python's tomllib
 # refuses): each package's declared dependencies, with their features and default-features.

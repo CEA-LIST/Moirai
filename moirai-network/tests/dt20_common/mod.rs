@@ -55,7 +55,9 @@ use moirai_governance::{
     GenesisCertificate, GovOp, SharedPlane, SignedGovOp,
 };
 use moirai_network::state_transfer::TransferHeader;
-use moirai_protocol::{governance::hash::Hash, log_id::LogId};
+// DT.164a5b, S1: the log id is the harness's text id (`LogId`, through
+// `dt13_common`), turned into the network's (`.net()`) where the node takes it.
+use moirai_protocol::governance::hash::Hash;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -557,9 +559,15 @@ impl Response {
 }
 
 /// The ids of a snapshot's resolver, in index order.
+///
+/// DT.164a5b, T-D3 (H15 as Cam ruled): model-store's snapshot has no hoisted
+/// resolver; its member list is the delivered version's (`StateSnapshot::resolver`),
+/// against which `admitted` is positional. 388715b's top-level `resolver` is
+/// still read when present.
 pub fn resolver_ids(snapshot: &Value) -> Vec<String> {
     let resolver = snapshot
         .get("resolver")
+        .or_else(|| snapshot.pointer("/delivered/resolver"))
         .unwrap_or_else(|| stop("snapshot", "a snapshot has a resolver"));
     let list = resolver
         .as_array()
@@ -851,7 +859,7 @@ pub fn asks_in(sent: &[Sent]) -> Vec<Ask> {
             Ask {
                 to: s.to.clone(),
                 requester: v.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
-                log: serde_json::from_value(v.get("log_id").cloned().unwrap_or(Value::Null))
+                log: LogId::parse(v.get("log_id").and_then(Value::as_str).unwrap_or_default())
                     .unwrap_or_else(|e| stop("ask", format!("a request names a log: {e}"))),
                 nonce: arr32(&nonce, "a nonce"),
                 line: s.line.clone(),
@@ -891,7 +899,7 @@ pub fn poll_one(joiner: &mut Peer, log: &LogId) -> Ask {
 /// registered seam `request_state_from`).
 pub fn ask_from(joiner: &mut Peer, log: &LogId, donor: &str) -> Ask {
     joiner.take();
-    joiner.node.request_state_from(log, &donor.to_owned());
+    joiner.node.request_state_from(&log.net(), &donor.to_owned());
     let asks = asks_in(&joiner.take());
     if asks.len() != 1 {
         stop(
@@ -934,12 +942,12 @@ pub fn answer_ask(donor: &mut Peer, ask: &Ask) -> Response {
 /// The registered seam: the asked donor and the nonce of the request
 /// outstanding for `log`.
 pub fn outstanding(peer: &Peer, log: &LogId) -> Option<(String, [u8; 32])> {
-    peer.node.outstanding_state_request(log)
+    peer.node.outstanding_state_request(&log.net())
 }
 
 /// The registered seam: refused transfers for `log`, by reason.
 pub fn refusals(peer: &Peer, log: &LogId) -> BTreeMap<String, u64> {
-    peer.node.transfer_refusals(log)
+    peer.node.transfer_refusals(&log.net())
 }
 
 pub fn show_outstanding(o: &Option<(String, [u8; 32])>) -> String {

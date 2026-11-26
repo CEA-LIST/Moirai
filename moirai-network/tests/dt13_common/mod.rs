@@ -67,20 +67,27 @@ use std::{
 use moirai_governance::{GovOp, SharedPlane, SignedGovOp};
 use moirai_network::{
     generic::{BatchOutcome, BatchResult, GenericNode, LogReplica, ServedDescriptor},
+    message::EventMessage,
     transport::{CrdtTransport, PeerId, PeerInfo, PeerStatus, TransportMessage, TransportResult},
 };
 use moirai_protocol::{
-    broadcast::{internalizer::lock_interner, message::EventMessage, tcsb::IsTcsbTest},
-    clock::version_vector::Version,
+    clock::{causal_frontier::CausalFrontier, version_vector::Version},
     crdt::query::Read,
     event::Event,
     governance::{hash::Hash, signature::Authorship},
-    log_id::LogId,
+    replica::ReplicaId,
     state::{effect_context::EffectContext, log::IsLog, po_log::VecLog},
 };
+
+// DT.164a5a: the port design's shim (section 2.4), S1 and S8.
+#[path = "../dt164/side.rs"]
+mod side;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
+pub use side::{
+    batch_envelope, envelope, opened, opened_batch, opened_since, since_envelope, Net, NetLogId,
+};
 
 // -----------------------------------------------------------------------------
 // Harness errors and checks, with DT.13's prefix
@@ -156,7 +163,7 @@ pub struct NRec(pub Rec, pub Option<NHeader>);
 
 impl IsLog for NRec {
     type Command = Reg;
-    type Op = Reg;
+    type Update = Reg;
     type Rejection = Infallible;
 
     fn prepare(&self, command: Reg) -> Reg {
@@ -174,8 +181,8 @@ impl IsLog for NRec {
         self.0.effect(event, ctx);
     }
 
-    fn stabilize(&mut self, version: &Version) {
-        self.0.stabilize(version);
+    fn stabilize(&mut self, frontier: &CausalFrontier) {
+        self.0.stabilize(frontier);
     }
 
     fn redundant_by_parent(&mut self, version: &Version, conservative: bool) {
@@ -515,7 +522,7 @@ pub fn nonce_request_line(requester: &str, log: &LogId, nonce: &[u8; 32]) -> Str
     line_from(&json!({
         "type": "StateRequest",
         "id": requester,
-        "log_id": log,
+        "log_id": log.as_str(),
         "nonce": hex(nonce),
     }))
 }
@@ -561,7 +568,7 @@ impl Peer {
         list.extend(members.iter().map(|p| pid(p)));
         let refs: Vec<&str> = list.iter().map(String::as_str).collect();
         let mut node =
-            GNode::with_transport_and_log_id(id.clone(), &refs, transport, default_log.clone());
+            GNode::with_transport_and_log_id(id.clone(), &refs, transport, default_log.net());
         node.enable_state_transfer();
         Self {
             phrase,
@@ -617,7 +624,7 @@ impl Peer {
 
     /// Host one more log, through the node's own primitive.
     pub fn host(&mut self, log: &LogId) {
-        self.node.host_log(log.clone()).unwrap_or_else(|e| {
+        self.node.host_log(log.net()).unwrap_or_else(|e| {
             harness_error(
                 "setup",
                 format!("{} hosts {}: {e}", self.phrase, lname(log)),
@@ -645,7 +652,7 @@ impl Peer {
     /// uses (`GenericNode::submit_batch`).
     pub fn write(&mut self, log: &LogId, values: &[i64]) -> BatchResult {
         self.node.submit_batch(
-            Some(log.clone()),
+            Some(log.net()),
             values.iter().map(|v| Reg(*v)).collect(),
             None,
         )
@@ -685,7 +692,7 @@ impl Peer {
 
     /// One hosted log.
     pub fn log(&self, log: &LogId) -> &LogReplica<NRec> {
-        self.node.hosted(log).unwrap_or_else(|| {
+        self.node.hosted(&log.net()).unwrap_or_else(|| {
             harness_error(
                 "setup",
                 format!("{} does not host {}", self.phrase, lname(log)),
@@ -731,15 +738,17 @@ impl Peer {
 
     /// Where this node's member table puts a principal.
     pub fn knows(&self, log: &LogId, phrase: &str) -> bool {
-        lock_interner(self.log(log).tcsb().interner())
-            .get(&pid(phrase))
+        self.log(log)
+            .tcsb()
+            .interner()
+            .get(&ReplicaId::from(pid(phrase)))
             .is_some()
     }
 
     /// A principal's row in one log's stability denominator.
     pub fn row(&self, log: &LogId, phrase: &str) -> Row {
         let tcsb = self.log(log).tcsb();
-        let Some(idx) = lock_interner(tcsb.interner()).get(&pid(phrase)) else {
+        let Some(idx) = tcsb.interner().get(&ReplicaId::from(pid(phrase))) else {
             return Row::Absent;
         };
         let clock = tcsb.matrix_clock();
@@ -764,9 +773,14 @@ impl Peer {
 
     /// The node-wide member table, as a list of ids in index order.
     pub fn table(&self, log: &LogId) -> Vec<String> {
-        lock_interner(self.log(log).tcsb().interner())
+        self.log(log)
+            .tcsb()
+            .interner()
             .resolver()
             .into_vec()
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect()
     }
 }
 
@@ -843,6 +857,7 @@ pub fn adversary_line(node: &mut Node, value: i64) -> (String, EventMessage<Reg>
     let message = node.write("X", value).unwrap_or_else(|e| {
         harness_error("setup", format!("{} must issue {value}: {e}", node.phrase))
     });
+    let message = envelope(&message, node.log_id("X"));
     let line = line_of(&TransportMessage::Event {
         event: message.clone(),
     });
@@ -963,6 +978,6 @@ pub fn no_key(_: &Value) -> Option<String> {
     None
 }
 
-pub fn no_header(_: &LogId, _: &ServedDescriptor) -> Vec<Reg> {
+pub fn no_header(_: &NetLogId, _: &ServedDescriptor) -> Vec<Reg> {
     Vec::new()
 }

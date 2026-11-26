@@ -11,9 +11,9 @@ use std::net::TcpListener;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use moirai_protocol::log_id::LogId;
+use crate::log_id::LogId;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
@@ -27,8 +27,9 @@ use moirai_protocol::governance::hash::Hash;
 #[cfg(feature = "crypto")]
 use crate::generic::CaptureRead;
 use crate::generic::{
-    BatchEnvelope, BatchOutcome, BatchResult, BoundDescriptor, Claim, ControlCmd, Intake,
-    NetworkOp, OpEnvelope, OpResult, RegisterRefused, ServeRefused, ServedDescriptor, StateRead,
+    BatchEnvelope, BatchOutcome, BatchResult, BoundDescriptor, Claim, Claimed, ControlCmd, Intake,
+    MigrateRefused, Migrated, NetworkOp, OpEnvelope, OpResult, Rebased, RegisterRefused,
+    ServeRefused, ServedDescriptor, StateRead,
 };
 use crate::governance_api::Submitted;
 use crate::state_transfer::key_bytes_of;
@@ -36,12 +37,20 @@ use crate::state_transfer::key_bytes_of;
 /// How long a request waits for the node's event loop to take it before it
 /// gives up with a 504.
 ///
-/// For an operation or a batch, giving up is settled with the loop through a
-/// [`Claim`]: a 504 is answered only when the loop had not taken the
-/// submission, which it then never applies, and a submission the loop took
-/// in time is answered with what the loop did however long that took. For
-/// every other command a 504 changes nothing, since nothing was to be
-/// applied.
+/// For an operation, a batch and every command that writes (a registration,
+/// a descriptor, a migration, a pause, a resume, a leave), giving up is
+/// settled with the loop through a [`Claim`]: a 504 (on the pause and resume
+/// routes, `{"success": false, "message": "timeout"}`) is answered only when
+/// the loop had not taken the command, which it then never carries out, and
+/// a command the loop took in time is answered with what the loop did. For
+/// every other command, a read, a 504 changes nothing, since nothing was to
+/// be applied.
+///
+/// A migration the loop took is answered by the loop's own deadline, this
+/// one counted from the request: the cut is written, the copy applied until
+/// then, and the rest applied afterwards ([`crate::generic::Migrated`]). The
+/// loop takes a migration only while enough of that deadline is left to
+/// write the cut, and drops one it does not take, which is answered 504.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Start the optional HTTP API on the given port.
@@ -103,6 +112,26 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   the state, the delivered frontier and the governance heads come from
 ///   one pass of the event loop. 501 on an ungoverned node, 409 when the node
 ///   has no signing key or the model no rules digest to name
+/// - `POST /api/model/{id}/migrate`   migrate that model to a new one under the
+///   descriptor `{"metamodel_id": ...}` names (SI.12): once the cut is
+///   written, 201 with the new model's id under `model_id` when its copy is
+///   whole, 202 when the node goes on applying it (SI.13), or when it stopped
+///   (`copy: "stopped"`, the reason under `failed`); 409 for a model that is
+///   a copy this node is still writing, which can be migrated once the copy
+///   is whole; 422 with the reason when refused, 404 for a model the node
+///   does not host, 504 for a migration the event loop did not take in time,
+///   which it never carries out. That is strategy copy, which a body with
+///   no `strategy`, or `"strategy": "copy"`, asks for. With
+///   `"strategy": "rebase"` and `"drops": ["<Class>", "<Class>.<feature>",
+///   ...]` (absent meaning none) the model is put under the revision in
+///   place (SI.14): 200 with `{"model_id": <the model's own id>,
+///   "strategy": "rebase", "metamodel_id"}` once this node has delivered the
+///   rebase, 422 with the reason when refused, and 409, 404 and 504 as for
+///   copy. A `strategy` other than these, or `drops` that is not an array of
+///   names, is answered 400. Other fields of the body are ignored
+/// - `GET  /api/model/{id}/migration` that model's migration status, as the
+///   application reads it, with `copy: {applied, of}` beside it on the node
+///   that planned the model's copy
 ///
 /// Unscoped endpoints, which answer for the node's default log:
 /// - `POST /api/op`              submit an operation (JSON body = serialized op)
@@ -298,6 +327,10 @@ enum ModelLeaf {
     Ops,
     Metamodel,
     Metrics,
+    /// `POST migrate`: migrate the model to a revised descriptor (SI.12).
+    Migrate,
+    /// `GET migration`: the model's migration status.
+    Migration,
     /// `version`: the delivered frontier, as JCS bytes.
     Version,
     /// `capture`: one v1 version of the model, in a base64 envelope.
@@ -405,6 +438,14 @@ fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
             id,
             leaf: ModelLeaf::Metrics,
         },
+        (&Method::Post, ["api", "model", id, "migrate"]) => Route::Model {
+            id,
+            leaf: ModelLeaf::Migrate,
+        },
+        (&Method::Get, ["api", "model", id, "migration"]) => Route::Model {
+            id,
+            leaf: ModelLeaf::Migration,
+        },
         (&Method::Get, ["api", "model", id, "version"]) => Route::Model {
             id,
             leaf: ModelLeaf::Version,
@@ -485,17 +526,6 @@ fn timeout() -> Reply {
     error(504, "timeout")
 }
 
-fn expired_governance() -> Reply {
-    json_value(
-        504,
-        &json!({
-            "outcome": "expired",
-            "message": "the node did not take this submission in time; none of it was \
-                        applied, and none of it ever will be",
-        }),
-    )
-}
-
 /// The capture envelope of one [`CaptureRead`] (DT.16): the export is the
 /// state serialized exactly as the state route serializes it, and the
 /// payload, digest and attestation are written by
@@ -541,6 +571,17 @@ fn capture_envelope(model_id: &str, read: CaptureRead) -> Result<serde_json::Val
         "version_digest": digest,
         "signer": signer.public().display_id(),
     }))
+}
+
+fn expired_governance() -> Reply {
+    json_value(
+        504,
+        &json!({
+            "outcome": "expired",
+            "message": "the node did not take this submission in time; none of it was \
+                        applied, and none of it ever will be",
+        }),
+    )
 }
 
 fn op_result(result: &OpResult) -> Reply {
@@ -810,17 +851,33 @@ struct BatchBody<O> {
     base: Option<String>,
 }
 
-/// Parse a request body that holds operations, with the recursion limit
-/// lifted. See [`Api::submit`] for why.
+/// Leave room for the transport envelopes and the exported state an operation
+/// builds, both of which must fit the shared decoder limit.
+const MAX_OPERATION_DEPTH: usize = 768;
+
+/// Validate the original operation text before decoding it as the node's type.
+/// In a batch this excludes the enclosing object and `ops` array, and a refusal
+/// happens before the batch is handed to the event loop.
+struct AdmittedOp<O>(O);
+
+impl<'de, O: DeserializeOwned> Deserialize<'de> for AdmittedOp<O> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        let input = raw.get().as_bytes();
+        crate::json_decode::check_depth(crate::json_decode::depth(input), MAX_OPERATION_DEPTH)
+            .map_err(D::Error::custom)?;
+        crate::json_decode::decode(input)
+            .map(Self)
+            .map_err(D::Error::custom)
+    }
+}
+
+/// Parse operation bodies with the shared depth and stack bounds.
 fn parse_lifted<T: DeserializeOwned>(body: &str) -> Result<T, serde_json::Error> {
-    let mut deserializer = serde_json::Deserializer::from_str(body);
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(&mut deserializer)?;
-    // `from_str` ends the input for us; a hand-built `Deserializer` does
-    // not, and without this a body with an operation and then trailing
-    // rubbish would be accepted.
-    deserializer.end()?;
-    Ok(value)
+    crate::json_decode::decode(body.as_bytes())
+        .inspect_err(|e| eprintln!("Refusing an unreadable operation body: {e}"))
 }
 
 /// What became of a submission handed to the event loop.
@@ -930,6 +987,23 @@ impl<O: NetworkOp> Api<O> {
         rx.recv_timeout(self.timeout).ok()
     }
 
+    /// One round trip to the event loop for a command that writes, settled
+    /// through a [`Claim`] as a submission is (see [`Self::settle`]): a
+    /// command answered [`Settled::Expired`] is one the loop never carries
+    /// out.
+    fn ask_claimed<R>(&self, make: impl FnOnce(Claimed<R>) -> ControlCmd) -> Settled<R> {
+        let (tx, rx) = mpsc::channel();
+        let claim = Claim::default();
+        if self
+            .ctrl
+            .send(make(Claimed::new(claim.clone(), tx)))
+            .is_err()
+        {
+            return Settled::Gone;
+        }
+        self.settle(&claim, &rx)
+    }
+
     /// Wait for the event loop's answer to a submission, and settle the
     /// deadline with it through `claim`: past the deadline, either this
     /// thread abandons the submission, which the loop will then skip, or
@@ -957,12 +1031,17 @@ impl<O: NetworkOp> Api<O> {
         }
     }
 
-    /// A command answered with an [`OpResult`].
-    fn control(&self, make: impl FnOnce(Sender<OpResult>) -> ControlCmd) -> Reply {
-        let result = self.ask(make).unwrap_or(OpResult {
-            success: false,
-            message: "timeout".into(),
-        });
+    /// A command answered with an [`OpResult`], settled through a claim: the
+    /// `timeout` answer is given only for a command the loop never carries
+    /// out.
+    fn control(&self, make: impl FnOnce(Claimed<OpResult>) -> ControlCmd) -> Reply {
+        let result = match self.ask_claimed(make) {
+            Settled::Answered(result) => result,
+            Settled::Expired | Settled::Gone => OpResult {
+                success: false,
+                message: "timeout".into(),
+            },
+        };
         op_result(&result)
     }
 
@@ -1010,8 +1089,8 @@ impl<O: NetworkOp> Api<O> {
             Ok(text) => text,
             Err(reply) => return reply,
         };
-        match self.ask(|reply| ControlCmd::AddMetamodel { text, reply }) {
-            Some(Ok(served)) => json_value(
+        match self.ask_claimed(|reply| ControlCmd::AddMetamodel { text, reply }) {
+            Settled::Answered(Ok(served)) => json_value(
                 if served.added { 201 } else { 200 },
                 &json!({
                     "added": served.added,
@@ -1019,9 +1098,9 @@ impl<O: NetworkOp> Api<O> {
                     "metamodels": self.listing_entries(),
                 }),
             ),
-            Some(Err(refused @ ServeRefused::Unreadable(_))) => error(422, refused),
-            Some(Err(refused @ ServeRefused::NotEnabled)) => error(501, refused),
-            None => timeout(),
+            Settled::Answered(Err(refused @ ServeRefused::Unreadable(_))) => error(422, refused),
+            Settled::Answered(Err(refused @ ServeRefused::NotEnabled)) => error(501, refused),
+            Settled::Expired | Settled::Gone => timeout(),
         }
     }
 
@@ -1041,26 +1120,16 @@ impl<O: NetworkOp> Api<O> {
     /// `POST /api/op` and `POST /api/model/{id}/op`: parse the body as an
     /// operation and hand it to the event loop.
     ///
-    /// The body is parsed through a [`serde_json::Deserializer`] with the
-    /// recursion limit lifted rather than through `from_str`, because an
-    /// operation's depth is the *model's* depth and not the protocol's. An
-    /// interpreted `ModelOp` carries its whole path from the model root, about
-    /// seven JSON levels per containment step, so an element at containment
-    /// depth 24 — which SysON's largest public example model reaches, and which the SysML v2
-    /// standard libraries pass three times over — produces an operation
-    /// nesting 168 levels. With the default limit of 128 such an operation is
-    /// answered `400 Invalid op JSON: recursion limit exceeded` and a real
-    /// model cannot be handed to a node at all.
-    ///
-    /// What the limit protects against is a stack overflow on a hostile body,
-    /// and that is still a property of this endpoint: it is reachable only by
-    /// whoever may already submit operations to this replica.
+    /// Model operations carry their whole containment path and can exceed
+    /// serde's default depth of 128. The shared decoder accepts deeper bodies,
+    /// while `AdmittedOp` bounds each operation so its replicated messages and
+    /// transferred state remain decodable by peers and joiners.
     fn submit(&self, request: &mut Request, log_id: Option<LogId>) -> Reply {
         let body = match read_body(request) {
             Ok(body) => body,
             Err(reply) => return reply,
         };
-        let op = match parse_lifted::<O>(&body) {
+        let AdmittedOp(op) = match parse_lifted::<AdmittedOp<O>>(&body) {
             Ok(op) => op,
             Err(e) => return error(400, format!("Invalid op JSON: {e}")),
         };
@@ -1097,10 +1166,11 @@ impl<O: NetworkOp> Api<O> {
             Ok(body) => body,
             Err(reply) => return reply,
         };
-        let BatchBody { ops, base } = match parse_lifted::<BatchBody<O>>(&body) {
+        let BatchBody { ops, base } = match parse_lifted::<BatchBody<AdmittedOp<O>>>(&body) {
             Ok(batch) => batch,
             Err(e) => return error(400, format!("Invalid batch JSON: {e}")),
         };
+        let ops: Vec<O> = ops.into_iter().map(|AdmittedOp(op)| op).collect();
         let of = ops.len();
         let (reply_tx, reply_rx) = mpsc::channel();
         let claim = Claim::default();
@@ -1189,17 +1259,10 @@ impl<O: NetworkOp> Api<O> {
                     },
                 }
             };
-            let (reply_tx, reply_rx) = mpsc::channel();
-            let claim = Claim::default();
-            let command = ControlCmd::GovernanceAdmin {
+            match self.ask_claimed(|reply| ControlCmd::GovernanceAdmin {
                 op: Box::new(op),
-                claim: claim.clone(),
-                reply: reply_tx,
-            };
-            if self.ctrl.send(command).is_err() {
-                return error(500, "channel closed");
-            }
-            match self.settle(&claim, &reply_rx) {
+                reply,
+            }) {
                 Settled::Answered(Ok(Some(result))) => json_value(200, &result),
                 Settled::Answered(Ok(None)) => not_governed(),
                 Settled::Answered(Err(reason)) => error(403, reason),
@@ -1242,17 +1305,7 @@ impl<O: NetworkOp> Api<O> {
             );
         }
         let ops: Vec<Submitted> = items.iter().cloned().map(decode_submitted).collect();
-        let (reply_tx, reply_rx) = mpsc::channel();
-        let claim = Claim::default();
-        let command = ControlCmd::GovernanceSubmit {
-            ops,
-            claim: claim.clone(),
-            reply: reply_tx,
-        };
-        if self.ctrl.send(command).is_err() {
-            return error(500, "channel closed");
-        }
-        match self.settle(&claim, &reply_rx) {
+        match self.ask_claimed(|reply| ControlCmd::GovernanceSubmit { ops, reply }) {
             Settled::Answered(Some(results)) => json_value(200, &results),
             Settled::Answered(None) => not_governed(),
             Settled::Expired => expired_governance(),
@@ -1286,12 +1339,12 @@ impl<O: NetworkOp> Api<O> {
             (None, Some(_)) => serde_json::Value::Null,
             (None, None) => return error(400, "`metamodel_id` is required"),
         };
-        match self.ask(|reply| ControlCmd::Register {
+        match self.ask_claimed(|reply| ControlCmd::Register {
             model_id,
             metamodel_id: metamodel_id.clone(),
             reply,
         }) {
-            Some(Ok(registered)) => json_value(
+            Settled::Answered(Ok(registered)) => json_value(
                 if registered.created { 201 } else { 200 },
                 &json!({
                     "model_id": registered.model_id.as_str(),
@@ -1299,11 +1352,15 @@ impl<O: NetworkOp> Api<O> {
                     "created": registered.created,
                 }),
             ),
-            Some(Err(refused @ RegisterRefused::AlreadyHosted(_))) => error(409, refused),
-            Some(Err(refused @ RegisterRefused::UnknownMetamodel(_))) => error(422, refused),
-            Some(Err(refused @ RegisterRefused::NotEnabled)) => error(501, refused),
-            Some(Err(refused @ RegisterRefused::History(_))) => error(500, refused),
-            None => timeout(),
+            Settled::Answered(Err(refused @ RegisterRefused::AlreadyHosted(_))) => {
+                error(409, refused)
+            }
+            Settled::Answered(Err(refused @ RegisterRefused::UnknownMetamodel(_))) => {
+                error(422, refused)
+            }
+            Settled::Answered(Err(refused @ RegisterRefused::NotEnabled)) => error(501, refused),
+            Settled::Answered(Err(refused @ RegisterRefused::History(_))) => error(500, refused),
+            Settled::Expired | Settled::Gone => timeout(),
         }
     }
 
@@ -1381,8 +1438,120 @@ impl<O: NetworkOp> Api<O> {
                 None => expired_op(),
             },
             ModelLeaf::Ops => self.submit_batch(request, Some(log_id)),
+            ModelLeaf::Migrate => self.migrate(request, log_id),
+            ModelLeaf::Migration => {
+                match self.ask(|reply| ControlCmd::Migration { log_id, reply }) {
+                    Some(Ok(status)) => json_value(200, &status),
+                    Some(Err(refused)) => migrate_refused(refused),
+                    None => timeout(),
+                }
+            }
         }
     }
+
+    /// `POST /api/model/{id}/migrate` (SI.13 D1): settled through a claim,
+    /// and answered by the loop once the cut is written, 201 when the copy
+    /// was whole by the deadline and 202 when the loop goes on applying it.
+    fn migrate(&self, request: &mut Request, log_id: LogId) -> Reply {
+        let body = match read_body(request) {
+            Ok(body) => body,
+            Err(reply) => return reply,
+        };
+        let body: serde_json::Value = match serde_json::from_str(&body) {
+            Ok(body) => body,
+            Err(e) => return error(400, format!("Invalid JSON: {e}")),
+        };
+        let Some(metamodel_id) = body.get("metamodel_id").cloned() else {
+            return error(400, "`metamodel_id` is required");
+        };
+        match body.get("strategy") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(strategy)) if strategy == "copy" => {}
+            Some(serde_json::Value::String(strategy)) if strategy == "rebase" => {
+                let drops = match body.get("drops") {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(serde_json::Value::Array(names)) => {
+                        match names
+                            .iter()
+                            .map(|name| name.as_str().map(str::to_string))
+                            .collect::<Option<Vec<String>>>()
+                        {
+                            Some(names) => names,
+                            None => return error(400, "`drops` is an array of names"),
+                        }
+                    }
+                    Some(_) => return error(400, "`drops` is an array of names"),
+                };
+                return self.rebase(log_id, metamodel_id, drops);
+            }
+            Some(_) => return error(400, "`strategy` is `copy` or `rebase`"),
+        }
+        let from = log_id.as_str().to_string();
+        let deadline = Instant::now() + self.timeout;
+        match self.ask_claimed(|reply| ControlCmd::Migrate {
+            log_id,
+            metamodel_id: metamodel_id.clone(),
+            deadline,
+            reply,
+        }) {
+            Settled::Answered(Ok(Migrated {
+                model_id,
+                whole,
+                stopped,
+            })) => {
+                let mut body = json!({
+                    "model_id": model_id.as_str(),
+                    "metamodel_id": metamodel_id,
+                    "migrated_from": from,
+                    "copy": match (whole, &stopped) {
+                        (true, _) => "whole",
+                        (false, None) => "in progress",
+                        (false, Some(_)) => "stopped",
+                    },
+                });
+                if let Some(failed) = stopped {
+                    body["failed"] = json!(failed);
+                }
+                json_value(if whole { 201 } else { 202 }, &body)
+            }
+            Settled::Answered(Err(refused)) => migrate_refused(refused),
+            Settled::Expired | Settled::Gone => timeout(),
+        }
+    }
+
+    /// `POST /api/model/{id}/migrate` with `"strategy": "rebase"` (SI.14,
+    /// M15): settled through a claim like a copy, and answered once the
+    /// event loop has written, and so delivered, the rebase.
+    fn rebase(&self, log_id: LogId, metamodel_id: serde_json::Value, drops: Vec<String>) -> Reply {
+        match self.ask_claimed(|reply| ControlCmd::Rebase {
+            log_id,
+            metamodel_id: metamodel_id.clone(),
+            drops,
+            reply,
+        }) {
+            Settled::Answered(Ok(Rebased { model_id })) => json_value(
+                200,
+                &json!({
+                    "model_id": model_id.as_str(),
+                    "strategy": "rebase",
+                    "metamodel_id": metamodel_id,
+                }),
+            ),
+            Settled::Answered(Err(refused)) => migrate_refused(refused),
+            Settled::Expired | Settled::Gone => timeout(),
+        }
+    }
+}
+
+/// A refused migration, or a migration status that could not be read.
+fn migrate_refused(refused: MigrateRefused) -> Reply {
+    let status = match refused {
+        MigrateRefused::NotEnabled => 501,
+        MigrateRefused::NotHosted(_) => 404,
+        MigrateRefused::UnknownMetamodel(_) | MigrateRefused::Refused(_) => 422,
+        MigrateRefused::CopyInProgress(_) => 409,
+    };
+    error(status, refused)
 }
 
 /// Raw HTTP against a spawned API, shared with the node tests in `generic.rs`
@@ -1467,7 +1636,7 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{Arc, RwLock};
 
-    use moirai_protocol::log_id::LogId;
+    use crate::log_id::LogId;
     use serde::{Deserialize, Serialize};
     use serde_json::json;
 
