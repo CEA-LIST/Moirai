@@ -28,7 +28,9 @@ fail=0; skipped=0
 report() { if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1${3:+: $3}"; fail=1; fi; }
 want() { if [ -z "${NW31O_CHECKS:-}" ] || [[ " $NW31O_CHECKS " == *" $1 "* ]]; then return 0; fi; echo "SKIP $1"; skipped=1; return 1; }
 names() { bash "$HERE/names.sh"; }
-lost() { comm -23 "$HERE/$1" <(echo "$2"); }
+# A baseline list with renamed.txt applied: a renamed test expected under its new name, a deleted one not expected.
+expect() { awk -F'\t' -v l="$1" 'NR == FNR { if ($1 == l) m[$2] = $3; next } $0 in m { if (m[$0] != "-") print m[$0]; next } { print }' "$HERE/renamed.txt" "$HERE/$1" | sort -u; }
+lost() { comm -23 <(expect "$1") <(echo "$2"); }
 disk() { local free; free=$(df --output=avail -BG /volatile | tail -n 1 | tr -dc 0-9); [ "$free" -ge 31 ] || { echo "SETUP: DISK $free GB free on /volatile"; exit 2; }; }
 cd "$ROOT" || exit 2
 git cat-file -e "$THEIRS^{commit}" || { echo "SETUP: $THEIRS is not in this repository"; exit 2; }
@@ -85,7 +87,7 @@ if want tests_f1e0045_by_name; then
   rm -rf "$SCRATCH/ours"
   EC11_REPO=$ROOT EC11_COMMIT=HEAD bash "$reg/regression.sh" "$SCRATCH/ours" > "$SCRATCH/ours.log" 2>&1; code=$?
   [ $code = 75 ] && { echo "SETUP: DISK (EC.11's harness)"; exit 2; }
-  l1=$(comm -23 <(grep ' ok$' "$HERE/base-f1e0045-names.txt") <(grep ' ok$' "$SCRATCH/ours/names.txt" 2>/dev/null))
+  l1=$(comm -23 <(expect base-f1e0045-names.txt | grep ' ok$') <(grep ' ok$' "$SCRATCH/ours/names.txt" 2>/dev/null))
   cargo_ test -j 2 --locked --no-run -p moirai-router -p moirai-relay -p moirai-bootnode -p moirai-dashboard > "$SCRATCH/ours-A3-build.log" 2>&1
   out=$(cargo_nodes test -j 2 --locked --no-fail-fast -p moirai-router -p moirai-relay -p moirai-bootnode -p moirai-dashboard 2>&1); echo "$out" > "$SCRATCH/ours-A3.log"
   l2=$(lost names-f1e0045-A3.txt "$(echo "$out" | names)")
@@ -113,8 +115,9 @@ if want nw31_gates_kept_checks; then
     out=$(NW31M_SCRATCH="$SCRATCH/nw31m" NW31M_LOCKS="$LOCKS" bash tests/nw31m/gate.sh 2>&1); code=$?
     echo "$out" > "$SCRATCH/nw31m-gate.log"
     bad=""
-    for c in "${NW31M_KEEP[@]}"; do echo "$out" | grep -qx "PASS $c" || bad+=" nw31m:$c"; done
-    for c in "${NW31K_KEEP[@]}"; do echo "$out" | grep -qx "  nw31k: PASS $c" || bad+=" nw31k:$c"; done
+    # A here-string, not a pipe: grep -q stops early and pipefail would read the writer's SIGPIPE as a miss.
+    for c in "${NW31M_KEEP[@]}"; do grep -qx "PASS $c" <<<"$out" || bad+=" nw31m:$c"; done
+    for c in "${NW31K_KEEP[@]}"; do grep -qx "  nw31k: PASS $c" <<<"$out" || bad+=" nw31k:$c"; done
     report nw31_gates_kept_checks "$([ -z "$bad" ]; echo $?)" "exit $code; not PASS:$bad $(echo "$out" | grep -E '^SETUP' | head -n 1)"
   fi
 fi
@@ -147,6 +150,12 @@ if want library_depends_on_no_moirai_crate; then
   hit=$(echo "$deps" | grep -E '^moirai-(network|interp|semantics|bootnode|relay|router|dashboard) ' | cut -d' ' -f1 | sort -u)
   [ -z "$hit" ] || bad+=" moirai-netstack-crdt: $(echo $hit)"
   report library_depends_on_no_moirai_crate "$([ -z "$bad" ]; echo $?)" "$bad"
+fi
+
+# 10. Cam's D5: moirai-crdt keeps serde among its default features (ours; Léo's 215c6df dropped it).
+if want crdt_default_features_keep_serde; then
+  d=$(cargo_ metadata --locked --no-deps --format-version 1 2>/dev/null | jq -c '.packages[] | select(.name == "moirai-crdt") | .features.default')
+  report crdt_default_features_keep_serde "$(jq -e 'index("serde") != null' <<<"$d" >/dev/null 2>&1; echo $?)" "moirai-crdt default = $d"
 fi
 
 echo "NW31O_GATE fail=$fail skipped=$skipped"
