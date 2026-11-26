@@ -32,7 +32,7 @@ use quick_xml::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::eval::{CONFLICT, ECLASS, ID, read_identified};
+use crate::eval::{CONFLICT, ECLASS, ID, identities, read_identified};
 use crate::log::ModelLog;
 use crate::node::{LeafSite, Node, ObjectNode, Shaped, Site, Target, shaped};
 
@@ -101,8 +101,9 @@ pub fn read_xmi(log: &ModelLog, profile: &XmiProfile) -> Result<String, String> 
     let descriptor: Value = serde_json::from_str(descriptor)
         .map_err(|why| format!("the model's descriptor is not JSON: {why}"))?;
     let document = read_identified(sem, log.root());
-    let identities = identities(&document);
-    if let Some((feature, identity)) = dangling_link(sem, log.root(), &identities) {
+    let mut served = HashSet::new();
+    identities(&document, &mut served);
+    if let Some((feature, identity)) = dangling_link(sem, log.root(), &served) {
         return Err(format!(
             "`{feature}` links to `{identity}`, an object outside the model"
         ));
@@ -111,7 +112,6 @@ pub fn read_xmi(log: &ModelLog, profile: &XmiProfile) -> Result<String, String> 
         profile,
         sem,
         bounds: lower_bounds(&descriptor),
-        identities,
         writer: Writer::new(&profile.ns_prefix, &profile.ns_uri),
         next: 0,
     };
@@ -150,7 +150,6 @@ struct Xmi<'a> {
     profile: &'a XmiProfile,
     sem: &'a MetamodelSemantics,
     bounds: HashMap<String, i64>,
-    identities: HashSet<String>,
     writer: Writer,
     next: u64,
 }
@@ -338,9 +337,7 @@ impl Xmi<'_> {
             };
             let mut targets = Vec::new();
             match value {
-                Value::String(identity) => {
-                    targets.push(self.reference(class_name, &feature.name, identity)?)
-                }
+                Value::String(identity) => targets.push(reference(identity)),
                 Value::Array(items) => {
                     for item in items {
                         let identity = item.as_str().ok_or_else(|| {
@@ -349,7 +346,7 @@ impl Xmi<'_> {
                                 feature.name
                             )
                         })?;
-                        targets.push(self.reference(class_name, &feature.name, identity)?);
+                        targets.push(reference(identity));
                     }
                 }
                 Value::Null => {}
@@ -363,17 +360,6 @@ impl Xmi<'_> {
             attrs.push_values(&*feature.name, targets, false);
         }
         Ok(())
-    }
-
-    /// A reference target's `#` token, or a refusal naming the feature and the
-    /// identity when no element of the document carries it (F2).
-    fn reference(&self, class_name: &str, feature: &str, identity: &str) -> Result<String, String> {
-        if !self.identities.contains(identity) {
-            return Err(format!(
-                "`{class_name}.{feature}` links to `{identity}`, an object outside the model"
-            ));
-        }
-        Ok(format!("#arachne_{}", hex(identity)))
     }
 
     fn children(&mut self, class_name: &str, fields: Option<&Value>) -> Result<(), String> {
@@ -778,54 +764,48 @@ fn hex(value: &str) -> String {
     value.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Every `__id` in an identified document, at any depth and inside conflicts.
-fn identities(document: &Value) -> HashSet<String> {
-    fn walk(value: &Value, out: &mut HashSet<String>) {
-        match value {
-            Value::Object(fields) => {
-                if let Some(id) = fields.get(ID).and_then(Value::as_str) {
-                    out.insert(id.to_string());
-                }
-                for child in fields.values() {
-                    walk(child, out);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = HashSet::new();
-    walk(document, &mut out);
-    out
+/// A reference target's `#` token.
+fn reference(identity: &str) -> String {
+    format!("#arachne_{}", hex(identity))
 }
 
-/// A link any present object holds whose target no element of the document
-/// has (F2): the feature's `class.feature` name and the identity as linked.
+/// A link an object of the document holds whose target no element of the
+/// document has (F2): the feature's `class.feature` name and the identity as
+/// linked. The walk follows the read's own orders -- a sequence's positions, a
+/// conflict's class names -- so two replicas holding one log name one link.
 fn dangling_link(
     sem: &MetamodelSemantics,
     node: &Node,
-    identities: &HashSet<String>,
+    served: &HashSet<String>,
 ) -> Option<(String, String)> {
     match node {
-        Node::Slot(slot) => slot
-            .objects()
-            .into_iter()
-            .find_map(|object| object_dangling(sem, object, identities)),
+        Node::Slot(slot) => {
+            let mut objects = slot.objects();
+            objects.sort_by_key(|object| {
+                sem.classes
+                    .get(object.class().index())
+                    .map_or("", |class| &*class.name)
+            });
+            objects
+                .into_iter()
+                .find_map(|object| object_dangling(sem, object, served))
+        }
         Node::Seq(seq) => seq
-            .children()
-            .values()
-            .find_map(|child| dangling_link(sem, child, identities)),
+            .order()
+            .into_iter()
+            .filter(|id| !seq.hides(id))
+            .find_map(|id| {
+                seq.children()
+                    .get(&id)
+                    .and_then(|child| dangling_link(sem, child, served))
+            }),
         Node::Opt(opt) => opt
             .child()
-            .and_then(|child| dangling_link(sem, child, identities)),
+            .and_then(|child| dangling_link(sem, child, served)),
         Node::Map(map) => map
             .children()
             .values()
-            .find_map(|child| dangling_link(sem, child, identities)),
+            .find_map(|child| dangling_link(sem, child, served)),
         _ => None,
     }
 }
@@ -833,16 +813,18 @@ fn dangling_link(
 fn object_dangling(
     sem: &MetamodelSemantics,
     object: &ObjectNode,
-    identities: &HashSet<String>,
+    served: &HashSet<String>,
 ) -> Option<(String, String)> {
+    // Only what the document reads is a reference of the document: an object
+    // the read leaves out, or one whose links it does not read, holds none.
     let class = sem.classes.get(object.class().index())?;
-    if object.is_present() {
+    if served.contains(&object.identity()) && object.is_present() {
         for (slot, (name, _, _)) in class.visible.iter().enumerate() {
             let Some(Node::Refs(refs)) = object.fields().get(&FeatureSlot(slot as u16)) else {
                 continue;
             };
             for target in refs.targets() {
-                if !identities.contains(target) {
+                if !served.contains(target) {
                     return Some((format!("{}.{}", class.name, name), target.to_string()));
                 }
             }
@@ -851,7 +833,7 @@ fn object_dangling(
     object
         .fields()
         .values()
-        .find_map(|child| dangling_link(sem, child, identities))
+        .find_map(|child| dangling_link(sem, child, served))
 }
 
 fn text(value: &Value) -> String {
@@ -879,8 +861,11 @@ fn default_scalar(leaf: LeafRule) -> &'static str {
 
 /// Arachne f3f94bb's `type_ident` on an enum literal (`heck`'s upper camel
 /// case), the generated variant whose `Debug` names the key.
-/// shortcut: no keyword or collision suffix beyond the literal, upgrade if a
-/// key literal is a Rust keyword or needs `heck`'s full word splitting.
+/// shortcut: only the case and separator split is ported, not heck's boundary
+/// after an upper-run digit (`A1B` stays, heck's `A1b`), nor the `_` of a
+/// leading digit or a non-ASCII char (`1a`, `é`), nor the keyword suffix
+/// (`self` stays `Self`, Arachne's `Self_`); upgrade if a key literal needs
+/// them.
 fn upper_camel(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
     let mut out = String::new();
