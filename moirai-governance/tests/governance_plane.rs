@@ -112,10 +112,9 @@ use moirai_protocol::{
         matrix_clock::MatrixClock,
         version_vector::{Seq, Version},
     },
-    crdt::{
-        eval::Eval,
+    data_type::{
         query::{QueryOperation, Read},
-        replicated_data_type::CausalCompaction,
+        replicated::{CausalCompaction, Eval},
     },
     event::{Event, id::EventId},
     governance::{
@@ -143,7 +142,7 @@ crate::kept_data_type!(Tally);
 
 impl<U> CausalCompaction<U> for Tally where U: IsUnstableCore<Self> {}
 
-impl<U> Eval<Kept<Tally>, U, Read<i64>> for Tally
+impl<U> Eval<U, Read<i64>> for Tally
 where
     U: IsUnstableCore<Self>,
 {

@@ -44,10 +44,9 @@ use std::convert::Infallible;
 mod side;
 use side::{Bootstrap, Kept, LogId, Stability};
 use moirai_protocol::{
-    crdt::{
-        eval::Eval,
+    data_type::{
         query::QueryOperation,
-        replicated_data_type::CausalCompaction,
+        replicated::{CausalCompaction, Eval},
     },
     state::unstable_state::IsUnstableCore,
 };
@@ -69,7 +68,7 @@ use moirai_governance::{
 use moirai_protocol::broadcast::internalizer::lock_interner;
 use moirai_protocol::{
     broadcast::{message::EventMessage, tcsb::Tcsb},
-    crdt::query::Read,
+    data_type::query::Read,
     governance::{admission::AdmissionRequest, hash::Hash, signature::EventAuthenticator},
     replica::{IsReplica, Replica},
     state::po_log::VecLog,
@@ -85,7 +84,7 @@ crate::kept_data_type!(Tally);
 
 impl<U> CausalCompaction<U> for Tally where U: IsUnstableCore<Self> {}
 
-impl<U> Eval<Kept<Tally>, U, Read<i64>> for Tally
+impl<U> Eval<U, Read<i64>> for Tally
 where
     U: IsUnstableCore<Self>,
 {

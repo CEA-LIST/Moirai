@@ -34,7 +34,7 @@ use moirai_protocol::{
     governance::signature::EventSignature,
     replica::{IsReplica, Replica},
 };
-use moirai_protocol::{crdt::query::Read, state::log::IsLog};
+use moirai_protocol::{data_type::query::Read, state::log::IsLog};
 use serde_json::Value;
 
 fn values(list: &[i64]) -> String {

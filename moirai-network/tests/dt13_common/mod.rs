@@ -72,7 +72,7 @@ use moirai_network::{
 };
 use moirai_protocol::{
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
-    crdt::query::Read,
+    data_type::query::Read,
     event::Event,
     governance::{hash::Hash, signature::Authorship},
     replica::ReplicaId,

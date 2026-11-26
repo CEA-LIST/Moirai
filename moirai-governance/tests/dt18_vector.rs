@@ -30,7 +30,7 @@ use moirai_protocol::broadcast::tcsb::Tcsb;
 use moirai_protocol::{
     broadcast::internalizer::Interner,
     clock::version_vector::Version,
-    crdt::replicated_data_type::CausalCompaction,
+    data_type::replicated::CausalCompaction,
     event::{Event, id::EventId, lamport::Lamport},
     governance::{
         gref::Gref,

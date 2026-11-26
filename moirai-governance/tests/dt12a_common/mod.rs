@@ -54,11 +54,9 @@ use moirai_protocol::{
         tcsb::Tcsb,
     },
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
-    crdt::{
-        eval::Eval,
+    data_type::{
         query::{QueryOperation, Read},
-        redundancy::RedundancyRelation,
-        replicated_data_type::CausalCompaction,
+        replicated::{CausalCompaction, Eval, RedundancyRelation},
     },
     event::{Event, tag::Tag, tagged_op::TaggedOp},
     governance::{
@@ -205,7 +203,7 @@ where
     }
 }
 
-impl<U> Eval<Kept<Reg>, U, Read<Vec<i64>>> for Reg
+impl<U> Eval<U, Read<Vec<i64>>> for Reg
 where
     U: IsUnstableCore<Self>,
 {

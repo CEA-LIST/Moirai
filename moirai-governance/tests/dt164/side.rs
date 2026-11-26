@@ -13,7 +13,7 @@ use moirai_protocol::{
         message::{BatchMessage, EventMessage, SinceMessage},
         tcsb::{StabilitySnapshot, StateSnapshot, Tcsb},
     },
-    crdt::replicated_data_type::{ReplicatedDataType, Sequential},
+    data_type::{replicated::ReplicatedDataType, sequential::SequentialDataType},
     replica::{Replica, ReplicaId},
     state::{log::IsLog, po_log::POLog},
 };
@@ -77,11 +77,17 @@ impl<T> Default for Kept<T> {
     }
 }
 
-impl<T: Clone + fmt::Debug> Sequential for Kept<T> {
+impl<T: Clone + fmt::Debug> SequentialDataType for Kept<T> {
     type Update = T;
+    // c6a4989 (Léo) adds Rejection and is_enabled to the sequential trait: every update is enabled.
+    type Rejection = std::convert::Infallible;
 
     fn apply(&mut self, update: &T) {
         self.0.push(update.clone());
+    }
+
+    fn is_enabled(&self, _update: &T) -> Result<(), std::convert::Infallible> {
+        Ok(())
     }
 
     fn is_default(&self) -> bool {
@@ -97,12 +103,12 @@ impl<T: Clone + fmt::Debug> Sequential for Kept<T> {
 #[macro_export]
 macro_rules! kept_data_type {
     ($t:ty) => {
-        impl moirai_protocol::crdt::replicated_data_type::ReplicatedDataType for $t {
+        impl moirai_protocol::data_type::replicated::ReplicatedDataType for $t {
             type Update = $t;
             type Stable = Kept<$t>;
             type Rejection = std::convert::Infallible;
         }
-        impl<U> moirai_protocol::crdt::replicated_data_type::Precondition<U> for $t {
+        impl<U> moirai_protocol::data_type::replicated::Precondition<U> for $t {
             fn is_enabled(
                 _stable: &Kept<$t>,
                 _unstable: &U,
@@ -111,8 +117,8 @@ macro_rules! kept_data_type {
                 Ok(())
             }
         }
-        impl<U> moirai_protocol::crdt::replicated_data_type::CausalStabilize<U> for $t {}
-        impl<U> moirai_protocol::crdt::replicated_data_type::CausalReset<U> for $t {}
+        impl<U> moirai_protocol::data_type::replicated::CausalStabilize<U> for $t {}
+        impl<U> moirai_protocol::data_type::replicated::CausalReset<U> for $t {}
     };
 }
 
