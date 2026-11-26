@@ -35,6 +35,7 @@ use serde_json::{Map, Value};
 use crate::eval::{CONFLICT, ECLASS, ID, identities, read_identified};
 use crate::log::ModelLog;
 use crate::node::{LeafSite, Node, ObjectNode, Shaped, Site, Target, shaped};
+use crate::refs::is_foreign;
 
 /// The XMI facts `arachne describe --xmi-profile` wrote for one metamodel.
 ///
@@ -112,6 +113,7 @@ pub fn read_xmi(log: &ModelLog, profile: &XmiProfile) -> Result<String, String> 
         profile,
         sem,
         bounds: lower_bounds(&descriptor),
+        served: &served,
         writer: Writer::new(&profile.ns_prefix, &profile.ns_uri),
         next: 0,
     };
@@ -150,6 +152,9 @@ struct Xmi<'a> {
     profile: &'a XmiProfile,
     sem: &'a MetamodelSemantics,
     bounds: HashMap<String, i64>,
+    /// Every identity an element of the document carries; a reference must
+    /// name one of them (F2).
+    served: &'a HashSet<String>,
     writer: Writer,
     next: u64,
 }
@@ -337,7 +342,9 @@ impl Xmi<'_> {
             };
             let mut targets = Vec::new();
             match value {
-                Value::String(identity) => targets.push(reference(identity)),
+                Value::String(identity) => {
+                    targets.push(self.reference(class_name, &feature.name, identity)?)
+                }
                 Value::Array(items) => {
                     for item in items {
                         let identity = item.as_str().ok_or_else(|| {
@@ -346,7 +353,7 @@ impl Xmi<'_> {
                                 feature.name
                             )
                         })?;
-                        targets.push(reference(identity));
+                        targets.push(self.reference(class_name, &feature.name, identity)?);
                     }
                 }
                 Value::Null => {}
@@ -360,6 +367,18 @@ impl Xmi<'_> {
             attrs.push_values(&*feature.name, targets, false);
         }
         Ok(())
+    }
+
+    /// A reference target's `#` token, or a refusal naming the feature and the
+    /// identity when no element of the document carries it (F2). The backstop:
+    /// whatever the walk above misses, no `#` token names an unwritten element.
+    fn reference(&self, class_name: &str, feature: &str, identity: &str) -> Result<String, String> {
+        if !self.served.contains(identity) {
+            return Err(format!(
+                "`{class_name}.{feature}` links to `{identity}`, an object outside the model"
+            ));
+        }
+        Ok(format!("#arachne_{}", hex(identity)))
     }
 
     fn children(&mut self, class_name: &str, fields: Option<&Value>) -> Result<(), String> {
@@ -692,7 +711,7 @@ impl Xmi<'_> {
                         .literals
                         .iter()
                         .find(|literal| &***literal == value)
-                        .map(|literal| upper_camel(literal))
+                        .map(|literal| type_ident(literal))
                 })
                 .unwrap_or_else(|| value.to_string()),
             KeyKind::Bool | KeyKind::Num { .. } => value.to_string(),
@@ -764,15 +783,15 @@ fn hex(value: &str) -> String {
     value.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// A reference target's `#` token.
-fn reference(identity: &str) -> String {
-    format!("#arachne_{}", hex(identity))
-}
-
 /// A link an object of the document holds whose target no element of the
 /// document has (F2): the feature's `class.feature` name and the identity as
-/// linked. The walk follows the read's own orders -- a sequence's positions, a
-/// conflict's class names -- so two replicas holding one log name one link.
+/// linked. The walk follows the read's orders where it has one -- a sequence's
+/// positions, a conflict's class names -- but a map's children in `BTreeMap`
+/// `Scalar` order, not the generated path's key order; the order only chooses
+/// which refusal is reported. A present object's superseded link on a
+/// single-valued reference whose target is gone is refused too, although the
+/// read-out does not show it: every link the reference holds counts, not only
+/// the one it reads.
 fn dangling_link(
     sem: &MetamodelSemantics,
     node: &Node,
@@ -816,14 +835,20 @@ fn object_dangling(
     served: &HashSet<String>,
 ) -> Option<(String, String)> {
     // Only what the document reads is a reference of the document: an object
-    // the read leaves out, or one whose links it does not read, holds none.
+    // the read leaves out holds none. An object a removal emptied is served
+    // but `eval` reads only its foreign links (`read_object`'s `links`), so
+    // only those can dangle there.
     let class = sem.classes.get(object.class().index())?;
-    if served.contains(&object.identity()) && object.is_present() {
+    if served.contains(&object.identity()) {
+        let present = object.is_present();
         for (slot, (name, _, _)) in class.visible.iter().enumerate() {
             let Some(Node::Refs(refs)) = object.fields().get(&FeatureSlot(slot as u16)) else {
                 continue;
             };
             for target in refs.targets() {
+                if !present && !is_foreign(target) {
+                    continue;
+                }
                 if !served.contains(target) {
                     return Some((format!("{}.{}", class.name, name), target.to_string()));
                 }
@@ -859,43 +884,127 @@ fn default_scalar(leaf: LeafRule) -> &'static str {
     }
 }
 
-/// Arachne f3f94bb's `type_ident` on an enum literal (`heck`'s upper camel
-/// case), the generated variant whose `Debug` names the key.
-/// shortcut: only the case and separator split is ported, not heck's boundary
-/// after an upper-run digit (`A1B` stays, heck's `A1b`), nor the `_` of a
-/// leading digit or a non-ASCII char (`1a`, `é`), nor the keyword suffix
-/// (`self` stays `Self`, Arachne's `Self_`); upgrade if a key literal needs
-/// them.
+/// Arachne f3f94bb's `type_ident` on an enum literal: the generated variant
+/// whose `Debug` names the key. The two functions are copied rather than
+/// depended on: `heck` 0.5.0's `to_upper_camel_case` (MIT OR Apache-2.0) and
+/// Arachne's `rust_ident`/`sanitize_ident` (Apache-2.0).
+fn type_ident(name: &str) -> String {
+    let name = upper_camel(name);
+    let name = if name.is_empty() {
+        "Unnamed".to_string()
+    } else {
+        name
+    };
+    rust_ident(&name)
+}
+
+/// `heck` 0.5.0's `to_upper_camel_case`: a word ends at a non-alphanumeric,
+/// before an upper that follows a lower, and before the last upper of a run
+/// followed by a lower; every word is capitalized, the rest lowercased. A digit
+/// ends a word only when the last cased character was lowercase.
 fn upper_camel(name: &str) -> String {
-    let chars: Vec<char> = name.chars().collect();
+    /// The case of the last cased character of the current word.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Boundary,
+        Lowercase,
+        Uppercase,
+    }
     let mut out = String::new();
-    let mut start = true;
-    for (i, &c) in chars.iter().enumerate() {
-        if !c.is_alphanumeric() {
-            start = true;
-            continue;
+    for word in name.split(|c: char| !c.is_alphanumeric()) {
+        let chars: Vec<(usize, char)> = word.char_indices().collect();
+        let mut init = 0;
+        let mut mode = Mode::Boundary;
+        for (at, &(i, c)) in chars.iter().enumerate() {
+            let Some(&(next_i, next)) = chars.get(at + 1) else {
+                capitalize_into(&mut out, &word[init..]);
+                break;
+            };
+            let next_mode = if c.is_lowercase() {
+                Mode::Lowercase
+            } else if c.is_uppercase() {
+                Mode::Uppercase
+            } else {
+                mode
+            };
+            if next_mode == Mode::Lowercase && next.is_uppercase() {
+                capitalize_into(&mut out, &word[init..next_i]);
+                init = next_i;
+                mode = Mode::Boundary;
+            } else if mode == Mode::Uppercase && c.is_uppercase() && next.is_lowercase() {
+                capitalize_into(&mut out, &word[init..i]);
+                init = i;
+                mode = Mode::Boundary;
+            } else {
+                mode = next_mode;
+            }
         }
-        if start {
-            out.extend(c.to_uppercase());
-            start = false;
-        } else if c.is_uppercase() {
-            let prev = chars[i - 1];
-            let next_lower = chars.get(i + 1).is_some_and(|next| next.is_lowercase());
-            if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower) {
-                out.extend(c.to_uppercase());
+    }
+    out
+}
+
+/// `heck` 0.5.0's `capitalize`: the first character uppercased, the rest
+/// lowercased, a final capital sigma as `ς`.
+fn capitalize_into(out: &mut String, word: &str) {
+    let mut chars = word.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return;
+    };
+    out.extend(first.to_uppercase());
+    if let Some((rest, _)) = chars.next() {
+        let mut chars = word[rest..].chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == 'Σ' && chars.peek().is_none() {
+                out.push('ς');
             } else {
                 out.extend(c.to_lowercase());
             }
-        } else {
-            out.extend(c.to_lowercase());
         }
     }
-    if out.is_empty() {
-        "Unnamed".to_string()
-    } else {
-        out
-    }
 }
+
+/// Arachne f3f94bb's `rust_ident`: a valid Rust identifier, `_` appended when
+/// the name is a keyword.
+fn rust_ident(name: &str) -> String {
+    let mut name = sanitize_ident(name);
+    if RUST_KEYWORDS.contains(&name.as_str()) {
+        name.push('_');
+    }
+    name
+}
+
+/// Arachne f3f94bb's `sanitize_ident`: ASCII alphanumerics and `_` kept, any
+/// other run replaced by one `_`, trimmed, an empty name spelled `unnamed`, a
+/// leading digit given a `_`.
+fn sanitize_ident(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    let mut out = if trimmed.is_empty() {
+        "unnamed".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if out.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// Arachne f3f94bb's `RUST_KEYWORDS`, the names `rust_ident` suffixes.
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "abstract", "become", "box", "break", "const", "continue", "crate",
+    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
+    "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+    "return", "self", "Self", "static", "struct", "super", "trait", "true", "try", "type",
+    "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
 
 // --- the writer, ported from arachne-xmi/src/runtime.rs (Apache-2.0) ---
 
