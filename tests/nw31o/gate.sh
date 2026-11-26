@@ -43,10 +43,13 @@ if want merge_shape; then
   report merge_shape "$([ "$parents" = "$oracle $(git rev-parse "$THEIRS")" ] && [ -z "$dirty" ]; echo $?)" "parents: $parents; dirty: $(echo $dirty | head -c 200)"
 fi
 
-# 2. The oracle files are the oracle commit's.
+# 2. The oracle files are the oracle commit's, and every test file this oracle
+# ported for the merge (ported.sha256: 25 path ports, NW.31k's two transfer tests
+# on our adopt) is byte for byte as ported.
 if want oracle_unchanged; then
   changed=$(git diff --name-only "$oracle" -- "$HERE"; git status --porcelain --untracked-files=all -- "$HERE")
-  report oracle_unchanged "$([ -z "$changed" ]; echo $?)" "$(echo $changed)"
+  ported=$(sha256sum --quiet -c "$HERE/ported.sha256" 2>&1)
+  report oracle_unchanged "$([ -z "$changed$ported" ]; echo $?)" "$(echo $changed $ported | head -c 400)"
 fi
 
 # 3. One state transfer survives: one StateSnapshot type and one snapshot and adopt
