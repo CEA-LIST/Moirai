@@ -47,6 +47,12 @@
 //!   key alone. Each session also declares a token of its own, under its
 //!   Zenoh id; one appearing beside another live one of the same peer is a
 //!   successor, and yields a `Hello` again.
+//! - Every put carries a tag attachment, a nonce drawn at open and a
+//!   sequence number, the same on each copy of that put (both sessions of
+//!   NW.30's `dial_peers` put every frame). `try_recv` hands on the first
+//!   copy of a sender's tag and drops the others while that pair is among
+//!   the last `SEEN_TAGS` it received; an untagged frame is always handed on,
+//!   so a mixed fleet still works. The frame payload (wire v1) is unchanged.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -58,15 +64,21 @@ use zenoh::qos::{CongestionControl, Priority};
 use zenoh::sample::{Locality, Sample, SampleKind};
 use zenoh::{Config, Session, Wait};
 
-use crate::HashMap;
 use crate::transport::{
     CrdtTransport, PeerId, PeerInfo, PeerStatus, TransportError, TransportMessage, TransportResult,
 };
+use crate::{HashMap, HashSet};
+
+/// How many frame tags `try_recv` remembers. The copies of one put arrive
+/// close together, one per path; a copy that arrives later is let through, as
+/// every copy was before.
+const SEEN_TAGS: usize = 65_536;
 
 /// What the callbacks hand to `try_recv`, in the order Zenoh delivered it.
 enum Inbound {
-    /// A frame, and the sender named by its key's last chunk.
-    Frame(PeerId, TransportMessage),
+    /// A frame, the sender named by its key's last chunk, and the tag its put
+    /// carried, the same on every copy of that put.
+    Frame(PeerId, Option<Vec<u8>>, TransportMessage),
     /// A token of a peer appeared: its node token (`None`), or the token of
     /// one of its sessions (`Some(zid)`).
     Up(PeerId, Option<String>),
@@ -123,6 +135,18 @@ pub struct ZenohTransport {
     tokens: HashMap<PeerId, BTreeSet<Option<String>>>,
     paused: BTreeSet<PeerId>,
     buffers: HashMap<PeerId, VecDeque<TransportMessage>>,
+    /// Drawn at each open, so that a restarted node, even one whose
+    /// `ZENOH_CONFIG` fixes its Zenoh id, never repeats a tag its peers hold.
+    tag_nonce: u64,
+    /// The sequence number of the next put's tag.
+    next_tag: u64,
+    /// The sender and tag of the last [`SEEN_TAGS`] frames received, oldest
+    /// first, so that a put that reached this node on both sessions, or from
+    /// both sessions of a peer, is handed on once (NW.30's second session
+    /// doubled every frame). Keyed on the sender too, so two peers' equal tags
+    /// never hide each other's frames.
+    seen_tags: HashSet<(PeerId, Vec<u8>)>,
+    seen_order: VecDeque<(PeerId, Vec<u8>)>,
 }
 
 /// Whether `id` can stand as one chunk of a key expression: non-empty, and
@@ -152,6 +176,16 @@ fn zenoh_error(what: &str, e: zenoh::Error) -> TransportError {
     TransportError::Other(format!("Zenoh: {what}: {e}"))
 }
 
+/// A nonce for this transport's put tags, drawn at open. `RandomState` seeds
+/// each instance from the standard library's per-thread randomness and a
+/// counter, which is as much as a peer needs here (DT.164a7 used `getrandom`,
+/// which this crate does not declare); it is not a secret.
+fn draw_tag_nonce() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    RandomState::new().build_hasher().finish()
+}
+
 /// A Publisher on `key` with the settings of every put: `Block`, `Data`,
 /// not express.
 fn declare_publisher(session: &Session, key: String) -> TransportResult<Publisher<'static>> {
@@ -164,10 +198,11 @@ fn declare_publisher(session: &Session, key: String) -> TransportResult<Publishe
         .map_err(|e| zenoh_error(&format!("declare a publisher on {key}"), e))
 }
 
-/// Put `payload` through `publisher`.
-fn publish(publisher: &Publisher<'_>, payload: ZBytes) -> TransportResult<()> {
+/// Put `payload` through `publisher`, with `tag` as its attachment.
+fn publish(publisher: &Publisher<'_>, payload: ZBytes, tag: &[u8]) -> TransportResult<()> {
     publisher
         .put(payload)
+        .attachment(tag.to_vec())
         .wait()
         .map_err(|e| zenoh_error(&format!("put on {}", publisher.key_expr()), e))
 }
@@ -192,6 +227,7 @@ fn subscribe_frames(
             .allowed_origin(Locality::Remote)
             .callback(move |sample: Sample| {
                 let from = last_chunk(sample.key_expr().as_str()).to_string();
+                let tag = sample.attachment().map(|tag| tag.to_bytes().into_owned());
                 // A second session of the same node is remote to the first,
                 // so its own frame would loop back and the replica would
                 // refuse an event from its own replica.
@@ -200,7 +236,7 @@ fn subscribe_frames(
                 }
                 match moirai_netstack::decode_frame(&sample.payload().to_bytes()) {
                     Ok(frame) => {
-                        let _ = tx.send(Inbound::Frame(from, frame));
+                        let _ = tx.send(Inbound::Frame(from, tag, frame));
                     }
                     Err(e) => eprintln!(
                         "[{me}] Dropping an unparseable frame on {} ({} bytes): {e}",
@@ -332,6 +368,10 @@ impl ZenohTransport {
             tokens: HashMap::default(),
             paused: BTreeSet::new(),
             buffers: HashMap::default(),
+            tag_nonce: draw_tag_nonce(),
+            next_tag: 0,
+            seen_tags: HashSet::default(),
+            seen_order: VecDeque::new(),
         };
         eprintln!(
             "[{}] Zenoh transport in session `{session_id}`, listening on {:?}",
@@ -349,8 +389,9 @@ impl ZenohTransport {
     /// Both sessions feed the one inbound channel and both put every frame, so
     /// a frame is seen at the reported port and reaches a peer whose session
     /// this one never dialled; both also declare the node's tokens, so a peer
-    /// that only accepted this one knows the node. The receiver's replica
-    /// discards the duplicate, as it does one from a relay.
+    /// that only accepted this one knows the node. Both copies carry the same
+    /// tag, and the receiver's `try_recv` hands on the first and drops the
+    /// other.
     ///
     /// [`open`]: ZenohTransport::open
     pub fn dial_peers(&mut self, config: Config, known_peers: Vec<PeerId>) -> TransportResult<()> {
@@ -462,7 +503,7 @@ impl ZenohTransport {
     /// Put a frame for `peer` alone through its Publishers, declared now if
     /// this is the first frame for it since its arrival: on the first session
     /// and, when there is one, on the dialer.
-    fn put_to(&mut self, peer: &PeerId, payload: ZBytes) -> TransportResult<()> {
+    fn put_to(&mut self, peer: &PeerId, payload: ZBytes, tag: &[u8]) -> TransportResult<()> {
         let key = self.to_key(peer);
         if !self.publishers.contains_key(peer) {
             let publisher = declare_publisher(&self.session, key.clone())?;
@@ -474,11 +515,34 @@ impl ZenohTransport {
             let publisher = declare_publisher(session, key)?;
             self.dialed_publishers.insert(peer.clone(), publisher);
         }
-        publish(&self.publishers[peer], payload.clone())?;
+        publish(&self.publishers[peer], payload.clone(), tag)?;
         if let Some(publisher) = self.dialed_publishers.get(peer) {
-            publish(publisher, payload)?;
+            publish(publisher, payload, tag)?;
         }
         Ok(())
+    }
+
+    /// The tag of the next put, the same on both sessions: this transport's
+    /// nonce and a sequence number.
+    fn next_tag(&mut self) -> Vec<u8> {
+        self.next_tag += 1;
+        format!("{:016x}/{}", self.tag_nonce, self.next_tag).into_bytes()
+    }
+
+    /// Whether a frame from `from` tagged `tag` is the first copy of its put
+    /// seen here.
+    fn first_copy(&mut self, from: &PeerId, tag: Vec<u8>) -> bool {
+        let key = (from.clone(), tag);
+        if !self.seen_tags.insert(key.clone()) {
+            return false;
+        }
+        self.seen_order.push_back(key);
+        if self.seen_order.len() > SEEN_TAGS
+            && let Some(oldest) = self.seen_order.pop_front()
+        {
+            self.seen_tags.remove(&oldest);
+        }
+        true
     }
 
     fn encode(msg: &TransportMessage) -> TransportResult<ZBytes> {
@@ -534,15 +598,17 @@ impl CrdtTransport for ZenohTransport {
         if !self.live.contains(peer) {
             return Err(TransportError::PeerNotFound(peer.clone()));
         }
-        self.put_to(peer, Self::encode(&msg)?)
+        let tag = self.next_tag();
+        self.put_to(peer, Self::encode(&msg)?, &tag)
     }
 
     fn broadcast(&mut self, msg: TransportMessage) -> TransportResult<()> {
         let payload = Self::encode(&msg)?;
+        let tag = self.next_tag();
         if self.paused.is_empty() {
-            publish(&self.all_publisher, payload.clone())?;
+            publish(&self.all_publisher, payload.clone(), &tag)?;
             if let Some(publisher) = &self.dialed_all_publisher {
-                publish(publisher, payload)?;
+                publish(publisher, payload, &tag)?;
             }
             return Ok(());
         }
@@ -550,7 +616,7 @@ impl CrdtTransport for ZenohTransport {
         let peers: Vec<PeerId> = self.live.difference(&self.paused).cloned().collect();
         let mut failed = None;
         for peer in &peers {
-            if let Err(e) = self.put_to(peer, payload.clone()) {
+            if let Err(e) = self.put_to(peer, payload.clone(), &tag) {
                 eprintln!("[{}] Failed to send to {peer}: {e}", self.local_id);
                 failed.get_or_insert(e);
             }
@@ -587,7 +653,10 @@ impl CrdtTransport for ZenohTransport {
                         return Ok(Some((peer, goodbye)));
                     }
                 }
-                Inbound::Frame(from, frame) => {
+                Inbound::Frame(from, tag, frame) => {
+                    if tag.is_some_and(|tag| !self.first_copy(&from, tag)) {
+                        continue;
+                    }
                     if self.paused.contains(&from) {
                         self.buffers.entry(from).or_default().push_back(frame);
                     } else {
