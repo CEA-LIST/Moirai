@@ -1,0 +1,62 @@
+{"seat":0,"op":["on","Object","entry",["key",["text","name"],["on","String","value",["chr",0,">"]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Object","entry",["key",["text","name"],["on","String","value",["chr",0," "]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Object","entry",["key",["text","<&>"],["on","Array","items",["ins",0,["on","Number","value",["inc",["float",2.5]]]]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Object","entry",["key",["text","z"],["on","Boolean","value",["enable"]]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Object","entry",["key",["text","k"],["on","String","value",["chr",0,"é"]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Object","entry",["key",["text","k"],["on","String","value",["chr",0,"&"]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Object","entry",["key",["text","z"],["on","Boolean","value",["enable"]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Object","entry",["key",["text","z"],["on","Boolean","value",["enable"]]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Object","entry",["key",["text","z"],["on","Boolean","value",["enable"]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Object","entry",["key",["text","z"],["on","Boolean","value",["enable"]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Object","entry",["key",["text","name"],["on","String","value",["chr",1,">"]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Object","entry",["key",["text","k"],["on","String","value",["chr",2," "]]]]}
+{"deliver":0}
+{"read":"mid"}
+{"seat":0,"op":["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Object","entry",["key",["text","<&>"],["on","Array","items",["at",0,["on","Number","value",["inc",["float",1.25]]]]]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Object","entry",["key",["text","<&>"],["on","Array","items",["ins",1,["on","Object","entry",["key",["text","name"],["on","Number","value",["inc",["float",0.5]]]]]]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Object","entry",["key",["text","k"],["on","String","value",["chr",0,"\""]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Object","entry",["key",["text","name"],["on","String","value",["chr",3,"a"]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Object","entry",["key",["text","k"],["on","String","value",["delchr",2]]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Object","entry",["key",["text","k"],["on","String","value",["chr",2,"é"]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Object","entry",["key",["text","<&>"],["on","Array","items",["del",1]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Object","entry",["key",["text","<&>"],["on","Array","items",["ins",1,["on","Boolean","value",["enable"]]]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Object","entry",["key",["text","name"],["on","String","value",["delchr",1]]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Object","entry",["key",["text","<&>"],["on","Array","items",["ins",2,["on","Number","value",["inc",["float",0.5]]]]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Object","entry",["key",["text","name"],["on","String","value",["delchr",0]]]]}
+{"deliver":0}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}

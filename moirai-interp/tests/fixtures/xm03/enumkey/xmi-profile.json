@@ -1,0 +1,50 @@
+{
+  "classes": {
+    "ColorLabel": {
+      "features": [
+        {
+          "ecoreType": "Color",
+          "name": "color",
+          "segment": "color"
+        },
+        {
+          "ecoreType": "EString",
+          "name": "text",
+          "segment": "text"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "colorlabel",
+      "xsiType": "ek:ColorLabel"
+    },
+    "Holder": {
+      "features": [
+        {
+          "map": {
+            "entry": "ColorLabel",
+            "key": "color",
+            "value": "text",
+            "valuePath": null
+          },
+          "name": "byColor",
+          "segment": "by_color"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "holder",
+      "xsiType": "ek:Holder"
+    }
+  },
+  "nsPrefix": "ek",
+  "nsURI": "http://example.org/xm03/enumkey",
+  "package": "enumkey",
+  "profileVersion": 1,
+  "roots": [
+    {
+      "class": "Holder",
+      "segment": "holder"
+    }
+  ]
+}

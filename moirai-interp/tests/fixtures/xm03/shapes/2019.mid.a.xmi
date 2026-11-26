@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xmi:XMI xmi:version="2.0" xmlns:shp="http://example.org/xm01/shapes" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <shp:Drawing color="red" scale="1.25" title="baa" xmi:id="arachne_7368617065732f64726177696e675b665d">
+    <type self="1" xmi:id="arachne_7368617065732f64726177696e675b665d2f747970655f6669656c645b665d2f28613a32295b6c5d2f7371756172655b765d" xsi:type="shp:Square">
+      <notes body="b" xmi:id="arachne_7368617065732f64726177696e675b665d2f747970655f6669656c645b665d2f28613a32295b6c5d2f7371756172655b765d2f73686170655f73757065725b665d2f6e6f7465735b665d2f28613a39295b6c5d" xsi:type="shp:Note">
+      </notes>
+    </type>
+    <ownedLayers depth="3" xmi:id="arachne_7368617065732f64726177696e675b665d2f6f776e65645f6c61796572735b665d2f28613a36295b6c5d" xsi:type="shp:Layer">
+    </ownedLayers>
+    <ownedLayers depth="9" xmi:id="arachne_7368617065732f64726177696e675b665d2f6f776e65645f6c61796572735b665d2f28613a34295b6c5d" xsi:type="shp:Layer">
+    </ownedLayers>
+    <labels key="b" text="x" xmi:id="arachne_7368617065732f64726177696e675b665d2f6c6162656c735b665d2f2262225b6d5d" xsi:type="shp:Label">
+    </labels>
+    <layersByName name="Base" xmi:id="arachne_7368617065732f64726177696e675b665d2f6c61796572735f62795f6e616d655b665d2f2242617365225b6d5d" xsi:type="shp:LayerSlot">
+      <layer depth="7" xmi:id="arachne_7368617065732f64726177696e675b665d2f6c61796572735f62795f6e616d655b665d2f2242617365225b6d5d2f6c617965725b665d" xsi:type="shp:Layer">
+      </layer>
+    </layersByName>
+  </shp:Drawing>
+</xmi:XMI>

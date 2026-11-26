@@ -1,0 +1,339 @@
+{
+  "classes": {
+    "Action": {
+      "features": [],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "ExecutionNode",
+          "segment": "execution_node_super"
+        }
+      ],
+      "variant": "action",
+      "variants": [
+        "OpenDoor",
+        "EnterRoom",
+        "CloseDoor"
+      ],
+      "xsiType": "behaviortree:Action"
+    },
+    "BehaviorTree": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "ID",
+          "segment": "id"
+        },
+        {
+          "name": "child",
+          "segment": "child"
+        },
+        {
+          "name": "blackboard",
+          "segment": "blackboard"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "behaviortree",
+      "xsiType": "behaviortree:BehaviorTree"
+    },
+    "Blackboard": {
+      "features": [
+        {
+          "name": "entries",
+          "segment": "entries"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "blackboard",
+      "xsiType": "behaviortree:Blackboard"
+    },
+    "BlackboardEntry": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "key",
+          "segment": "key"
+        },
+        {
+          "ecoreType": "EString",
+          "name": "value",
+          "segment": "value"
+        }
+      ],
+      "referenceable": true,
+      "supers": [],
+      "variant": "blackboardentry",
+      "xsiType": "behaviortree:BlackboardEntry"
+    },
+    "CloseDoor": {
+      "features": [],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Action",
+          "segment": "action_super"
+        }
+      ],
+      "variant": "closedoor",
+      "xsiType": "behaviortree:CloseDoor"
+    },
+    "Condition": {
+      "features": [],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "ExecutionNode",
+          "segment": "execution_node_super"
+        }
+      ],
+      "variant": "condition",
+      "variants": [
+        "IsDoorOpen"
+      ],
+      "xsiType": "behaviortree:Condition"
+    },
+    "ControlNode": {
+      "features": [
+        {
+          "name": "children",
+          "segment": "children"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "TreeNode",
+          "segment": "tree_node_super"
+        }
+      ],
+      "variant": "controlnode",
+      "variants": [
+        "Sequence",
+        "Fallback"
+      ],
+      "xsiType": "behaviortree:ControlNode"
+    },
+    "DataFlowPort": {
+      "features": [],
+      "referenceable": false,
+      "supers": [],
+      "variant": "dataflowport",
+      "variants": [
+        "OutFlowPort",
+        "InFlowPort"
+      ],
+      "xsiType": "behaviortree:DataFlowPort"
+    },
+    "Decorator": {
+      "features": [
+        {
+          "name": "child",
+          "segment": "child"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "TreeNode",
+          "segment": "tree_node_super"
+        }
+      ],
+      "variant": "decorator",
+      "variants": [
+        "Inverter"
+      ],
+      "xsiType": "behaviortree:Decorator"
+    },
+    "EnterRoom": {
+      "features": [],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Action",
+          "segment": "action_super"
+        }
+      ],
+      "variant": "enterroom",
+      "xsiType": "behaviortree:EnterRoom"
+    },
+    "ExecutionNode": {
+      "features": [
+        {
+          "name": "outflowports",
+          "segment": "outflowports"
+        },
+        {
+          "name": "inflowports",
+          "segment": "inflowports"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "TreeNode",
+          "segment": "tree_node_super"
+        }
+      ],
+      "variant": "executionnode",
+      "variants": [
+        "Action",
+        "Condition"
+      ],
+      "xsiType": "behaviortree:ExecutionNode"
+    },
+    "Fallback": {
+      "features": [],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "ControlNode",
+          "segment": "control_node_super"
+        }
+      ],
+      "variant": "fallback",
+      "xsiType": "behaviortree:Fallback"
+    },
+    "InFlowPort": {
+      "features": [],
+      "referenceable": true,
+      "supers": [
+        {
+          "class": "DataFlowPort",
+          "segment": "data_flow_port_super"
+        }
+      ],
+      "variant": "inflowport",
+      "xsiType": "behaviortree:InFlowPort"
+    },
+    "Inverter": {
+      "features": [],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Decorator",
+          "segment": "decorator_super"
+        }
+      ],
+      "variant": "inverter",
+      "xsiType": "behaviortree:Inverter"
+    },
+    "IsDoorOpen": {
+      "features": [],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Condition",
+          "segment": "condition_super"
+        }
+      ],
+      "variant": "isdooropen",
+      "xsiType": "behaviortree:IsDoorOpen"
+    },
+    "OpenDoor": {
+      "features": [],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Action",
+          "segment": "action_super"
+        }
+      ],
+      "variant": "opendoor",
+      "xsiType": "behaviortree:OpenDoor"
+    },
+    "OutFlowPort": {
+      "features": [],
+      "referenceable": true,
+      "supers": [
+        {
+          "class": "DataFlowPort",
+          "segment": "data_flow_port_super"
+        }
+      ],
+      "variant": "outflowport",
+      "xsiType": "behaviortree:OutFlowPort"
+    },
+    "Root": {
+      "features": [
+        {
+          "name": "behaviortrees",
+          "segment": "behaviortrees"
+        },
+        {
+          "name": "main",
+          "segment": "main"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "root",
+      "xsiType": "behaviortree:Root"
+    },
+    "Sequence": {
+      "features": [],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "ControlNode",
+          "segment": "control_node_super"
+        }
+      ],
+      "variant": "sequence",
+      "xsiType": "behaviortree:Sequence"
+    },
+    "SubTree": {
+      "features": [
+        {
+          "name": "tree",
+          "segment": "tree"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "TreeNode",
+          "segment": "tree_node_super"
+        }
+      ],
+      "variant": "subtree",
+      "xsiType": "behaviortree:SubTree"
+    },
+    "TreeNode": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "ID",
+          "segment": "id"
+        },
+        {
+          "ecoreType": "EString",
+          "name": "name",
+          "segment": "name"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "treenode",
+      "variants": [
+        "ExecutionNode",
+        "Decorator",
+        "ControlNode",
+        "SubTree"
+      ],
+      "xsiType": "behaviortree:TreeNode"
+    }
+  },
+  "nsPrefix": "behaviortree",
+  "nsURI": "http://www.example.org/behaviortree",
+  "package": "behaviortree",
+  "profileVersion": 1,
+  "roots": [
+    {
+      "class": "Root",
+      "segment": "root"
+    }
+  ]
+}

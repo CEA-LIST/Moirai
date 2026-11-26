@@ -1,0 +1,139 @@
+{
+  "classes": {
+    "Array": {
+      "features": [
+        {
+          "name": "items",
+          "segment": "items"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Json",
+          "segment": "json_super"
+        }
+      ],
+      "variant": "array",
+      "xsiType": "json:Array"
+    },
+    "Boolean": {
+      "features": [
+        {
+          "ecoreType": "EBoolean",
+          "name": "value",
+          "segment": "value"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Json",
+          "segment": "json_super"
+        }
+      ],
+      "variant": "boolean",
+      "xsiType": "json:Boolean"
+    },
+    "Entry": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "key",
+          "segment": "key"
+        },
+        {
+          "name": "value",
+          "segment": "value"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "entry",
+      "xsiType": "json:Entry"
+    },
+    "Json": {
+      "features": [],
+      "referenceable": false,
+      "supers": [],
+      "variant": "json",
+      "variants": [
+        "Array",
+        "Object",
+        "String",
+        "Number",
+        "Boolean"
+      ],
+      "xsiType": "json:Json"
+    },
+    "Number": {
+      "features": [
+        {
+          "ecoreType": "EDouble",
+          "name": "value",
+          "segment": "value"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Json",
+          "segment": "json_super"
+        }
+      ],
+      "variant": "number",
+      "xsiType": "json:Number"
+    },
+    "Object": {
+      "features": [
+        {
+          "map": {
+            "entry": "Entry",
+            "key": "key",
+            "value": "value",
+            "valuePath": null
+          },
+          "name": "entry",
+          "segment": "entry"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Json",
+          "segment": "json_super"
+        }
+      ],
+      "variant": "object",
+      "xsiType": "json:Object"
+    },
+    "String": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "value",
+          "segment": "value"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Json",
+          "segment": "json_super"
+        }
+      ],
+      "variant": "string",
+      "xsiType": "json:String"
+    }
+  },
+  "nsPrefix": "json",
+  "nsURI": "http://www.example.org/json",
+  "package": "json",
+  "profileVersion": 1,
+  "roots": [
+    {
+      "class": "Json",
+      "segment": "json"
+    }
+  ]
+}

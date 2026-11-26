@@ -1,0 +1,29 @@
+{"seat":1,"op":["on","Drawing","layersByName",["key",["text","mid"],["on","Layer","depth",["set",["inc",["int",3]]]]]]}
+{"seat":0,"op":["on","Drawing","labels",["key",["text","é"],["chr",0," "]]]}
+{"seat":1,"op":["on","Drawing","type",["ins",0,["on","ShapeKind","match",["set",["chr",0,"é"]]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Drawing","labels",["key",["text","a"],["chr",0,"<"]]]}
+{"seat":1,"op":["on","Drawing","color",["set",["write",["enum","Color","green"]]]]}
+{"seat":0,"op":["on","Drawing","labels",["key",["text","z&"],["chr",0,"é"]]]}
+{"seat":0,"op":["on","Drawing","color",["set",["write",["enum","Color","red"]]]]}
+{"seat":1,"op":["on","Drawing","ownedLayers",["ins",0,["on","Layer","depth",["set",["inc",["int",5]]]]]]}
+{"seat":0,"op":["on","Drawing","ownedLayers",["ins",0,["on","Layer","depth",["set",["inc",["int",7]]]]]]}
+{"seat":0,"op":["on","Drawing","labels",["key",["text","é"],["chr",0,"é"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Drawing","color",["set",["write",["enum","Color","red"]]]]}
+{"deliver":0}
+{"read":"mid"}
+{"seat":0,"op":["on","Drawing","labels",["key",["text","a"],["chr",0," "]]]}
+{"seat":1,"op":["on","Drawing","type",["ins",1,["on","Square","notes",["ins",0,["on","Note","body",["set",["chr",0,"a"]]]]]]]}
+{"seat":1,"op":["on","Drawing","color",["set",["write",["enum","Color","red"]]]]}
+{"seat":0,"op":["on","Drawing","color",["set",["write",["enum","Color","red"]]]]}
+{"seat":0,"op":["on","Drawing","ownedLayers",["at",0,["on","Layer","shapes",["ins",0,["on","Square","notes",["ins",0,["on","Note","body",["set",["chr",0,"<"]]]]]]]]]}
+{"seat":1,"op":["on","Drawing","labels",["key",["text","z&"],["chr",0,">"]]]}
+{"seat":0,"op":["on","Drawing","ownedLayers",["at",0,["on","Layer","depth",["set",["inc",["int",5]]]]]]}
+{"seat":0,"op":["on","Drawing","activeLayer",["link",["ownedLayers",0]]]}
+{"seat":1,"op":["on","Drawing","layersByName",["key",["text","top"],["on","Layer","depth",["set",["inc",["int",4]]]]]]}
+{"seat":1,"op":["on","Drawing","color",["set",["write",["enum","Color","green"]]]]}
+{"seat":1,"op":["on","Drawing","type",["ins",1,["on","Circle","self",["set",["inc",["int",3]]]]]]}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}

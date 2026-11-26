@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xmi:XMI xmi:version="2.0" xmlns:ek="http://example.org/xm03/enumkey" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <ek:Holder xmi:id="arachne_656e756d6b65792f686f6c6465725b665d">
+    <byColor color="b_Lack" text="axa" xmi:id="arachne_656e756d6b65792f686f6c6465725b665d2f62795f636f6c6f725b665d2f424c61636b5b6d5d" xsi:type="ek:ColorLabel">
+    </byColor>
+    <byColor color="blue" text="x&lt;&lt;&gt;" xmi:id="arachne_656e756d6b65792f686f6c6465725b665d2f62795f636f6c6f725b665d2f426c75655b6d5d" xsi:type="ek:ColorLabel">
+    </byColor>
+    <byColor color="Green" text="ab" xmi:id="arachne_656e756d6b65792f686f6c6465725b665d2f62795f636f6c6f725b665d2f477265656e5b6d5d" xsi:type="ek:ColorLabel">
+    </byColor>
+    <byColor color="red" text="b&quot;" xmi:id="arachne_656e756d6b65792f686f6c6465725b665d2f62795f636f6c6f725b665d2f5265645b6d5d" xsi:type="ek:ColorLabel">
+    </byColor>
+  </ek:Holder>
+</xmi:XMI>

@@ -1,0 +1,206 @@
+{
+  "classes": {
+    "Circle": {
+      "features": [
+        {
+          "ecoreType": "EDouble",
+          "name": "radius",
+          "segment": "radius"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Shape",
+          "segment": "shape_super"
+        }
+      ],
+      "variant": "circle",
+      "xsiType": "shp:Circle"
+    },
+    "Drawing": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "title",
+          "segment": "title"
+        },
+        {
+          "ecoreType": "Color",
+          "name": "color",
+          "segment": "color"
+        },
+        {
+          "ecoreType": "EFloat",
+          "name": "scale",
+          "segment": "scale"
+        },
+        {
+          "name": "type",
+          "segment": "type_field"
+        },
+        {
+          "name": "ownedLayers",
+          "segment": "owned_layers"
+        },
+        {
+          "map": {
+            "entry": "Label",
+            "key": "key",
+            "value": "text",
+            "valuePath": null
+          },
+          "name": "labels",
+          "segment": "labels"
+        },
+        {
+          "map": {
+            "entry": "LayerSlot",
+            "key": "name",
+            "value": "layer",
+            "valuePath": "layer"
+          },
+          "name": "layersByName",
+          "segment": "layers_by_name"
+        }
+      ],
+      "referenceable": true,
+      "supers": [],
+      "variant": "drawing",
+      "xsiType": "shp:Drawing"
+    },
+    "Label": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "key",
+          "segment": "key"
+        },
+        {
+          "ecoreType": "EString",
+          "name": "text",
+          "segment": "text"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "label",
+      "xsiType": "shp:Label"
+    },
+    "Layer": {
+      "features": [
+        {
+          "ecoreType": "ELong",
+          "name": "depth",
+          "segment": "depth"
+        },
+        {
+          "name": "shapes",
+          "segment": "shapes"
+        }
+      ],
+      "referenceable": true,
+      "supers": [],
+      "variant": "layer",
+      "xsiType": "shp:Layer"
+    },
+    "LayerSlot": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "name",
+          "segment": "name"
+        },
+        {
+          "name": "layer",
+          "segment": "layer"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "layerslot",
+      "xsiType": "shp:LayerSlot"
+    },
+    "Note": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "body",
+          "segment": "body"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "note",
+      "xsiType": "shp:Note"
+    },
+    "Shape": {
+      "features": [
+        {
+          "ecoreType": "EInt",
+          "name": "self",
+          "segment": "self_field"
+        },
+        {
+          "name": "notes",
+          "segment": "notes"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "shape",
+      "variants": [
+        "Square",
+        "Circle",
+        "ShapeKind"
+      ],
+      "xsiType": "shp:Shape"
+    },
+    "ShapeKind": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "match",
+          "segment": "match_field"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Shape",
+          "segment": "shape_super"
+        }
+      ],
+      "variant": "shapekindmodel",
+      "xsiType": "shp:ShapeKind"
+    },
+    "Square": {
+      "features": [
+        {
+          "ecoreType": "EDouble",
+          "name": "side",
+          "segment": "side"
+        }
+      ],
+      "referenceable": false,
+      "supers": [
+        {
+          "class": "Shape",
+          "segment": "shape_super"
+        }
+      ],
+      "variant": "square",
+      "xsiType": "shp:Square"
+    }
+  },
+  "nsPrefix": "shp",
+  "nsURI": "http://example.org/xm01/shapes",
+  "package": "shapes",
+  "profileVersion": 1,
+  "roots": [
+    {
+      "class": "Drawing",
+      "segment": "drawing"
+    }
+  ]
+}

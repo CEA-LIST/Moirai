@@ -191,8 +191,12 @@ const KEPT: [(&str, &str, &str); 7] = [
 
 /// Folders whose descriptors another item pins by its own checksums, not listed here: XM.02's
 /// are what `arachne describe` wrote at Arachne f3f94bb for sources outside this repository,
-/// pinned by `moirai-interp/tests/fixtures/xm02/SHA256SUMS` and rewritten only by its `regen.sh`.
-const PINNED_ELSEWHERE: [&str; 1] = ["moirai-interp/tests/fixtures/xm02"];
+/// pinned by `moirai-interp/tests/fixtures/xm02/SHA256SUMS` and rewritten only by its `regen.sh`;
+/// XM.03's likewise, by `moirai-interp/tests/fixtures/xm03/SHA256SUMS` and its `regen.sh`.
+const PINNED_ELSEWHERE: [&str; 2] = [
+    "moirai-interp/tests/fixtures/xm02",
+    "moirai-interp/tests/fixtures/xm03",
+];
 
 /// The keys EC.05, EC.06 and EC.09 add to a descriptor: top level, per class, per feature
 /// (EC.09's literal and datatype annotations go with `enumLiterals` and `datatypes`).

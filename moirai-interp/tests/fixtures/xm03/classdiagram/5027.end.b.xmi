@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xmi:XMI xmi:version="2.0" xmlns:classdiagram="http://www.example.org/classdiagram" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <classdiagram:Class author="ann" invariants="k2" isAbstract="false" layer="a&amp;b" name="x&gt;&gt;&gt;&lt;&quot;&amp;" qualifiedName="z" stereotype="ann" tags="t2" visibility="Protected Public" xmi:id="arachne_636c6173736469616772616d2f636c6173735b665d">
+  </classdiagram:Class>
+  <classdiagram:Feature xmi:id="arachne_636c6173736469616772616d2f666561747572655b665d">
+  </classdiagram:Feature>
+  <classdiagram:Relation xmi:id="arachne_636c6173736469616772616d2f72656c6174696f6e5b665d">
+  </classdiagram:Relation>
+</xmi:XMI>

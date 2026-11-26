@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xmi:XMI xmi:version="2.0" xmlns:json="http://www.example.org/json" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <json:Object xmi:id="arachne_6a736f6e2f6a736f6e5b665d2f6f626a6563745b765d">
+    <entry key="&lt;&amp;&gt;" xmi:id="arachne_6a736f6e2f6a736f6e5b665d2f6f626a6563745b765d2f223c263e225b6d5d" xsi:type="json:Entry">
+      <value value="aaa" xmi:id="arachne_6a736f6e2f6a736f6e5b665d2f6f626a6563745b765d2f223c263e225b6d5d2f737472696e675b765d" xsi:type="json:String">
+      </value>
+    </entry>
+    <entry key="a b" xmi:id="arachne_6a736f6e2f6a736f6e5b665d2f6f626a6563745b765d2f22612062225b6d5d" xsi:type="json:Entry">
+      <value xmi:id="arachne_6a736f6e2f6a736f6e5b665d2f6f626a6563745b765d2f22612062225b6d5d2f61727261795b765d" xsi:type="json:Array">
+        <items value="true" xmi:id="arachne_6a736f6e2f6a736f6e5b665d2f6f626a6563745b765d2f22612062225b6d5d2f61727261795b765d2f28623a32295b6c5d2f626f6f6c65616e5b765d" xsi:type="json:Boolean">
+        </items>
+      </value>
+    </entry>
+    <entry key="k" xmi:id="arachne_6a736f6e2f6a736f6e5b665d2f6f626a6563745b765d2f226b225b6d5d" xsi:type="json:Entry">
+      <value value="true" xmi:id="arachne_6a736f6e2f6a736f6e5b665d2f6f626a6563745b765d2f226b225b6d5d2f626f6f6c65616e5b765d" xsi:type="json:Boolean">
+      </value>
+    </entry>
+    <entry key="z" xmi:id="arachne_6a736f6e2f6a736f6e5b665d2f6f626a6563745b765d2f227a225b6d5d" xsi:type="json:Entry">
+      <value value="true" xmi:id="arachne_6a736f6e2f6a736f6e5b665d2f6f626a6563745b765d2f227a225b6d5d2f626f6f6c65616e5b765d" xsi:type="json:Boolean">
+      </value>
+    </entry>
+  </json:Object>
+</xmi:XMI>

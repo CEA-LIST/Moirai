@@ -1,0 +1,43 @@
+{"seat":1,"op":["on","Drawing","scale",["set",["dec",["float",-0.25]]]]}
+{"seat":0,"op":["on","Drawing","scale",["set",["inc",["float",2.5]]]]}
+{"seat":1,"op":["on","Drawing","ownedLayers",["ins",0,["on","Layer","depth",["set",["inc",["int",8]]]]]]}
+{"seat":1,"op":["on","Drawing","scale",["set",["dec",["float",0.5]]]]}
+{"seat":0,"op":["on","Drawing","ownedLayers",["ins",0,["on","Layer","depth",["set",["inc",["int",5]]]]]]}
+{"seat":1,"op":["on","Drawing","scale",["set",["dec",["float",2.5]]]]}
+{"seat":1,"op":["on","Drawing","scale",["set",["inc",["float",0.5]]]]}
+{"seat":0,"op":["on","Drawing","type",["ins",0,["on","Circle","radius",["set",["inc",["float",1.25]]]]]]}
+{"seat":1,"op":["on","Drawing","color",["set",["write",["enum","Color","green"]]]]}
+{"seat":0,"op":["on","Drawing","type",["at",0,["on","Circle","self",["set",["inc",["int",4]]]]]]}
+{"seat":0,"op":["on","Drawing","ownedLayers",["ins",1,["on","Layer","depth",["set",["inc",["int",5]]]]]]}
+{"seat":0,"op":["on","Drawing","title",["set",["chr",0,"<"]]]}
+{"seat":1,"op":["on","Drawing","layersByName",["key",["text","top"],["on","Layer","depth",["set",["inc",["int",9]]]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Drawing","scale",["set",["inc",["float",0.5]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Drawing","ownedLayers",["ins",1,["on","Layer","depth",["set",["inc",["int",2]]]]]]}
+{"seat":1,"op":["on","Drawing","title",["set",["chr",1,"x"]]]}
+{"seat":0,"op":["on","Drawing","title",["set",["chr",1," "]]]}
+{"deliver":0}
+{"read":"mid"}
+{"seat":0,"op":["on","Drawing","scale",["set",["inc",["float",1.25]]]]}
+{"seat":1,"op":["on","Drawing","ownedLayers",["at",2,["on","Layer","shapes",["ins",0,["on","Circle","self",["set",["inc",["int",2]]]]]]]]}
+{"seat":0,"op":["on","Drawing","title",["set",["chr",0,"é"]]]}
+{"seat":1,"op":["on","Drawing","labels",["key",["text","é"],["chr",0," "]]]}
+{"seat":1,"op":["on","Drawing","title",["set",["chr",0,"x"]]]}
+{"seat":1,"op":["on","Drawing","labels",["key",["text","B"],["chr",0,"&"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Drawing","labels",["key",["text","z&"],["chr",0,"x"]]]}
+{"seat":1,"op":["on","Drawing","labels",["key",["text","é"],["chr",0," "]]]}
+{"seat":1,"op":["on","Drawing","layersByName",["key",["text","Base"],["on","Layer","depth",["set",["inc",["int",9]]]]]]}
+{"seat":1,"op":["on","Drawing","labels",["key",["text","é"],["chr",2,"&"]]]}
+{"seat":0,"op":["on","Drawing","scale",["set",["dec",["float",2.5]]]]}
+{"seat":1,"op":["on","Drawing","title",["set",["chr",1,">"]]]}
+{"seat":1,"op":["on","Drawing","labels",["key",["text","é"],["chr",1,"x"]]]}
+{"seat":1,"op":["on","Drawing","color",["set",["write",["enum","Color","red"]]]]}
+{"seat":1,"op":["on","Drawing","ownedLayers",["ins",3,["on","Layer","depth",["set",["inc",["int",9]]]]]]}
+{"seat":1,"op":["on","Drawing","scale",["set",["inc",["float",2.5]]]]}
+{"seat":0,"op":["on","Drawing","ownedLayers",["at",3,["on","Layer","shapes",["at",0,["on","Circle","notes",["ins",0,["on","Note","body",["set",["chr",0,"é"]]]]]]]]]}
+{"seat":0,"op":["on","Drawing","ownedLayers",["at",3,["on","Layer","depth",["set",["inc",["int",7]]]]]]}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}

@@ -1,0 +1,34 @@
+{"seat":0,"op":["on","Foo","myString",["set",["chr",0,"&"]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Foo","set",["add",["int",9]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Foo","bounds11",["inc",["int",1]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Foo","set",["remove",["int",9]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Foo","myString",["set",["chr",0," "]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Foo","myFloat",["set",["inc",["float",1.25]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Foo","myByte",["set",["dec",["int",1]]]]}
+{"deliver":0}
+{"read":"mid"}
+{"seat":0,"op":["on","Foo","myBoolean",["set",["enable"]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Foo","myShort",["set",["inc",["int",1]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Foo","myString",["set",["chr",2,">"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Foo","bounds1inf",["insert",0,["int",8]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Foo","myLong",["set",["inc",["int",-2]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Foo","bounds0inf",["insert",0,["int",-3]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Foo","bounds01",["set",["inc",["int",2]]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Foo","myChar",["set",["write",["char"," "]]]]}
+{"deliver":0}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}

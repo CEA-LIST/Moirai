@@ -1,0 +1,44 @@
+{"seat":0,"op":["on","String","value",["chr",0," "]]}
+{"deliver":1}
+{"seat":0,"op":["on","String","value",["chr",1,"x"]]}
+{"deliver":1}
+{"seat":0,"op":["on","String","value",["chr",0,"x"]]}
+{"deliver":1}
+{"seat":0,"op":["on","String","value",["delchr",2]]}
+{"deliver":1}
+{"seat":0,"op":["on","String","value",["chr",2," "]]}
+{"deliver":1}
+{"seat":0,"op":["on","String","value",["chr",3,"a"]]}
+{"deliver":1}
+{"seat":0,"op":["on","String","value",["chr",2,"x"]]}
+{"deliver":1}
+{"seat":1,"op":["on","String","value",["chr",5,"&"]]}
+{"deliver":0}
+{"seat":1,"op":["on","String","value",["chr",3,"<"]]}
+{"deliver":0}
+{"seat":1,"op":["on","String","value",["chr",5,"a"]]}
+{"deliver":0}
+{"read":"mid"}
+{"seat":0,"op":["on","String","value",["delchr",3]]}
+{"deliver":1}
+{"seat":1,"op":["on","String","value",["delchr",3]]}
+{"deliver":0}
+{"seat":1,"op":["on","String","value",["chr",6,">"]]}
+{"deliver":0}
+{"seat":1,"op":["on","String","value",["delchr",0]]}
+{"deliver":0}
+{"seat":0,"op":["on","String","value",["chr",5,"<"]]}
+{"deliver":1}
+{"seat":0,"op":["on","String","value",["chr",3,"b"]]}
+{"deliver":1}
+{"seat":1,"op":["on","String","value",["chr",1," "]]}
+{"deliver":0}
+{"seat":0,"op":["on","String","value",["delchr",2]]}
+{"deliver":1}
+{"seat":0,"op":["on","String","value",["chr",6,"x"]]}
+{"deliver":1}
+{"seat":1,"op":["on","String","value",["chr",2,"b"]]}
+{"deliver":0}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}

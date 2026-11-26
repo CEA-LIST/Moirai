@@ -1,0 +1,34 @@
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",0,"x"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",0,"\""]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",0," "]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",0,">"]]]}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",0,"x"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",0,"&"]]]}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",0,"é"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",0,"&"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",0,"a"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",1,">"]]]}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",0,"b"]]]}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",1,"<"]]]}
+{"deliver":0}
+{"read":"mid"}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",3,"\""]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",4,"a"]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",5,"<"]]]}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",1,"é"]]]}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",0,"&"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",1,"é"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",2,"&"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",2,"é"]]]}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",2," "]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",0,"b"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",0,"x"]]]}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",3,"\""]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",4,"\""]]]}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}

@@ -1,0 +1,66 @@
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",0,"a"]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",1,">"]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",0,"é"]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",2,"x"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",1,"a"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",1,"<"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",0,"x"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",0,"<"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",0,"&"]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",0,"\""]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",0,"a"]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",1,"b"]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",1," "]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",1,"\""]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",5," "]]]}
+{"deliver":0}
+{"read":"mid"}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",2,"b"]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",0," "]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",3,"x"]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",0,"é"]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",1,"&"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",3,"a"]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",1,"\""]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",4,"\""]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",2,"&"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",2," "]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",3,"\""]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",2,"\""]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",4,"b"]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",1,"\""]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",7,"b"]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",6," "]]]}
+{"deliver":1}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}
