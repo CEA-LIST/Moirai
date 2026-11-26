@@ -21,7 +21,7 @@ LIB=(moirai-netstack moirai-netstack-testkit moirai-netstack-transport moirai-ne
 # NW.31m's checks kept on M, its own and NW.31k's (nested); the others are about
 # their own change sets, lock, README or upstream-alone PR form (spec, section Gate).
 NW31M_KEEP=(oracle_unchanged wire_v1_unchanged_port_additive ask_back_oracle_tests existing_tests_green_by_name e2e_one_sided_pause_generated_nodes fmt)
-NW31K_KEEP=(in_process_transfer log_serde_round_trip composite_transfer snapshot_refusals nw31j_http_tests nw31j_crdt_tests nw31j_start_tests nw31j_node_builds nw31j_e2e_three_generated_nodes_router_pause_resume nw31j_generated_crate_is_arachne_output nw31j_fmt e2e_late_awset_node_joins_by_state_transfer)
+NW31K_KEEP=(in_process_transfer log_serde_round_trip composite_transfer snapshot_refusals nw31j_http_tests nw31j_crdt_tests nw31j_start_tests nw31j_node_builds nw31j_e2e_three_generated_nodes_router_pause_resume nw31j_generated_crate_is_arachne_output nw31j_fmt e2e_late_awset_node_joins_by_state_transfer fmt)
 cargo_() { flock "$LOCKS/cargo.lock" nice -n 10 cargo "$@"; }
 cargo_nodes() { flock "$LOCKS/cargo.lock" flock "$LOCKS/nodes.lock" nice -n 10 cargo "$@"; }
 fail=0; skipped=0
