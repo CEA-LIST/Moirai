@@ -20,9 +20,11 @@
 //! `reference` (an `eOpposite`, carried as a string) is skipped; nothing here
 //! writes it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use moirai_semantics::{ClassSemantics, KeyKind, LeafRule, MergeRule, MetamodelSemantics, Shape};
+use moirai_semantics::{
+    ClassSemantics, FeatureSlot, KeyKind, LeafRule, MergeRule, MetamodelSemantics, Shape,
+};
 use quick_xml::{
     Writer as XmlWriter,
     events::{BytesDecl, BytesEnd, BytesStart, Event},
@@ -32,7 +34,7 @@ use serde_json::{Map, Value};
 
 use crate::eval::{CONFLICT, ECLASS, ID, read_identified};
 use crate::log::ModelLog;
-use crate::node::{LeafSite, Shaped, Site, Target, shaped};
+use crate::node::{LeafSite, Node, ObjectNode, Shaped, Site, Target, shaped};
 
 /// The XMI facts `arachne describe --xmi-profile` wrote for one metamodel.
 ///
@@ -99,10 +101,17 @@ pub fn read_xmi(log: &ModelLog, profile: &XmiProfile) -> Result<String, String> 
     let descriptor: Value = serde_json::from_str(descriptor)
         .map_err(|why| format!("the model's descriptor is not JSON: {why}"))?;
     let document = read_identified(sem, log.root());
+    let identities = identities(&document);
+    if let Some((feature, identity)) = dangling_link(sem, log.root(), &identities) {
+        return Err(format!(
+            "`{feature}` links to `{identity}`, an object outside the model"
+        ));
+    }
     let mut xmi = Xmi {
         profile,
         sem,
         bounds: lower_bounds(&descriptor),
+        identities,
         writer: Writer::new(&profile.ns_prefix, &profile.ns_uri),
         next: 0,
     };
@@ -141,6 +150,7 @@ struct Xmi<'a> {
     profile: &'a XmiProfile,
     sem: &'a MetamodelSemantics,
     bounds: HashMap<String, i64>,
+    identities: HashSet<String>,
     writer: Writer,
     next: u64,
 }
@@ -212,7 +222,7 @@ impl Xmi<'_> {
         let id = fields
             .and_then(|fields| fields.get(ID))
             .and_then(Value::as_str)
-            .map(hex)
+            .map(|identity| format!("arachne_{}", hex(identity)))
             .unwrap_or_else(|| self.id());
         let mut attrs = Attributes::default();
         attrs.push_value("xmi:id", id);
@@ -328,7 +338,9 @@ impl Xmi<'_> {
             };
             let mut targets = Vec::new();
             match value {
-                Value::String(identity) => targets.push(format!("#{}", hex(identity))),
+                Value::String(identity) => {
+                    targets.push(self.reference(class_name, &feature.name, identity)?)
+                }
                 Value::Array(items) => {
                     for item in items {
                         let identity = item.as_str().ok_or_else(|| {
@@ -337,7 +349,7 @@ impl Xmi<'_> {
                                 feature.name
                             )
                         })?;
-                        targets.push(format!("#{}", hex(identity)));
+                        targets.push(self.reference(class_name, &feature.name, identity)?);
                     }
                 }
                 Value::Null => {}
@@ -351,6 +363,17 @@ impl Xmi<'_> {
             attrs.push_values(&*feature.name, targets, false);
         }
         Ok(())
+    }
+
+    /// A reference target's `#` token, or a refusal naming the feature and the
+    /// identity when no element of the document carries it (F2).
+    fn reference(&self, class_name: &str, feature: &str, identity: &str) -> Result<String, String> {
+        if !self.identities.contains(identity) {
+            return Err(format!(
+                "`{class_name}.{feature}` links to `{identity}`, an object outside the model"
+            ));
+        }
+        Ok(format!("#arachne_{}", hex(identity)))
     }
 
     fn children(&mut self, class_name: &str, fields: Option<&Value>) -> Result<(), String> {
@@ -465,7 +488,7 @@ impl Xmi<'_> {
             .and_then(Value::as_object)
             .unwrap_or(&empty);
         let mut entries: Vec<(&String, &Value)> = entries.iter().collect();
-        entries.sort_by_key(|(left, _)| key_order(key, left));
+        entries.sort_by_key(|(left, _)| self.key_order(key, left));
         for (entry_key, value) in entries {
             let mut attrs = Attributes::default();
             attrs.push_value("xmi:id", self.id());
@@ -664,7 +687,30 @@ impl Xmi<'_> {
 
     fn id(&mut self) -> String {
         self.next += 1;
-        format!("id{}", self.next)
+        format!("arachne_{}", hex(&format!("id{}", self.next)))
+    }
+
+    /// `format!("{:?}", key)` as the generated map sorts its children, from the
+    /// key string the read-out carries. An enum key is sorted by its generated
+    /// variant's Debug name, not by the literal.
+    fn key_order(&self, key: KeyKind, value: &str) -> String {
+        match key {
+            KeyKind::Str => format!("{value:?}"),
+            KeyKind::Char => format!("{:?}", value.chars().next().unwrap_or('\0')),
+            KeyKind::Enum { class } => self
+                .sem
+                .enums
+                .get(class.index())
+                .and_then(|entry| {
+                    entry
+                        .literals
+                        .iter()
+                        .find(|literal| &***literal == value)
+                        .map(|literal| upper_camel(literal))
+                })
+                .unwrap_or_else(|| value.to_string()),
+            KeyKind::Bool | KeyKind::Num { .. } => value.to_string(),
+        }
     }
 
     fn descends(&self, class: &str, ancestor: &str) -> bool {
@@ -726,11 +772,86 @@ fn members(document: &Value) -> Vec<&Value> {
     }
 }
 
-/// A store identity as hex bytes, the spelling this writer puts after `#`.
-/// Not an XML NCName (every printable ASCII byte's hex starts with a digit),
-/// unlike Arachne's `arachne_`-prefixed path ids; comparison renumbers ids.
+/// A store identity as hex bytes, the spelling this writer puts after
+/// `arachne_` or `#`.
 fn hex(value: &str) -> String {
     value.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Every `__id` in an identified document, at any depth and inside conflicts.
+fn identities(document: &Value) -> HashSet<String> {
+    fn walk(value: &Value, out: &mut HashSet<String>) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(id) = fields.get(ID).and_then(Value::as_str) {
+                    out.insert(id.to_string());
+                }
+                for child in fields.values() {
+                    walk(child, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    walk(document, &mut out);
+    out
+}
+
+/// A link any present object holds whose target no element of the document
+/// has (F2): the feature's `class.feature` name and the identity as linked.
+fn dangling_link(
+    sem: &MetamodelSemantics,
+    node: &Node,
+    identities: &HashSet<String>,
+) -> Option<(String, String)> {
+    match node {
+        Node::Slot(slot) => slot
+            .objects()
+            .into_iter()
+            .find_map(|object| object_dangling(sem, object, identities)),
+        Node::Seq(seq) => seq
+            .children()
+            .values()
+            .find_map(|child| dangling_link(sem, child, identities)),
+        Node::Opt(opt) => opt
+            .child()
+            .and_then(|child| dangling_link(sem, child, identities)),
+        Node::Map(map) => map
+            .children()
+            .values()
+            .find_map(|child| dangling_link(sem, child, identities)),
+        _ => None,
+    }
+}
+
+fn object_dangling(
+    sem: &MetamodelSemantics,
+    object: &ObjectNode,
+    identities: &HashSet<String>,
+) -> Option<(String, String)> {
+    let class = sem.classes.get(object.class().index())?;
+    if object.is_present() {
+        for (slot, (name, _, _)) in class.visible.iter().enumerate() {
+            let Some(Node::Refs(refs)) = object.fields().get(&FeatureSlot(slot as u16)) else {
+                continue;
+            };
+            for target in refs.targets() {
+                if !identities.contains(target) {
+                    return Some((format!("{}.{}", class.name, name), target.to_string()));
+                }
+            }
+        }
+    }
+    object
+        .fields()
+        .values()
+        .find_map(|child| dangling_link(sem, child, identities))
 }
 
 fn text(value: &Value) -> String {
@@ -756,13 +877,38 @@ fn default_scalar(leaf: LeafRule) -> &'static str {
     }
 }
 
-/// `format!("{:?}", key)` as the generated map sorts its children, from the
-/// key string the read-out carries.
-fn key_order(key: KeyKind, value: &str) -> String {
-    match key {
-        KeyKind::Str => format!("{value:?}"),
-        KeyKind::Char => format!("{:?}", value.chars().next().unwrap_or('\0')),
-        KeyKind::Bool | KeyKind::Num { .. } | KeyKind::Enum { .. } => value.to_string(),
+/// Arachne f3f94bb's `type_ident` on an enum literal (`heck`'s upper camel
+/// case), the generated variant whose `Debug` names the key.
+/// shortcut: no keyword or collision suffix beyond the literal, upgrade if a
+/// key literal is a Rust keyword or needs `heck`'s full word splitting.
+fn upper_camel(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::new();
+    let mut start = true;
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            start = true;
+            continue;
+        }
+        if start {
+            out.extend(c.to_uppercase());
+            start = false;
+        } else if c.is_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|next| next.is_lowercase());
+            if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower) {
+                out.extend(c.to_uppercase());
+            } else {
+                out.extend(c.to_lowercase());
+            }
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    if out.is_empty() {
+        "Unnamed".to_string()
+    } else {
+        out
     }
 }
 
