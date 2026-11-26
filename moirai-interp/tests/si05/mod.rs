@@ -42,7 +42,7 @@ use moirai_interp::testing::{class_slot, feature_slot, install, table};
 use moirai_interp::{InstanceOp, ModelLog, ModelOp};
 use moirai_protocol::broadcast::message::EventMessage;
 use moirai_protocol::broadcast::tcsb::Tcsb;
-use moirai_protocol::crdt::query::Read;
+use moirai_protocol::data_type::query::Read;
 use moirai_protocol::replica::{IsReplica, Replica};
 use moirai_semantics::{ClassSlot, FeatureSlot, MetamodelSemantics};
 use serde_json::{Value, json};

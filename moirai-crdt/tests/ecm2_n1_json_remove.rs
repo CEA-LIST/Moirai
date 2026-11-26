@@ -37,7 +37,7 @@ use moirai_crdt::{
 };
 use moirai_protocol::{
     broadcast::{message::EventMessage, tcsb::Tcsb},
-    crdt::query::Read,
+    data_type::query::Read,
     replica::{IsReplica, Replica},
 };
 use serde_json::{Value, json};

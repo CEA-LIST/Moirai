@@ -19,7 +19,7 @@ use std::sync::{Arc, LazyLock};
 use moirai_interp::leaf::{LeafOp, Scalar};
 use moirai_interp::testing::{JSON_DESCRIPTOR, class_slot, feature_slot, install, table};
 use moirai_interp::{InstanceOp, ModelLog};
-use moirai_protocol::{crdt::query::Read, replica::IsReplica};
+use moirai_protocol::{data_type::query::Read, replica::IsReplica};
 use moirai_semantics::MetamodelSemantics;
 use serde_json::{Value, json};
 

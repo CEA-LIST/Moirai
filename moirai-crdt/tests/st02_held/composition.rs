@@ -146,7 +146,7 @@ macro_rules! composition {
             use moirai_crdt::utils::bootstrap::triplet_log;
             use moirai_macros::{record, union};
             use moirai_protocol::broadcast::tcsb::Tcsb;
-            use moirai_protocol::crdt::query::Read;
+            use moirai_protocol::data_type::query::Read;
             use moirai_protocol::replica::{IsReplica, Replica};
             use moirai_protocol::state::po_log::VecLog;
             use serde_json::{Map, Value, json};

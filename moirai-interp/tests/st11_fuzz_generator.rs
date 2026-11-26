@@ -72,7 +72,7 @@ use moirai_interp::testing::{
 use moirai_interp::{InstanceOp, MapOp, ModelLog, ModelOp, Node};
 use moirai_protocol::{
     broadcast::{message::EventMessage, tcsb::Tcsb},
-    crdt::query::Read,
+    data_type::query::Read,
     replica::{IsReplica, Replica},
     state::log::IsLog,
 };

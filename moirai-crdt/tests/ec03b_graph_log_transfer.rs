@@ -20,7 +20,7 @@ use moirai_crdt::utils::bootstrap::triplet_log;
 use moirai_protocol::{
     broadcast::tcsb::{StateSnapshot, Tcsb},
     clock::causal_frontier::CausalFrontier,
-    crdt::query::Read,
+    data_type::query::Read,
     replica::{IsReplica, Replica},
     state::{log::IsLog, po_log::GraphLog, unstable_state::IsUnstableCausal},
 };

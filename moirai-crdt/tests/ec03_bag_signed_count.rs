@@ -16,9 +16,9 @@ use moirai_crdt::{
     utils::bootstrap::twins_log,
 };
 use moirai_protocol::{
-    crdt::{eval::EvalNested, query::Read},
+    data_type::query::Read,
     replica::IsReplica,
-    state::log::IsLog,
+    state::log::{EvalNested, IsLog},
 };
 use rustc_hash::FxHashMap;
 

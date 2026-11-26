@@ -27,7 +27,7 @@ use moirai_interp::eval::{read, read_identified};
 use moirai_interp::leaf::LeafOp;
 use moirai_interp::testing::{Harness, table, twins};
 use moirai_protocol::broadcast::tcsb::Tcsb;
-use moirai_protocol::crdt::query::Read;
+use moirai_protocol::data_type::query::Read;
 use moirai_protocol::replica::{IsReplica, Replica};
 use moirai_semantics::{FeatureSlot, MetamodelSemantics};
 use serde_json::Value;

@@ -55,7 +55,7 @@ use moirai_interp::testing::{JSON_DESCRIPTOR, class_slot, feature_slot, install,
 use moirai_interp::{InstanceOp, ModelLog, ModelOp};
 use moirai_protocol::{
     broadcast::{message::EventMessage, tcsb::Tcsb},
-    crdt::query::Read,
+    data_type::query::Read,
     replica::{IsReplica, Replica},
 };
 use moirai_semantics::MetamodelSemantics;

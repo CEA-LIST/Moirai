@@ -18,7 +18,7 @@ use moirai_crdt::list::{eg_walker::List, update::ListUpdate};
 use moirai_crdt::option::{OptionLog, update::OptionUpdate as Optional};
 use moirai_crdt::utils::bootstrap::twins_log;
 use moirai_macros::record;
-use moirai_protocol::crdt::query::Read;
+use moirai_protocol::data_type::query::Read;
 use moirai_protocol::replica::IsReplica;
 use moirai_protocol::state::po_log::{GraphLog, VecLog};
 

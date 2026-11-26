@@ -48,7 +48,7 @@ use moirai_interp::testing::{
 use moirai_interp::{InstanceOp, MapOp, ModelLog, ModelOp, OptOp, SeqOp};
 use moirai_protocol::{
     broadcast::tcsb::Tcsb,
-    crdt::query::Read,
+    data_type::query::Read,
     replica::{IsReplica, Replica},
 };
 use moirai_semantics::MetamodelSemantics;

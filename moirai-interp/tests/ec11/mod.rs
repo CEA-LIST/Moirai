@@ -29,7 +29,7 @@ use moirai_interp::leaf::{LeafOp, Scalar};
 use moirai_interp::testing::{class_slot, feature_slot, install};
 use moirai_interp::{InstanceOp, ModelLog, ModelOp};
 use moirai_protocol::broadcast::{message::EventMessage, tcsb::Tcsb};
-use moirai_protocol::crdt::query::Read;
+use moirai_protocol::data_type::query::Read;
 use moirai_protocol::replica::{IsReplica, Replica};
 use moirai_semantics::{MetamodelSemantics, from_descriptor};
 use serde_json::Value;

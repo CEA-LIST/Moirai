@@ -23,9 +23,12 @@ use moirai_crdt::{
 use moirai_macros::record;
 use moirai_protocol::{
     broadcast::{message::EventMessage, tcsb::Tcsb},
-    crdt::{eval::EvalNested, query::Read},
+    data_type::query::Read,
     replica::{IsReplica, Replica},
-    state::{log::IsLog, po_log::VecLog},
+    state::{
+        log::{EvalNested, IsLog},
+        po_log::VecLog,
+    },
 };
 
 record!(Duet {

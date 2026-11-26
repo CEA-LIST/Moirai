@@ -18,7 +18,7 @@ use moirai_crdt::option::{OptionLog, update::OptionUpdate};
 use moirai_macros::record;
 use moirai_protocol::{
     broadcast::tcsb::Tcsb,
-    crdt::query::Read,
+    data_type::query::Read,
     replica::{IsReplica, Replica},
 };
 
