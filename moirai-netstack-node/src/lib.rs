@@ -449,7 +449,13 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                     self.request_delta(log_id, &from);
                 }
             }
-            TransportMessage::Hello { id, .. } => self.request_sync(&id),
+            TransportMessage::Hello { id, .. } => {
+                eprintln!("[{}] Peer connected: {id}", self.replica_id);
+                self.request_sync(&id);
+            }
+            TransportMessage::Goodbye { id } => {
+                eprintln!("[{}] Peer disconnected: {id}", self.replica_id);
+            }
             _ => {}
         }
     }
