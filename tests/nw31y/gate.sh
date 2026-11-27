@@ -82,7 +82,7 @@ fi
 tree=$(flock "$LOCKS/cargo.lock" cargo tree --locked --workspace --target all -e features -i serde_json 2>&1) || { echo "SETUP: cargo tree failed: $(echo "$tree" | head -n 3)"; exit 2; }
 echo "$tree" > "$OUT/serde_json-features.txt"
 if grep -q 'serde_json feature "preserve_order"' <<<"$tree"; then
-  bad no_preserve_order "enabled by: $(grep -A3 'feature "preserve_order"' <<<"$tree" | grep -oE 'moirai-[a-z-]+ v[0-9][0-9.]*' | sort -u | tr '\n' ' ')"
+  bad no_preserve_order "enabled by: $(grep -A1 'feature "preserve_order"$' <<<"$tree" | grep -oE 'moirai-[a-z-]+ v[0-9][0-9.]*' | sort -u | tr '\n' ' ')"
 else echo "PASS no_preserve_order"; fi
 
 # 2
