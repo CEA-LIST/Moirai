@@ -76,6 +76,12 @@ fn rows(s: &mut Value) -> &mut Vec<Value> {
     s["rows"].as_array_mut().expect("set-up: rows")
 }
 
+/// Insert the outsider at the head of a member list and change nothing else,
+/// so every later member moves up one place under the same entries and index.
+fn outsider_inserted(v: &mut Value) {
+    members(v).insert(0, json!(OUTSIDER));
+}
+
 fn outbox0(s: &mut Value) -> &mut Value {
     assert!(
         !s["outbox"].as_array().expect("set-up: outbox").is_empty(),
@@ -110,6 +116,38 @@ pub const CASES: &[Case] = &[
         name: "m5_log_event_id_outsider",
         cause: Some(OUTSIDER),
         alter: |_, l| outsider_origin(event_id(l)),
+    },
+    // P (round 2): a member outside the table in a part that the S checks
+    // also read; the refusal must still name the member (spec precedence).
+    Case {
+        name: "p1_row_appended_outsider_origin",
+        cause: Some(OUTSIDER),
+        alter: |s, _| {
+            let mut r = rows(s)[0].clone();
+            outsider_entry(&mut r, 0);
+            r["origin_idx"] = json!(members(&mut r).len() - 1);
+            rows(s).push(r);
+        },
+    },
+    Case {
+        name: "p2_row_member_inserted",
+        cause: Some(OUTSIDER),
+        alter: |s, _| outsider_inserted(&mut rows(s)[1]),
+    },
+    Case {
+        name: "p3_outbox_version_member_inserted",
+        cause: Some(OUTSIDER),
+        alter: |s, _| {
+            // An event whose version origin is not first, so the shift lands
+            // on a member of the table other than the id's origin.
+            let e = s["outbox"]
+                .as_array_mut()
+                .expect("set-up: outbox")
+                .iter_mut()
+                .find(|e| e["version"]["origin_idx"].as_u64().is_some_and(|o| o > 0))
+                .expect("set-up: no outbox event with a version origin past the first");
+            outsider_inserted(&mut e["version"]);
+        },
     },
     // S: rows that do not match the member count or origins; an outbox event
     // whose version origin is not its id's.
