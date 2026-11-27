@@ -33,11 +33,7 @@ impl Ord for ItemKey {
             (Self::Stable(left), Self::Stable(right)) => left.cmp(right),
             (Self::Stable(_), Self::Event(_)) => Ordering::Less,
             (Self::Event(_), Self::Stable(_)) => Ordering::Greater,
-            (Self::Event(left), Self::Event(right)) => left
-                .origin_id()
-                .cmp(right.origin_id())
-                .then_with(|| left.seq().cmp(&right.seq()))
-                .then_with(|| left.disambiguator().cmp(&right.disambiguator())),
+            (Self::Event(left), Self::Event(right)) => left.cmp_identity(right),
         }
     }
 }

@@ -13,16 +13,19 @@
 //
 /////////////////////////////////////////////////////////////////////////////
 
-use std::{convert::Infallible, fmt::Debug, hash::Hash, marker::PhantomData};
-
 #[cfg(feature = "test_utils")]
 use deepsize::DeepSizeOf;
+#[cfg(feature = "fuzz")]
+use moirai_fuzz::generator::op_generator::OpGenerator;
+#[cfg(feature = "fuzz")]
+use moirai_fuzz::generator::value_generator::ValueGenerator;
+use moirai_protocol::data_type::reconciliation::Reconciliation;
 use moirai_protocol::{
     clock::causal_frontier::CausalFrontier,
     data_type::{
-        policy::{LwwPolicy, Policy},
+        policy::LwwPolicy,
         query::{Contains, QueryOperation, Read},
-        reconciliation::{Reconciled, Reconciliation},
+        reconciliation::Reconciled,
         replicated::{
             CausalCompaction, CausalReset, CausalStabilize, Eval, Precondition, ReplicatedDataType,
         },
@@ -31,47 +34,26 @@ use moirai_protocol::{
     event::tagged_op::TaggedOp,
     state::unstable_state::IsUnstableCore,
 };
+use std::{convert::Infallible, fmt::Debug, hash::Hash, marker::PhantomData};
 
-use crate::{FxHashSet, set::update::SetUpdate};
-
-/// Reconciles a log by sorting borrowed events with `P`.
-///
-/// `P` must provide a deterministic order compatible with causality. For example,
-/// `Sorted<LwwPolicy>` orders by increasing timestamp, then replica ID.
-pub struct Sorted<P>(PhantomData<fn() -> P>);
-
-impl<O, U, P> Reconciliation<O, U> for Sorted<P>
-where
-    U: IsUnstableCore<O>,
-    P: Policy,
-{
-    fn linearize<'a>(log: &'a U) -> impl Iterator<Item = &'a TaggedOp<O>>
-    where
-        O: 'a,
-    {
-        let mut events: Vec<_> = log.iter().collect();
-        events.sort_unstable_by(|a, b| {
-            P::compare(a.tag(), b.tag())
-                // Derived events can share a timestamp. Break ties independently
-                // of delivery order and each replica's local index assignment.
-                .then_with(|| a.id().origin_id().cmp(b.id().origin_id()))
-                .then_with(|| a.id().seq().cmp(&b.id().seq()))
-                .then_with(|| a.id().disambiguator().cmp(&b.id().disambiguator()))
-        });
-        events.into_iter()
-    }
-}
+use crate::{FxHashSet, reconciled::reconciliation::Sorted, set::update::SetUpdate};
 
 /// An update-consistent set
 pub struct ReconciledSet<V>(PhantomData<V>);
 
-impl<V: Debug + Clone + Eq + Hash> ReplicatedDataType for ReconciledSet<V> {
+impl<V> ReplicatedDataType for ReconciledSet<V>
+where
+    V: Debug + Clone + Eq + Hash,
+{
     type Update = SetUpdate<V>;
     type Stable = SequentialSet<V>;
     type Rejection = Infallible;
 }
 
-impl<V: Debug + Clone + Eq + Hash, U> Precondition<U> for ReconciledSet<V> {
+impl<V, U> Precondition<U> for ReconciledSet<V>
+where
+    V: Debug + Clone + Eq + Hash,
+{
     fn is_enabled(_: &SequentialSet<V>, _: &U, _: &SetUpdate<V>) -> Result<(), Infallible> {
         Ok(())
     }
@@ -86,9 +68,10 @@ where
     const DISABLE_R_WHEN_NOT_R: bool = true;
 }
 
-impl<V: Debug + Clone + Eq + Hash, U> CausalStabilize<U> for ReconciledSet<V>
+impl<V, U> CausalStabilize<U> for ReconciledSet<V>
 where
     U: IsUnstableCore<SetUpdate<V>>,
+    V: Debug + Clone + Eq + Hash,
 {
     const DISABLE_STABILIZE: bool = false;
 
@@ -104,7 +87,7 @@ where
     }
 }
 
-impl<V: Debug + Clone + Eq + Hash, U> CausalReset<U> for ReconciledSet<V> {}
+impl<V, U> CausalReset<U> for ReconciledSet<V> where V: Debug + Clone + Eq + Hash {}
 
 impl<V, U, Q> Eval<U, Q> for ReconciledSet<V>
 where
@@ -186,9 +169,9 @@ where
 }
 
 #[cfg(feature = "fuzz")]
-impl<V, U> moirai_fuzz::generator::op_generator::OpGenerator<U> for ReconciledSet<V>
+impl<V, U> OpGenerator<U> for ReconciledSet<V>
 where
-    V: moirai_fuzz::generator::value_generator::ValueGenerator + Debug + Clone + Eq + Hash,
+    V: ValueGenerator + Debug + Clone + Eq + Hash,
     U: IsUnstableCore<SetUpdate<V>>,
 {
     type Config = V::Config;
@@ -219,7 +202,8 @@ mod tests {
 
     use crate::{
         FxHashSet,
-        set::{reconciled_set::ReconciledSet, update::SetUpdate},
+        reconciled::set::ReconciledSet,
+        set::update::SetUpdate,
         utils::{bootstrap::twins_log, set_from_slice},
     };
 
@@ -260,10 +244,7 @@ mod tests {
 
     #[test]
     fn reconciled_set_converges_after_repeated_lamport_stabilization() {
-        use crate::{
-            set::{reconciled_set::ReconciledSet, update::SetUpdate},
-            utils::bootstrap::twins_log,
-        };
+        use crate::{set::update::SetUpdate, utils::bootstrap::twins_log};
 
         let (mut a, mut b) = twins_log::<VecLog<ReconciledSet<u8>>>();
 
@@ -327,7 +308,7 @@ mod tests {
         };
         use moirai_protocol::{data_type::query::Read, state::po_log::VecLog};
 
-        use crate::{FxHashSet, set::reconciled_set::ReconciledSet};
+        use crate::FxHashSet;
 
         type Log = VecLog<ReconciledSet<u8>>;
 

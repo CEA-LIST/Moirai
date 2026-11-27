@@ -14,6 +14,7 @@
 /////////////////////////////////////////////////////////////////////////////
 
 use std::{
+    cmp::Ordering,
     fmt::{Display, Formatter, Result},
     hash::{Hash, Hasher},
 };
@@ -74,6 +75,14 @@ impl EventId {
 
     pub const fn disambiguator(&self) -> Option<u32> {
         self.disambiguator
+    }
+
+    /// Compare event identities by resolved replica ID, sequence, and disambiguator.
+    pub fn cmp_identity(&self, other: &Self) -> Ordering {
+        self.origin_id()
+            .cmp(other.origin_id())
+            .then_with(|| self.seq.cmp(&other.seq))
+            .then_with(|| self.disambiguator.cmp(&other.disambiguator))
     }
 
     pub const fn with_disambiguator(mut self, disambiguator: u32) -> Self {
