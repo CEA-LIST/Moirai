@@ -9,14 +9,14 @@ use moirai_netstack::{
 use moirai_network::query::QueryableLog;
 use moirai_protocol::broadcast::{
     batch::Batch,
-    internalizer::Resolver,
+    internalizer::{Resolver, lock_interner},
     message::{BatchMessage, EventMessage, SinceMessage},
     since::Since,
     tcsb::{StateSnapshot, Tcsb},
 };
 use moirai_protocol::event::Event;
-use moirai_protocol::replica::{IsReplica, Replica, ReplicaId};
-use serde::{Deserialize, Serialize};
+use moirai_protocol::replica::{IsReplica, Replica, ReplicaId, with_network_id_validation};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 type Model = Replica<ModelLog, Tcsb<ModelOp>>;
@@ -43,6 +43,13 @@ enum Payload {
 
 fn to_json(value: impl Serialize) -> Value {
     serde_json::to_value(value).expect("a message of serializable parts serializes")
+}
+
+/// A remote body decoded as model_node's transports decode a frame: replica
+/// ids under the network grammar (MD.03), on the library's grown-stack decode.
+fn decode_remote<T: DeserializeOwned>(body: &Value) -> Result<T, serde_json::Error> {
+    let raw = serde_json::to_vec(body)?;
+    with_network_id_validation(|| decode_json(&raw))
 }
 
 /// Opens model logs, each starting from `state`.
@@ -77,7 +84,8 @@ pub fn factory() -> Factory {
     }
 }
 
-/// Logs with `install`'s table in force and nothing delivered.
+/// Logs with `install`'s table in force and nothing delivered: for the
+/// port-level contract, which opens a replica with no Install frame to take.
 pub fn installed(install: ModelOp) -> Factory {
     let mut installer: Model = Replica::bootstrap(ReplicaId::from("installer"), &["installer"]);
     installer
@@ -106,7 +114,7 @@ impl InterpReplica {
     /// A body of this log, or why not.
     fn read(&self, body: Opaque) -> Result<Message, String> {
         let message: Message =
-            serde_json::from_value(body).map_err(|e| format!("a malformed payload: {e}"))?;
+            decode_remote(&body).map_err(|e| format!("a malformed payload: {e}"))?;
         if message.log_id != self.log {
             return Err(format!(
                 "a payload of log {} refused on log {}",
@@ -197,10 +205,7 @@ impl ReplicaPort for InterpReplica {
     /// Admits `requester` before the snapshot, as model_node does, so the
     /// snapshot's member table and every later message name the joiner.
     fn snapshot_for(&mut self, requester: &str) -> Option<Result<Opaque, String>> {
-        self.replica
-            .tcsb()
-            .interner()
-            .intern(&ReplicaId::from(requester));
+        lock_interner(self.replica.tcsb().shared_interner()).intern(&ReplicaId::from(requester));
         Some(
             serde_json::to_value(self.replica.snapshot())
                 .map_err(|e| format!("the snapshot does not serialize: {e}")),
@@ -216,22 +221,28 @@ impl ReplicaPort for InterpReplica {
     }
 
     /// An `ops_since` answer is a batch already; a `submit_batch`'s events
-    /// become one, with the last one's version and resolver.
+    /// become one, with the last one's version and resolver. With no event to
+    /// take (none given, or none decodes) it is an empty batch at this
+    /// replica's version.
     fn batch_body(&self, _log_id: &LogId, payloads: &[Opaque]) -> Opaque {
         if let [answer] = payloads {
             return answer.clone();
         }
+        let since = self.replica.since();
+        let mut last = (since.since().version().clone(), since.resolver().clone());
         let mut events = Vec::with_capacity(payloads.len());
-        let mut last = None;
         for payload in payloads {
-            let message: Message =
-                serde_json::from_value(payload.clone()).expect("this replica's own event decodes");
-            if let Payload::Event(event) = message.payload {
-                last = Some((event.version().clone(), message.resolver));
+            if let Ok(Message {
+                payload: Payload::Event(event),
+                resolver,
+                ..
+            }) = serde_json::from_value(payload.clone())
+            {
+                last = (event.version().clone(), resolver);
                 events.push(event);
             }
         }
-        let (version, resolver) = last.expect("a batch of this replica's events");
+        let (version, resolver) = last;
         self.message(Payload::Batch(Batch::new(events, version)), &resolver)
     }
 
@@ -267,7 +278,7 @@ impl ReplicaPort for InterpReplica {
         snapshot: Opaque,
         log: LogPayload,
     ) -> Result<(), String> {
-        let snapshot: StateSnapshot<ModelOp> = serde_json::from_value(snapshot)
+        let snapshot: StateSnapshot<ModelOp> = decode_remote(&snapshot)
             .map_err(|e| format!("a malformed snapshot from {from}: {e}"))?;
         // Every member list must be the snapshot's, or adopting panics.
         snapshot.validate_members().map_err(|member| {
@@ -277,11 +288,10 @@ impl ReplicaPort for InterpReplica {
         let value = log
             .decode_within(MAX_STATE_TRANSFER_LOG_BYTES as u64)
             .ok_or_else(|| refused("does not decode".to_string()))?;
-        let raw = serde_json::to_vec(&value).expect("a JSON value serializes");
         // Event ids and versions in the log decode against the snapshot's members.
         let state: ModelLog = snapshot
             .resolver()
-            .with_members(|| decode_json(&raw))
+            .with_members(|| decode_remote(&value))
             .map_err(|e| refused(format!("does not decode: {e}")))?;
         self.replica.adopt(snapshot, state);
         Ok(())

@@ -9,9 +9,7 @@ description = "moirai-netstack's replica port over moirai-interp's model logs"
 
 [dependencies]
 moirai-netstack = { path = "../../moirai-netstack" }
-# test_utils: Tcsb::interner, to admit a state transfer's joiner as model_node
-# does; moirai-interp's default features turn it on already.
-moirai-protocol = { path = "../../moirai-protocol", features = ["serde", "test_utils"] }
+moirai-protocol = { path = "../../moirai-protocol", features = ["serde"] }
 # network: the reads are model_node's own (QueryableLog, moirai-network's trait).
 moirai-interp = { path = "../../moirai-interp", features = ["network"] }
 moirai-network = { path = "../../moirai-network" }
