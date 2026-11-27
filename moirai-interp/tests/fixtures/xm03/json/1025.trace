@@ -1,0 +1,38 @@
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"seat":0,"op":["on","Object","entry",["key",["text","k"],["on","Object","entry",["key",["text","a b"],["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]]]]]}
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"deliver":1}
+{"seat":0,"op":["on","Object","entry",["key",["text","k"],["on","Object","entry",["key",["text","name"],["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]]]]]}
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"seat":0,"op":["on","Object","entry",["key",["text","name"],["on","String","value",["chr",0,"<"]]]]}
+{"seat":1,"op":["on","Object","entry",["key",["text","<&>"],["on","Object","entry",["key",["text","k"],["on","String","value",["chr",0," "]]]]]]}
+{"seat":0,"op":["on","Object","entry",["key",["text","name"],["on","String","value",["chr",0,"a"]]]]}
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"seat":0,"op":["on","Object","entry",["key",["text","z"],["on","String","value",["chr",0,"a"]]]]}
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"deliver":1}
+{"deliver":0}
+{"read":"mid"}
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"seat":0,"op":["on","Object","entry",["key",["text","z"],["on","String","value",["chr",1,"b"]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Object","entry",["key",["text","z"],["on","String","value",["chr",1,"<"]]]]}
+{"seat":1,"op":["on","Object","entry",["key",["text","k"],["on","Object","entry",["key",["text","a b"],["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]]]]]}
+{"seat":0,"op":["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]}
+{"seat":0,"op":["on","Boolean","value",["enable"]]}
+{"seat":0,"op":["on","Boolean","value",["enable"]]}
+{"seat":0,"op":["on","Boolean","value",["enable"]]}
+{"seat":1,"op":["on","Object","entry",["key",["text","z"],["on","String","value",["chr",0,"\""]]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Object","entry",["key",["text","z"],["on","String","value",["chr",4,"b"]]]]}
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"seat":0,"op":["on","Boolean","value",["enable"]]}
+{"seat":1,"op":["on","Object","entry",["key",["text","<&>"],["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]]]}
+{"seat":1,"op":["on","Object","entry",["key",["text","a b"],["on","Boolean","value",["enable"]]]]}
+{"seat":1,"op":["on","Boolean","value",["enable"]]}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}

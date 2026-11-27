@@ -41,7 +41,7 @@
 use moirai_network::query::QueryableLog;
 use moirai_network::state_transfer::{TransferHeader, key_bytes_of};
 use moirai_protocol::broadcast::tcsb::Tcsb;
-use moirai_protocol::crdt::query::Read;
+use moirai_protocol::data_type::query::Read;
 use moirai_protocol::replica::{IsReplica, Replica};
 use moirai_semantics::{from_descriptor, metamodel_digest};
 use serde_json::Value;

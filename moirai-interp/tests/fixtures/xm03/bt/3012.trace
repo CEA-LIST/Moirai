@@ -1,0 +1,26 @@
+{"seat":0,"op":["on","Root","main",["on","BehaviorTree","ID",["chr",0,"x"]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Root","behaviortrees",["ins",0,["on","BehaviorTree","ID",["chr",0," "]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Root","main",["on","BehaviorTree","blackboard",["on","Blackboard","entries",["ins",0,["on","BlackboardEntry","key",["chr",0,"x"]]]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Root","behaviortrees",["at",0,["on","BehaviorTree","blackboard",["on","Blackboard","entries",["ins",0,["on","BlackboardEntry","key",["chr",0,"\""]]]]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Root","main",["on","BehaviorTree","blackboard",["on","Blackboard","entries",["ins",0,["on","BlackboardEntry","key",["chr",0,"b"]]]]]]}
+{"deliver":1}
+{"read":"mid"}
+{"seat":0,"op":["on","Root","main",["on","BehaviorTree","ID",["chr",1,"b"]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Root","behaviortrees",["ins",0,["on","BehaviorTree","ID",["chr",0,"a"]]]]}
+{"deliver":1}
+{"seat":1,"op":["on","Root","behaviortrees",["at",0,["on","BehaviorTree","child",["on","Sequence","ID",["chr",0,"<"]]]]]}
+{"deliver":0}
+{"seat":0,"op":["on","Root","main",["on","BehaviorTree","child",["on","Inverter","name",["set",["chr",0,"\""]]]]]}
+{"deliver":1}
+{"seat":0,"op":["on","Root","behaviortrees",["del",0]]}
+{"deliver":1}
+{"seat":0,"op":["on","Root","main",["on","BehaviorTree","child",["on","Inverter","name",["set",["chr",0,"é"]]]]]}
+{"deliver":1}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}

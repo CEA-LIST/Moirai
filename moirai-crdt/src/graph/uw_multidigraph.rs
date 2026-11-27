@@ -1,3 +1,18 @@
+/////////////////////////////////////////////////////////////////////////////
+//  Copyright (c) 2025, 2026 CEA LIST.
+//
+//  This program and the accompanying materials
+//  are made available under the terms of the Apache License, Version 2.0
+//  which accompanies this distribution, and is available at
+//  https://www.apache.org/licenses/LICENSE-2.0
+//
+//  SPDX-License-Identifier: Apache-2.0
+//
+//  Contributors:
+// Léo Olivier -  (CEA LIST) - Initial implementation
+//
+/////////////////////////////////////////////////////////////////////////////
+
 use std::{
     fmt::{Debug, Display},
     hash::Hash,
@@ -12,12 +27,12 @@ use moirai_fuzz::{
 };
 use moirai_protocol::{
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
-    crdt::{
-        eval::EvalNested,
-        query::{QueryOperation, Read},
-    },
+    data_type::query::{QueryOperation, Read},
     event::Event,
-    state::{effect_context::EffectContext, log::IsLog},
+    state::{
+        effect_context::EffectContext,
+        log::{EvalNested, IsLog},
+    },
 };
 use petgraph::graph::DiGraph;
 #[cfg(feature = "fuzz")]
@@ -29,6 +44,14 @@ type LabeledMultidigraph<V, E, Vl, El> = DiGraph<Content<V, Vl>, Content<(V, V, 
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "test_utils", derive(deepsize::DeepSizeOf))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(bound(
+        serialize = "V: serde::Serialize, E: serde::Serialize, Vl: serde::Serialize, El: serde::Serialize",
+        deserialize = "V: serde::Deserialize<'de>, E: serde::Deserialize<'de>, Vl: serde::Deserialize<'de>, El: serde::Deserialize<'de>"
+    ))
+)]
 pub struct UWGraphLog<V, E, Vl, El>
 where
     V: Clone + Debug + Eq + PartialEq + Hash,
@@ -36,7 +59,9 @@ where
     Vl: IsLog,
     El: IsLog,
 {
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_entries"))]
     vertices: FxHashMap<V, Vl>,
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_entries"))]
     arcs: FxHashMap<(V, V, E), El>,
 }
 
@@ -57,7 +82,9 @@ where
 impl<V, E, Vl, El> Display for LabelledGraphRejection<V, E, Vl, El>
 where
     Vl: IsLog,
+    Vl::Rejection: Display,
     El: IsLog,
+    El::Rejection: Display,
     V: Debug,
     E: Debug,
 {
@@ -147,6 +174,15 @@ where
         }
     }
 
+    fn adopted_from(&mut self, donor: &Version) {
+        for v in self.arcs.values_mut() {
+            v.adopted_from(donor);
+        }
+        for v in self.vertices.values_mut() {
+            v.adopted_from(donor);
+        }
+    }
+
     fn stabilize(&mut self, frontier: &CausalFrontier) {
         for v in self.arcs.values_mut() {
             v.stabilize(frontier);
@@ -174,14 +210,17 @@ where
     fn is_enabled(&self, op: &Self::Update) -> Result<(), LabelledGraphRejection<V, E, Vl, El>> {
         match op {
             LabelledMultidigraphUpdate::UpdateVertex { id, child } => {
-                if let Some(log) = self.vertices.get(id) {
-                    log.is_enabled(child)
-                        .map_err(|e| LabelledGraphRejection::VertexDisabled(e))
-                } else {
-                    Vl::default()
-                        .is_enabled(child)
-                        .map_err(|e| LabelledGraphRejection::VertexDisabled(e))
-                }
+                self.vertices.get(id).map_or_else(
+                    || {
+                        Vl::default()
+                            .is_enabled(child)
+                            .map_err(|e| LabelledGraphRejection::VertexDisabled(e))
+                    },
+                    |log| {
+                        log.is_enabled(child)
+                            .map_err(|e| LabelledGraphRejection::VertexDisabled(e))
+                    },
+                )
             }
             LabelledMultidigraphUpdate::RemoveVertex { id: v } => {
                 if let Some(child) = self.vertices.get(v)
@@ -438,7 +477,7 @@ mod tests {
     #[cfg(feature = "fuzz")]
     use moirai_fuzz::config::Predicate;
     use moirai_protocol::{
-        crdt::{policy::LwwPolicy, query::Read},
+        data_type::{policy::LwwPolicy, query::Read},
         replica::IsReplica,
         state::po_log::VecLog,
     };

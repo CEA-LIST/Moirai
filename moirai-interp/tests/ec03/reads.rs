@@ -15,7 +15,7 @@ use moirai_interp::eval::read_identified;
 use moirai_interp::{ModelLog, ModelOp};
 use moirai_protocol::{
     broadcast::tcsb::Tcsb,
-    crdt::query::Read,
+    data_type::query::Read,
     replica::{IsReplica, Replica},
 };
 use serde_json::{Value, json};

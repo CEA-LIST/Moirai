@@ -72,7 +72,7 @@ use moirai_network::generic::GenericNode;
 use moirai_network::HashMap;
 use moirai_protocol::broadcast::tcsb::Tcsb;
 use moirai_protocol::clock::{causal_frontier::CausalFrontier, version_vector::Version};
-use moirai_protocol::crdt::query::Read;
+use moirai_protocol::data_type::query::Read;
 use moirai_protocol::event::Event;
 use moirai_protocol::replica::{IsReplica, Replica};
 use moirai_protocol::state::effect_context::EffectContext;
@@ -115,10 +115,10 @@ impl IsLog for AWSetLog {
 }
 
 // Delegate query execution to inner VecLog
-impl<Q> moirai_protocol::crdt::eval::EvalNested<Q> for AWSetLog
+impl<Q> moirai_protocol::state::log::EvalNested<Q> for AWSetLog
 where
-    VecLog<AWSet<String>>: moirai_protocol::crdt::eval::EvalNested<Q>,
-    Q: moirai_protocol::crdt::query::QueryOperation,
+    VecLog<AWSet<String>>: moirai_protocol::state::log::EvalNested<Q>,
+    Q: moirai_protocol::data_type::query::QueryOperation,
 {
     fn execute_query(&self, q: &Q) -> Q::Response {
         self.0.execute_query(q)

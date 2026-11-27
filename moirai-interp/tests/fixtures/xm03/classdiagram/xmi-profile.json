@@ -1,0 +1,116 @@
+{
+  "classes": {
+    "Class": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "name",
+          "segment": "name"
+        },
+        {
+          "ecoreType": "EString",
+          "name": "qualifiedName",
+          "segment": "qualified_name"
+        },
+        {
+          "ecoreType": "EString",
+          "name": "author",
+          "segment": "author"
+        },
+        {
+          "ecoreType": "EString",
+          "name": "stereotype",
+          "segment": "stereotype"
+        },
+        {
+          "ecoreType": "EString",
+          "name": "layer",
+          "segment": "layer"
+        },
+        {
+          "ecoreType": "EBoolean",
+          "name": "isAbstract",
+          "segment": "is_abstract"
+        },
+        {
+          "ecoreType": "Visibility",
+          "name": "visibility",
+          "segment": "visibility"
+        },
+        {
+          "ecoreType": "EString",
+          "name": "tags",
+          "segment": "tags"
+        },
+        {
+          "ecoreType": "EString",
+          "name": "invariants",
+          "segment": "invariants"
+        }
+      ],
+      "referenceable": true,
+      "supers": [],
+      "variant": "class",
+      "xsiType": "classdiagram:Class"
+    },
+    "Feature": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "name",
+          "segment": "name"
+        },
+        {
+          "ecoreType": "PrimitiveType",
+          "name": "typ",
+          "segment": "typ"
+        },
+        {
+          "ecoreType": "Visibility",
+          "name": "visibility",
+          "segment": "visibility"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "feature",
+      "xsiType": "classdiagram:Feature"
+    },
+    "Relation": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "label",
+          "segment": "label"
+        },
+        {
+          "ecoreType": "RelationType",
+          "name": "typ",
+          "segment": "typ"
+        }
+      ],
+      "referenceable": true,
+      "supers": [],
+      "variant": "relation",
+      "xsiType": "classdiagram:Relation"
+    }
+  },
+  "nsPrefix": "classdiagram",
+  "nsURI": "http://www.example.org/classdiagram",
+  "package": "classdiagram",
+  "profileVersion": 1,
+  "roots": [
+    {
+      "class": "Class",
+      "segment": "class"
+    },
+    {
+      "class": "Feature",
+      "segment": "feature"
+    },
+    {
+      "class": "Relation",
+      "segment": "relation"
+    }
+  ]
+}

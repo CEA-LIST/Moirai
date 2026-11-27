@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xmi:XMI xmi:version="2.0" xmlns:test="http://www.example.org/test" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <test:Foo bag="0 1 1" bounds01="3" bounds0inf="2" bounds11="2" bounds1inf="-1 11" boundsninf="10" boundsnm="7" myByte="-1" myChar="a" myDouble="0.5" myFloat="4.25" myLong="25000000002" myShort="9" myString="&quot;éé" set="12 9" simpleList="true true true" uniqueList="74 104 85" xmi:id="arachne_746573742f666f6f5b665d">
+  </test:Foo>
+  <test:Bar xmi:id="arachne_746573742f6261725b665d">
+  </test:Bar>
+  <test:Baz xmi:id="arachne_746573742f62617a5b665d">
+  </test:Baz>
+</xmi:XMI>

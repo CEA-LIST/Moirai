@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xmi:XMI xmi:version="2.0" xmlns:behaviortree="http://www.example.org/behaviortree" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <behaviortree:Root xmi:id="arachne_6265686176696f72747265652f726f6f745b665d">
+    <main ID="" xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6d61696e5b665d" xsi:type="behaviortree:BehaviorTree">
+      <blackboard xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6d61696e5b665d2f626c61636b626f6172645b665d" xsi:type="behaviortree:Blackboard">
+      </blackboard>
+    </main>
+  </behaviortree:Root>
+</xmi:XMI>

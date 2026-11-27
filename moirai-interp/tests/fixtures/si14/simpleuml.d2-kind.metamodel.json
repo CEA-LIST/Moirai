@@ -377,6 +377,26 @@
       "attributes": [],
       "containments": [],
       "interface": false,
+      "operations": [
+        {
+          "lowerBound": 0,
+          "name": "getCustomProperty",
+          "ordered": true,
+          "parameters": [
+            {
+              "lowerBound": 0,
+              "name": "name",
+              "ordered": true,
+              "type": "ecore::EString",
+              "unique": true,
+              "upperBound": 1
+            }
+          ],
+          "type": "ecore::EString",
+          "unique": true,
+          "upperBound": 1
+        }
+      ],
       "references": [],
       "superTypeOrder": [
         "Package"

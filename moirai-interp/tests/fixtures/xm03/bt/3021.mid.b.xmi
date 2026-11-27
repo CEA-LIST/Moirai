@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xmi:XMI xmi:version="2.0" xmlns:behaviortree="http://www.example.org/behaviortree" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <behaviortree:Root xmi:id="arachne_6265686176696f72747265652f726f6f745b665d">
+    <behaviortrees ID="&quot;" xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6265686176696f7274726565735b665d2f28613a36295b6c5d" xsi:type="behaviortree:BehaviorTree">
+      <blackboard xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6265686176696f7274726565735b665d2f28613a36295b6c5d2f626c61636b626f6172645b665d" xsi:type="behaviortree:Blackboard">
+      </blackboard>
+    </behaviortrees>
+    <behaviortrees ID="x" xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6265686176696f7274726565735b665d2f28613a33295b6c5d" xsi:type="behaviortree:BehaviorTree">
+      <child ID="b" xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6265686176696f7274726565735b665d2f28613a33295b6c5d2f6368696c645b665d2f657865637574696f6e6e6f64655b765d2f616374696f6e5b765d2f636c6f7365646f6f725b765d" xsi:type="behaviortree:CloseDoor">
+      </child>
+      <blackboard xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6265686176696f7274726565735b665d2f28613a33295b6c5d2f626c61636b626f6172645b665d" xsi:type="behaviortree:Blackboard">
+      </blackboard>
+    </behaviortrees>
+    <main ID="éé&lt;&gt;" xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6d61696e5b665d" xsi:type="behaviortree:BehaviorTree">
+      <child ID="&quot;" xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6d61696e5b665d2f6368696c645b665d2f657865637574696f6e6e6f64655b765d2f616374696f6e5b765d2f656e746572726f6f6d5b765d" xsi:type="behaviortree:EnterRoom">
+      </child>
+      <child ID="&amp;" xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6d61696e5b665d2f6368696c645b665d2f737562747265655b765d" xsi:type="behaviortree:SubTree">
+        <tree ID="" xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6d61696e5b665d2f6368696c645b665d2f737562747265655b765d2f747265655b665d" xsi:type="behaviortree:BehaviorTree">
+          <blackboard xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6d61696e5b665d2f6368696c645b665d2f737562747265655b765d2f747265655b665d2f626c61636b626f6172645b665d" xsi:type="behaviortree:Blackboard">
+          </blackboard>
+        </tree>
+      </child>
+      <blackboard xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6d61696e5b665d2f626c61636b626f6172645b665d" xsi:type="behaviortree:Blackboard">
+        <entries key="&amp;" value="" xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6d61696e5b665d2f626c61636b626f6172645b665d2f656e74726965735b665d2f28613a34295b6c5d" xsi:type="behaviortree:BlackboardEntry">
+        </entries>
+        <entries key="&amp;" value="" xmi:id="arachne_6265686176696f72747265652f726f6f745b665d2f6d61696e5b665d2f626c61636b626f6172645b665d2f656e74726965735b665d2f28623a31295b6c5d" xsi:type="behaviortree:BlackboardEntry">
+        </entries>
+      </blackboard>
+    </main>
+  </behaviortree:Root>
+</xmi:XMI>

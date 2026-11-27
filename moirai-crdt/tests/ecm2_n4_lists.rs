@@ -32,7 +32,7 @@ use moirai_crdt::{
 };
 use moirai_macros::record;
 use moirai_protocol::{
-    crdt::query::Read,
+    data_type::query::Read,
     replica::IsReplica,
     state::{
         cache::CachedLog,

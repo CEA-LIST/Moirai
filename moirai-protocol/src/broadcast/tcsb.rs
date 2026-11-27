@@ -1,3 +1,18 @@
+/////////////////////////////////////////////////////////////////////////////
+//  Copyright (c) 2025, 2026 CEA LIST.
+//
+//  This program and the accompanying materials
+//  are made available under the terms of the Apache License, Version 2.0
+//  which accompanies this distribution, and is available at
+//  https://www.apache.org/licenses/LICENSE-2.0
+//
+//  SPDX-License-Identifier: Apache-2.0
+//
+//  Contributors:
+// Léo Olivier -  (CEA LIST) - Initial implementation
+//
+/////////////////////////////////////////////////////////////////////////////
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{Debug, Formatter},
@@ -220,7 +235,7 @@ fn from_bootstrap<O>(event: &Event<O>, bootstrap: &BTreeSet<String>) -> bool {
 /// Causal bookkeeping transferred alongside a log, using the donor's member indices.
 /// Pending events arrive through the recipient's stream, rather than being delivered by adoption.
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct StateSnapshot<O> {
     delivered: Version,
     rows: Vec<Version>,
@@ -451,6 +466,16 @@ where
     }
 
     pub(crate) fn adopt(&mut self, snapshot: StateSnapshot<O>, id: &ReplicaId) -> Version {
+        let own = self.matrix_clock.origin_version();
+        assert_eq!(
+            own.seq_by_idx(own.origin_idx()),
+            0,
+            "a replica that has sent events cannot adopt a snapshot: its history would be lost"
+        );
+        // Refuse before the shared member table changes.
+        if let Err(member) = snapshot.validate_members() {
+            panic!("an inconsistent snapshot: {member} is not in its member table");
+        }
         // Keep donor indices so IDs embedded in the log remain meaningful.
         let mut interner = Interner::new();
         for member in snapshot.delivered.resolver().into_vec() {
@@ -1181,16 +1206,80 @@ where
     }
 }
 
+#[cfg(feature = "serde")]
+impl<'de, O: serde::Deserialize<'de>> serde::Deserialize<'de> for StateSnapshot<O> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Stored<O> {
+            delivered: Version,
+            rows: Vec<Version>,
+            stable: CausalFrontier,
+            outbox: Vec<Event<O>>,
+            #[serde(default)]
+            admitted: Vec<bool>,
+        }
+        let Stored {
+            delivered,
+            rows,
+            stable,
+            outbox,
+            admitted,
+        } = Stored::deserialize(deserializer)?;
+        let snapshot = Self {
+            delivered,
+            rows,
+            stable,
+            outbox,
+            admitted,
+        };
+        snapshot.check().map_err(serde::de::Error::custom)?;
+        Ok(snapshot)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<O> StateSnapshot<O> {
+    /// Every index fits the member table it is read through (NW.31k's check,
+    /// on our per-part tables). Members are not checked here (EC.03c refuses
+    /// them in the node): a caller runs `validate_members` and decodes the log
+    /// under `resolver().with_members` before adopting.
+    fn check(&self) -> Result<(), String> {
+        let fits = |v: &Version| {
+            v.origin_idx().0 < v.resolver().len() && v.iter().count() <= v.resolver().len()
+        };
+        let bad = if !fits(&self.delivered) {
+            Some("its delivered version")
+        } else if !self.rows.iter().all(fits) {
+            Some("its matrix clock")
+        } else if self.stable.iter().count() > self.stable.resolver().len() {
+            Some("its stable frontier")
+        } else if self
+            .outbox
+            .iter()
+            .any(|e| e.id().idx().0 >= e.id().resolver().len() || !fits(e.version()))
+        {
+            Some("its outbox")
+        } else {
+            None
+        };
+        bad.map_or(Ok(()), |part| {
+            Err(format!(
+                "an inconsistent snapshot: {part} does not fit its members"
+            ))
+        })
+    }
+}
+
 #[cfg(feature = "test_utils")]
 impl<O> Tcsb<O>
 where
     O: Debug + Clone,
 {
-    pub fn matrix_clock(&self) -> &MatrixClock {
+    pub const fn matrix_clock(&self) -> &MatrixClock {
         &self.matrix_clock
     }
 
-    pub fn last_stable_version(&self) -> &CausalFrontier {
+    pub const fn last_stable_version(&self) -> &CausalFrontier {
         &self.last_stable_version
     }
 

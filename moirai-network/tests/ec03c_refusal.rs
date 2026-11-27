@@ -25,7 +25,7 @@ use moirai_network::state_transfer::LogPayload;
 use moirai_network::transport::TransportMessage;
 use moirai_network::HashMap;
 use moirai_protocol::broadcast::tcsb::{IsTcsb, Tcsb};
-use moirai_protocol::crdt::query::Read;
+use moirai_protocol::data_type::query::Read;
 use moirai_protocol::replica::{IsReplica, Replica, ReplicaId};
 use serde_json::{json, Value};
 use side::{LogId, SetLog};

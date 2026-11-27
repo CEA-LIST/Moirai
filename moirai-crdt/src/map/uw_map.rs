@@ -1,3 +1,18 @@
+/////////////////////////////////////////////////////////////////////////////
+//  Copyright (c) 2025, 2026 CEA LIST.
+//  
+//  This program and the accompanying materials
+//  are made available under the terms of the Apache License, Version 2.0
+//  which accompanies this distribution, and is available at
+//  https://www.apache.org/licenses/LICENSE-2.0
+// 
+//  SPDX-License-Identifier: Apache-2.0
+//  
+//  Contributors:
+// Léo Olivier -  (CEA LIST) - Initial implementation
+//
+/////////////////////////////////////////////////////////////////////////////
+
 use std::{
     fmt::{Debug, Display, Formatter},
     hash::Hash,
@@ -12,12 +27,12 @@ use moirai_fuzz::{
 };
 use moirai_protocol::{
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
-    crdt::{
-        eval::EvalNested,
-        query::{Get, QueryOperation, Read},
-    },
+    data_type::query::{Get, QueryOperation, Read},
     event::Event,
-    state::{effect_context::EffectContext, log::IsLog},
+    state::{
+        effect_context::EffectContext,
+        log::{EvalNested, IsLog},
+    },
 };
 #[cfg(feature = "fuzz")]
 use rand::Rng;
@@ -29,11 +44,19 @@ use crate::{FxHashMap, map::update::MapUpdate};
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "test_utils", derive(deepsize::DeepSizeOf))]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(bound(
+        serialize = "K: Serialize, L: Serialize",
+        deserialize = "K: Deserialize<'de>, L: Deserialize<'de>"
+    ))
+)]
 pub struct UWMapLog<K, L>
 where
     K: Clone + Eq + Hash,
     L: IsLog,
 {
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_entries"))]
     children: FxHashMap<K, L>,
 }
 
@@ -270,7 +293,7 @@ where
 mod tests {
     use moirai_macros::record;
     use moirai_protocol::{
-        crdt::query::{Contains, Get, Read},
+        data_type::query::{Contains, Get, Read},
         replica::IsReplica,
         state::po_log::{GraphLog, VecLog},
     };

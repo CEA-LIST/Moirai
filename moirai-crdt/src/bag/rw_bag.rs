@@ -1,3 +1,18 @@
+/////////////////////////////////////////////////////////////////////////////
+//  Copyright (c) 2025, 2026 CEA LIST.
+//  
+//  This program and the accompanying materials
+//  are made available under the terms of the Apache License, Version 2.0
+//  which accompanies this distribution, and is available at
+//  https://www.apache.org/licenses/LICENSE-2.0
+// 
+//  SPDX-License-Identifier: Apache-2.0
+//  
+//  Contributors:
+// Léo Olivier -  (CEA LIST) - Initial implementation
+//
+/////////////////////////////////////////////////////////////////////////////
+
 use std::{convert::Infallible, fmt::Debug, hash::Hash};
 
 #[cfg(feature = "fuzz")]
@@ -9,12 +24,12 @@ use moirai_fuzz::{
 };
 use moirai_protocol::{
     clock::{causal_frontier::CausalFrontier, version_vector::Version},
-    crdt::{
-        eval::EvalNested,
-        query::{QueryOperation, Read},
-    },
+    data_type::query::{QueryOperation, Read},
     event::Event,
-    state::{effect_context::EffectContext, log::IsLog},
+    state::{
+        effect_context::EffectContext,
+        log::{EvalNested, IsLog},
+    },
 };
 #[cfg(feature = "fuzz")]
 use rand::Rng;
@@ -28,6 +43,7 @@ use crate::{
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "test_utils", derive(deepsize::DeepSizeOf))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RWBagLog<V: Clone + Hash + Debug + Eq>(RWMapLog<V, CountLog>);
 
 impl<V> Default for RWBagLog<V>
@@ -65,6 +81,10 @@ where
         // While the Bag contains a map, it is semantically a leaf CRDT, so we ignore the path and sink.
         let mut silent_ctx = EffectContext::silent();
         self.0.effect(event, &mut silent_ctx);
+    }
+
+    fn adopted_from(&mut self, donor: &Version) {
+        self.0.adopted_from(donor);
     }
 
     fn stabilize(&mut self, frontier: &CausalFrontier) {

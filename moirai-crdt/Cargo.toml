@@ -1,11 +1,11 @@
 [package]
 name = "moirai-crdt"
-version = "0.8.2"
 edition = "2024"
 authors = [
     "Léo Olivier <leo.olivier@cea.fr>",
     "MORCOS Kirollos <Kirollos.MORCOS@cea.fr>",
 ]
+version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -39,4 +39,4 @@ test_utils = [
     "moirai-protocol/test_utils",
     "moirai-macros/test_utils",
 ]
-serde = ["dep:serde", "moirai-protocol/serde", "moirai-macros/serde"]
+serde = ["dep:serde", "moirai-protocol/serde", "moirai-macros/serde", "bitrep/serde"]

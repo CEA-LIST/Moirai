@@ -163,6 +163,7 @@ fn sha(bytes: &[u8]) -> String {
 /// the table's serde JSON, or the refusal's `Debug`, by SHA-256, beside the input's SHA-256.
 /// EC.R1a regenerated 24 of them with `arachne describe` (0424f27): their rows are their read
 /// there, which `moirai-interp/tests/ecr1a_describe_fixtures.rs` ties to 684f817's, digest aside.
+/// EC.R2a regenerated ten of those with 359af97's describe; their rows are their read after that.
 #[test]
 fn ecm1l_a_5_every_descriptor_fixture_reads_as_at_b27a4cf() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");

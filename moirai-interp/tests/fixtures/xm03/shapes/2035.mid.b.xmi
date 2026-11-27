@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xmi:XMI xmi:version="2.0" xmlns:shp="http://example.org/xm01/shapes" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <shp:Drawing color="red" scale="5" xmi:id="arachne_7368617065732f64726177696e675b665d">
+    <labels key="b" text="&lt;" xmi:id="arachne_7368617065732f64726177696e675b665d2f6c6162656c735b665d2f2262225b6d5d" xsi:type="shp:Label">
+    </labels>
+  </shp:Drawing>
+</xmi:XMI>

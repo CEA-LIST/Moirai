@@ -1,0 +1,7 @@
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","red"],["chr",0,"p"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","Green"],["chr",0,"q"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","blue"],["chr",0,"r"]]]}
+{"seat":0,"op":["on","Holder","byColor",["key",["enum","Color","b_Lack"],["chr",0,"s"]]]}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}

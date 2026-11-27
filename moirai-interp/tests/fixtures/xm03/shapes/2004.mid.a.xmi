@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xmi:XMI xmi:version="2.0" xmlns:shp="http://example.org/xm01/shapes" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <shp:Drawing color="green" scale="0.75" title="bx&lt;a&amp;" xmi:id="arachne_7368617065732f64726177696e675b665d">
+    <type xmi:id="arachne_7368617065732f64726177696e675b665d2f747970655f6669656c645b665d2f28613a36295b6c5d2f7371756172655b765d" xsi:type="shp:Square">
+      <notes body="é" xmi:id="arachne_7368617065732f64726177696e675b665d2f747970655f6669656c645b665d2f28613a36295b6c5d2f7371756172655b765d2f73686170655f73757065725b665d2f6e6f7465735b665d2f28613a36295b6c5d" xsi:type="shp:Note">
+      </notes>
+    </type>
+    <type radius="1.25" xmi:id="arachne_7368617065732f64726177696e675b665d2f747970655f6669656c645b665d2f28623a3130295b6c5d2f636972636c655b765d" xsi:type="shp:Circle">
+    </type>
+    <type xmi:id="arachne_7368617065732f64726177696e675b665d2f747970655f6669656c645b665d2f28613a38295b6c5d2f73686170656b696e646d6f64656c5b765d" xsi:type="shp:ShapeKind">
+      <notes body=" " xmi:id="arachne_7368617065732f64726177696e675b665d2f747970655f6669656c645b665d2f28613a38295b6c5d2f73686170656b696e646d6f64656c5b765d2f73686170655f73757065725b665d2f6e6f7465735b665d2f28613a38295b6c5d" xsi:type="shp:Note">
+      </notes>
+    </type>
+    <type self="5" xmi:id="arachne_7368617065732f64726177696e675b665d2f747970655f6669656c645b665d2f28623a33295b6c5d2f7371756172655b765d" xsi:type="shp:Square">
+    </type>
+    <labels key="B" text="b " xmi:id="arachne_7368617065732f64726177696e675b665d2f6c6162656c735b665d2f2242225b6d5d" xsi:type="shp:Label">
+    </labels>
+    <layersByName name="Base" xmi:id="arachne_7368617065732f64726177696e675b665d2f6c61796572735f62795f6e616d655b665d2f2242617365225b6d5d" xsi:type="shp:LayerSlot">
+      <layer depth="5" xmi:id="arachne_7368617065732f64726177696e675b665d2f6c61796572735f62795f6e616d655b665d2f2242617365225b6d5d2f6c617965725b665d" xsi:type="shp:Layer">
+      </layer>
+    </layersByName>
+  </shp:Drawing>
+</xmi:XMI>

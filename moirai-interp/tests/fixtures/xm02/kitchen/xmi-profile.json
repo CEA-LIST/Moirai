@@ -1,0 +1,166 @@
+{
+  "classes": {
+    "Abstract": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "name",
+          "segment": "name"
+        }
+      ],
+      "referenceable": false,
+      "supers": [],
+      "variant": "abstract",
+      "variants": [
+        "Baz"
+      ],
+      "xsiType": "test:Abstract"
+    },
+    "Bar": {
+      "features": [
+        {
+          "ecoreType": "EInt",
+          "name": "health",
+          "segment": "health"
+        }
+      ],
+      "referenceable": true,
+      "supers": [],
+      "variant": "bar",
+      "xsiType": "test:Bar"
+    },
+    "Baz": {
+      "features": [],
+      "referenceable": true,
+      "supers": [
+        {
+          "class": "Abstract",
+          "segment": "abstract_super"
+        }
+      ],
+      "variant": "baz",
+      "xsiType": "test:Baz"
+    },
+    "Foo": {
+      "features": [
+        {
+          "ecoreType": "EString",
+          "name": "myString",
+          "segment": "my_string"
+        },
+        {
+          "ecoreType": "EInt",
+          "name": "myInt",
+          "segment": "my_int"
+        },
+        {
+          "ecoreType": "EBoolean",
+          "name": "myBoolean",
+          "segment": "my_boolean"
+        },
+        {
+          "ecoreType": "EChar",
+          "name": "myChar",
+          "segment": "my_char"
+        },
+        {
+          "ecoreType": "ELong",
+          "name": "myLong",
+          "segment": "my_long"
+        },
+        {
+          "ecoreType": "EFloat",
+          "name": "myFloat",
+          "segment": "my_float"
+        },
+        {
+          "ecoreType": "EDouble",
+          "name": "myDouble",
+          "segment": "my_double"
+        },
+        {
+          "ecoreType": "EByte",
+          "name": "myByte",
+          "segment": "my_byte"
+        },
+        {
+          "ecoreType": "EShort",
+          "name": "myShort",
+          "segment": "my_short"
+        },
+        {
+          "ecoreType": "EShort",
+          "name": "bounds0inf",
+          "segment": "bounds0inf"
+        },
+        {
+          "ecoreType": "EShort",
+          "name": "bounds1inf",
+          "segment": "bounds1inf"
+        },
+        {
+          "ecoreType": "EShort",
+          "name": "bounds01",
+          "segment": "bounds01"
+        },
+        {
+          "ecoreType": "EShort",
+          "name": "bounds11",
+          "segment": "bounds11"
+        },
+        {
+          "ecoreType": "EShort",
+          "name": "boundsninf",
+          "segment": "boundsninf"
+        },
+        {
+          "ecoreType": "EShort",
+          "name": "boundsnm",
+          "segment": "boundsnm"
+        },
+        {
+          "ecoreType": "EBoolean",
+          "name": "simpleList",
+          "segment": "simple_list"
+        },
+        {
+          "ecoreType": "EShort",
+          "name": "uniqueList",
+          "segment": "unique_list"
+        },
+        {
+          "ecoreType": "EShort",
+          "name": "bag",
+          "segment": "bag"
+        },
+        {
+          "ecoreType": "EShort",
+          "name": "set",
+          "segment": "set"
+        }
+      ],
+      "referenceable": true,
+      "supers": [],
+      "variant": "foo",
+      "xsiType": "test:Foo"
+    }
+  },
+  "nsPrefix": "test",
+  "nsURI": "http://www.example.org/test",
+  "package": "test",
+  "profileVersion": 1,
+  "roots": [
+    {
+      "class": "Foo",
+      "segment": "foo"
+    },
+    {
+      "class": "Bar",
+      "segment": "bar"
+    },
+    {
+      "class": "Baz",
+      "segment": "baz"
+    }
+  ]
+}

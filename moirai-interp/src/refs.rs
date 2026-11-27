@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use moirai_protocol::{
     clock::version_vector::Version,
-    crdt::policy::{FairPolicy, Policy},
+    data_type::policy::{FairPolicy, Policy},
     event::{
         id::{EventId, ResolvedEventId},
         lamport::Lamport,

@@ -1,0 +1,21 @@
+{"seat":1,"op":["on","Class","name",["set",["chr",0,"<"]]]}
+{"seat":0,"op":["on","Class","name",["set",["chr",0,"\""]]]}
+{"seat":1,"op":["on","Class","isAbstract",["set",["disable"]]]}
+{"seat":0,"op":["on","Class","tags",["add",["text","z9"]]]}
+{"seat":1,"op":["on","Class","tags",["add",["text","b"]]]}
+{"seat":1,"op":["on","Class","isAbstract",["set",["disable"]]]}
+{"seat":0,"op":["on","Class","stereotype",["set",["write",["text","<s>"]]]]}
+{"deliver":1}
+{"read":"mid"}
+{"seat":1,"op":["on","Class","visibility",["set",["write",["enum","Visibility","Package"]]]]}
+{"seat":1,"op":["on","Class","isAbstract",["set",["disable"]]]}
+{"seat":1,"op":["on","Class","name",["set",["chr",0," "]]]}
+{"seat":1,"op":["on","Class","tags",["add",["text","t1"]]]}
+{"seat":0,"op":["on","Class","tags",["add",["text","z9"]]]}
+{"seat":1,"op":["on","Class","stereotype",["set",["write",["text","a&b"]]]]}
+{"seat":1,"op":["on","Class","invariants",["add",["text","j"]]]}
+{"deliver":0}
+{"seat":1,"op":["on","Class","stereotype",["set",["write",["text","ann"]]]]}
+{"deliver":1}
+{"deliver":0}
+{"read":"end"}

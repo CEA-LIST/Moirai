@@ -736,7 +736,7 @@ fn si05_r6_base_a_model_on_todays_descriptor_keeps_string_references() {
         b.receive(message);
     }
     for replica in [&a, &b] {
-        let doc: Value = replica.query(&moirai_protocol::crdt::query::Read::<Value>::new());
+        let doc: Value = replica.query(&moirai_protocol::data_type::query::Read::<Value>::new());
         assert_eq!(
             doc["cards"].as_array().map(Vec::len),
             Some(1),

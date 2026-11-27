@@ -160,19 +160,19 @@ impl<O> Event<O> {
         )
     }
 
-    pub fn id(&self) -> &EventId {
+    pub const fn id(&self) -> &EventId {
         &self.id
     }
 
-    pub fn op(&self) -> &O {
+    pub const fn op(&self) -> &O {
         &self.op
     }
 
-    pub fn lamport(&self) -> &Lamport {
+    pub const fn lamport(&self) -> &Lamport {
         &self.lamport
     }
 
-    pub fn version(&self) -> &Version {
+    pub const fn version(&self) -> &Version {
         &self.version
     }
 

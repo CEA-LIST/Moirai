@@ -32,7 +32,7 @@ use moirai_interp::testing::{
 use moirai_interp::{InstanceOp, LeafOp, ModelLog, ModelOp, Node, Scalar, SlotNode};
 use moirai_protocol::{
     broadcast::{message::EventMessage, tcsb::Tcsb},
-    crdt::query::Read,
+    data_type::query::Read,
     event::id::EventId,
     replica::{IsReplica, Replica},
 };
