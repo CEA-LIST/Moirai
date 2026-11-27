@@ -515,24 +515,35 @@ impl<'de, O: serde::Deserialize<'de>> serde::Deserialize<'de> for StateSnapshot<
 #[cfg(feature = "serde")]
 impl<O> StateSnapshot<O> {
     /// Every index fits the member table it is read through (NW.31k's check,
-    /// on our per-part tables). Members are not checked here (EC.03c refuses
-    /// them in the node): a caller runs `validate_members` and decodes the log
-    /// under `resolver().with_members` before adopting.
+    /// on our per-part tables), and the rows and outbox agree with that table.
+    /// A part whose origin the table lacks is left to `validate_members`, which
+    /// names the member (EC.03c refuses it in the node). Members are not checked
+    /// here: a caller runs `validate_members` and decodes the log under
+    /// `resolver().with_members` before adopting.
     fn check(&self) -> Result<(), String> {
+        let table = self.delivered.resolver();
         let fits = |v: &Version| {
             v.origin_idx().0 < v.resolver().len() && v.iter().count() <= v.resolver().len()
         };
+        let rows_bad = self.rows.iter().enumerate().any(|(i, row)| {
+            !fits(row)
+                || (table.get(row.origin_id()).is_some()
+                    && (row.origin_idx().0 != i
+                        || table.resolve(ReplicaIdx(i)) != Some(row.origin_id())))
+        });
         let bad = if !fits(&self.delivered) {
             Some("its delivered version")
-        } else if !self.rows.iter().all(fits) {
+        } else if self.rows.len() != table.len() || rows_bad {
             Some("its matrix clock")
         } else if self.stable.iter().count() > self.stable.resolver().len() {
             Some("its stable frontier")
-        } else if self
-            .outbox
-            .iter()
-            .any(|e| e.id().idx().0 >= e.id().resolver().len() || !fits(e.version()))
-        {
+        } else if self.outbox.iter().any(|e| {
+            e.id().idx().0 >= e.id().resolver().len()
+                || !fits(e.version())
+                || (table.get(e.id().origin_id()).is_some()
+                    && table.get(e.version().origin_id()).is_some()
+                    && e.version().origin_id() != e.id().origin_id())
+        }) {
             Some("its outbox")
         } else {
             None

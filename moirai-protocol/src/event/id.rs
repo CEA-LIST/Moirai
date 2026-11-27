@@ -30,7 +30,7 @@ use crate::{
 /// Represents the unique identifier for an event.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct EventId {
     /// The index of the replica that issued the event.
     idx: ReplicaIdx,
@@ -40,6 +40,36 @@ pub struct EventId {
     resolver: Resolver,
     /// Distinguishes deterministic derived events emitted from the same source event.
     disambiguator: Option<u32>,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for EventId {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Stored {
+            idx: ReplicaIdx,
+            seq: Seq,
+            resolver: Resolver,
+            disambiguator: Option<u32>,
+        }
+        let Stored {
+            idx,
+            seq,
+            resolver,
+            disambiguator,
+        } = Stored::deserialize(deserializer)?;
+        resolver
+            .transfer_fits(Some(idx), 0)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            idx,
+            seq,
+            resolver,
+            disambiguator,
+        })
+    }
 }
 
 impl EventId {
