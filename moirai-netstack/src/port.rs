@@ -82,6 +82,13 @@ pub trait ReplicaPort {
             .map(|snapshot| snapshot.map(|snapshot| (snapshot, LogPayload::Plain(Value::Null))))
     }
 
+    /// Whether adopting `snapshot` would order the members differently from
+    /// the table this replica may share with its node's other logs: the node
+    /// turns such a transfer away while another of its logs holds anything.
+    fn reorders_members(&self, _snapshot: &Opaque) -> bool {
+        false
+    }
+
     /// Adopt a donor's state transfer; the node calls it only while the log has
     /// no history.
     fn adopt_transfer(

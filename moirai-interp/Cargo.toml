@@ -35,6 +35,13 @@ reqwest = { version = "0.12", default-features = false, features = [
 # an observer of the frames nodes put. The same pin and features as
 # `moirai-network`'s, so the lock gains no package.
 zenoh = { version = "=1.10.1", default-features = false, features = ["transport_tcp", "unstable"] }
+# model_node runs on the netstack library (NW.31x). Dev-dependencies because
+# moirai-netstack-interp depends on this crate; the example is their one user.
+moirai-netstack = { path = "../moirai-netstack" }
+moirai-netstack-node = { path = "../moirai-netstack-node" }
+moirai-netstack-http = { path = "../moirai-netstack-http" }
+moirai-netstack-transport = { path = "../moirai-netstack-transport" }
+moirai-netstack-interp = { path = "../adapters/interp" }
 
 [[example]]
 name = "model_node"
