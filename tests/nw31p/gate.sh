@@ -6,7 +6,8 @@
 #    line), Cargo.lock and README.md change; the oracle is as at its commit.
 #  2 lock_keeps_every_66a19fb_entry: no package of 66a19fb's lock is lost or
 #    moved to another version.
-#  3 oracle_tests: every test of the NW.31p oracle passes, by name.
+#  3 oracle_tests: every test of the NW.31p oracle passes, by name (32 since
+#    round 2).
 #  4 regression_by_name: every netstack test that passed at 66a19fb
 #    (base-66a19fb-names.txt) passes.
 #  5 fmt: cargo fmt --check on the new crate, rustfmt --check on every changed
@@ -63,6 +64,13 @@ nw31p_contract nw31p_contract_foreign_log_filtered
 nw31p_contract nw31p_contract_returning_member_refused_with_transfer_offered
 nw31p_contract nw31p_contract_batch_stale_refusal
 nw31p_frames nw31p_frames_and_reads_equal_model_node
+nw31p_frames nw31p_frames_joiner_outside_members_equal_model_node
+nw31p_intake nw31p_intake_event_invalid_id_refused
+nw31p_intake nw31p_intake_batch_invalid_id_refused
+nw31p_intake nw31p_intake_sync_request_invalid_id_refused
+nw31p_intake nw31p_intake_snapshot_invalid_id_refused
+nw31p_intake nw31p_intake_transferred_log_invalid_id_refused
+nw31p_deep nw31p_deep_body_at_the_bound_is_taken
 nw31p_refusals nw31p_refusal_m1_row_outsider
 nw31p_refusals nw31p_refusal_m2_outbox_id_outsider
 nw31p_refusals nw31p_refusal_m3_outbox_version_outsider
