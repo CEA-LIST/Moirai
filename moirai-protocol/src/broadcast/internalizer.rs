@@ -299,10 +299,10 @@ impl Resolver {
     #[cfg(feature = "serde")]
     pub(crate) fn transfer_fits(
         &self,
-        idx: Option<ReplicaIdx>,
+        idx: ReplicaIdx,
         entries: usize,
     ) -> std::result::Result<(), String> {
-        if !idx.is_some_and(|idx| idx.0 >= self.len()) && entries <= self.len() {
+        if idx.0 < self.len() && entries <= self.len() {
             return Ok(());
         }
         TRANSFER_MEMBERS.with(|members| {

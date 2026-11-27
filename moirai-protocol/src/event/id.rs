@@ -61,7 +61,7 @@ impl<'de> serde::Deserialize<'de> for EventId {
             disambiguator,
         } = Stored::deserialize(deserializer)?;
         resolver
-            .transfer_fits(Some(idx), 0)
+            .transfer_fits(idx, 0)
             .map_err(serde::de::Error::custom)?;
         Ok(Self {
             idx,

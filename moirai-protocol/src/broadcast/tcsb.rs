@@ -525,22 +525,27 @@ impl<O> StateSnapshot<O> {
         let fits = |v: &Version| {
             v.origin_idx().0 < v.resolver().len() && v.iter().count() <= v.resolver().len()
         };
+        // The rows and outbox agreement yields to a named outsider (precedence:
+        // M before S); an index past its own list is refused whatever the members.
+        let members_ok = self.validate_members().is_ok();
         let rows_bad = self.rows.iter().enumerate().any(|(i, row)| {
             !fits(row)
-                || (table.get(row.origin_id()).is_some()
+                || (members_ok
+                    && table.get(row.origin_id()).is_some()
                     && (row.origin_idx().0 != i
                         || table.resolve(ReplicaIdx(i)) != Some(row.origin_id())))
         });
         let bad = if !fits(&self.delivered) {
             Some("its delivered version")
-        } else if self.rows.len() != table.len() || rows_bad {
+        } else if rows_bad || (members_ok && self.rows.len() != table.len()) {
             Some("its matrix clock")
         } else if self.stable.iter().count() > self.stable.resolver().len() {
             Some("its stable frontier")
         } else if self.outbox.iter().any(|e| {
             e.id().idx().0 >= e.id().resolver().len()
                 || !fits(e.version())
-                || (table.get(e.id().origin_id()).is_some()
+                || (members_ok
+                    && table.get(e.id().origin_id()).is_some()
                     && table.get(e.version().origin_id()).is_some()
                     && e.version().origin_id() != e.id().origin_id())
         }) {

@@ -110,7 +110,7 @@ impl<'de> serde::Deserialize<'de> for Version {
             resolver,
         } = Stored::deserialize(deserializer)?;
         resolver
-            .transfer_fits(Some(origin_idx), entries.0.len())
+            .transfer_fits(origin_idx, entries.0.len())
             .map_err(serde::de::Error::custom)?;
         Ok(Self {
             entries,
