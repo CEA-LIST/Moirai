@@ -193,9 +193,12 @@ const KEPT: [(&str, &str, &str); 7] = [
 /// are what `arachne describe` wrote at Arachne f3f94bb for sources outside this repository,
 /// pinned by `moirai-interp/tests/fixtures/xm02/SHA256SUMS` and rewritten only by its `regen.sh`;
 /// XM.03's likewise, by `moirai-interp/tests/fixtures/xm03/SHA256SUMS` and its `regen.sh`.
-const PINNED_ELSEWHERE: [&str; 2] = [
+/// DT.166a's is ledgera-detune's `deploy/rules/json-mv.metamodel.json` copied byte for byte (no
+/// source `.ecore` here), pinned by `tests/dt166a/ported.sha256`.
+const PINNED_ELSEWHERE: [&str; 3] = [
     "moirai-interp/tests/fixtures/xm02",
     "moirai-interp/tests/fixtures/xm03",
+    "moirai-interp/tests/fixtures/dt166a",
 ];
 
 /// The keys EC.05, EC.06 and EC.09 add to a descriptor: top level, per class, per feature

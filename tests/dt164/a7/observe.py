@@ -56,7 +56,10 @@ AUDIT = re.compile(r"refus|reject|denied|revok|govern|principal|witness|foreign|
 # the transfer refusals by cause are compared in the metrics (transfer_refused) instead.
 # The answer side is the same timing: a donor whose requester closed the connection first
 # prints "Failed to answer the state request" (generic.rs, the same line on 388715b and A).
-NOT_AUDIT = re.compile(r"state transfer|state request")
+# DT.166a: a sync request whose peer closed the connection first (generic.rs "Failed to request sync
+# from"), seen in one of two 388715b runs of nw18_tcp_gov_l3; other IO errors stay compared.
+NOT_AUDIT = re.compile(r"state transfer|state request"
+                       r"|Failed to request sync from \S+: IO error: (Broken pipe|Connection reset by peer)")
 # Keys 388715b does not reproduce between two runs: GET /api/models' "seen" (the unhosted
 # logs whose frames happened to arrive).
 DROP_KEYS = {"seen"}
