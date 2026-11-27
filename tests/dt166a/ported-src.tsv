@@ -1,0 +1,2 @@
+# DT.166a: Detune-only source files the merge resolution may port to Léo's names (gate.sh one_side_paths).
+# Tab-separated: path, reason. Registered by the validator before the merge; empty at the spec commit.
