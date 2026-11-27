@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NW.31y gate (vault spec/items/NW.31y.md, round 2, option B): no workspace
+# NW.31y gate (vault spec/items/NW.31y.md, round 3, option B): no workspace
 # crate enables serde_json's preserve_order; key order inside payload objects
 # is not part of wire v1. Checks, each PASS or FAIL:
 #  1 no_preserve_order: cargo tree of the workspace (every target) shows no
@@ -50,8 +50,8 @@ moirai_network src/lib.rs workload::tests::digests_agree_across_key_ordering
 EOF
 )
 WIRE='^(nw31a_wire_v1|nw31v_snapshot_refusals|nw31p_frames|nw31n_dedup) '
-# Round 2 oracle files, outside $HERE; the change set excludes them, check 2 pins them.
-ORACLE_FILES='moirai-netstack/tests/nw31a_wire_v1.rs adapters/interp/tests/nw31p_frames.rs adapters/interp/tests/nw31p/world.rs'
+# Round 2 and 3 oracle files, outside $HERE; the change set excludes them, check 2 pins them.
+ORACLE_FILES='moirai-netstack/tests/nw31a_wire_v1.rs adapters/interp/tests/nw31p_frames.rs adapters/interp/tests/nw31p/world.rs adapters/interp/tests/nw31p_intake.rs'
 # The round 2 rename: a b35602e name the oracle renamed counts under its new name.
 renamed() { sed 's/ every_601c887_frame_decodes_to_its_variant_and_re_encodes_byte_identical$/ every_601c887_frame_decodes_to_its_variant_and_re_encodes_value_equal/'; }
 mkdir -p "$OUT" "$TMPDIR" "$CARGO_TARGET_DIR" || exit 2
