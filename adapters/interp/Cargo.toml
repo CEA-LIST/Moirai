@@ -1,0 +1,25 @@
+[package]
+name = "moirai-netstack-interp"
+edition = "2024"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "moirai-netstack's replica port over moirai-interp's model logs"
+
+[dependencies]
+moirai-netstack = { path = "../../moirai-netstack" }
+# test_utils: Tcsb::interner, to admit a state transfer's joiner as model_node
+# does; moirai-interp's default features turn it on already.
+moirai-protocol = { path = "../../moirai-protocol", features = ["serde", "test_utils"] }
+# network: the reads are model_node's own (QueryableLog, moirai-network's trait).
+moirai-interp = { path = "../../moirai-interp", features = ["network"] }
+moirai-network = { path = "../../moirai-network" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+moirai-netstack-node = { path = "../../moirai-netstack-node" }
+moirai-netstack-testkit = { path = "../../moirai-netstack-testkit" }
+moirai-netstack-transport = { path = "../../moirai-netstack-transport", default-features = false }
+moirai-semantics = { path = "../../moirai-semantics" }

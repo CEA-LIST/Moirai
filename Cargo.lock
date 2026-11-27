@@ -1885,6 +1885,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-netstack-interp"
+version = "0.8.3"
+dependencies = [
+ "moirai-interp",
+ "moirai-netstack",
+ "moirai-netstack-node",
+ "moirai-netstack-testkit",
+ "moirai-netstack-transport",
+ "moirai-network",
+ "moirai-protocol",
+ "moirai-semantics",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "moirai-netstack-node"
 version = "0.8.3"
 dependencies = [

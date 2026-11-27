@@ -310,11 +310,12 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             .get_mut(&log_id)
             .expect("version_of answered for this log");
         let (applied, refusal, events) = log.replica.submit_batch(ops);
-        let events = events
+        let events: Vec<Value> = events
             .into_iter()
             .map(|event| stamp(event, &log_id))
             .collect();
-        self.broadcast_batch(&log_id, events);
+        let batch = (events.len() > 1).then(|| log.replica.batch_body(&log_id, &events));
+        self.broadcast_batch(batch, events);
         let version = self.version_of(&log_id);
         match refusal {
             None => answer(
@@ -347,30 +348,20 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         Ok(stamp(event, log_id))
     }
 
-    /// Broadcast the events one batch became: one frame when it fits, one event
-    /// per operation when it does not.
-    fn broadcast_batch(&mut self, log_id: &LogId, mut events: Vec<Value>) {
-        if events.is_empty() {
-            return;
-        }
-        if events.len() == 1 {
-            let event = events.pop().expect("one event");
-            self.broadcast(TransportMessage::Event { event });
-            return;
-        }
-        let frame = TransportMessage::Batch {
-            batch: json!({ "log_id": log_id.as_str(), "events": events }),
-        };
-        let fits =
-            serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() <= MAX_STATE_TRANSFER_BYTES);
-        if fits {
-            self.broadcast(frame);
-        } else if let TransportMessage::Batch { batch } = frame
-            && let Some(Value::Array(events)) = batch.get("events").cloned()
-        {
-            for event in events {
-                self.broadcast(TransportMessage::Event { event });
+    /// Broadcast the events one batch became: one frame, the replica's `batch`
+    /// body, when it fits, one event per operation when it does not.
+    fn broadcast_batch(&mut self, batch: Option<Value>, events: Vec<Value>) {
+        if let Some(batch) = batch {
+            let frame = TransportMessage::Batch { batch };
+            let fits = serde_json::to_vec(&frame)
+                .is_ok_and(|bytes| bytes.len() <= MAX_STATE_TRANSFER_BYTES);
+            if fits {
+                self.broadcast(frame);
+                return;
             }
+        }
+        for event in events {
+            self.broadcast(TransportMessage::Event { event });
         }
     }
 
@@ -391,10 +382,10 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                 // A batch holds one replica payload per op (submit_batch) or one
                 // ops_since answer; each goes to apply_remote as the replica made it.
                 Some(log_id) => {
-                    let payloads = match batch.get("events").cloned() {
-                        Some(Value::Array(payloads)) => payloads,
-                        other => vec![other.unwrap_or(Value::Null)],
-                    };
+                    let payloads = self
+                        .logs
+                        .get(&log_id)
+                        .map_or_else(Vec::new, |log| log.replica.batch_payloads(batch));
                     self.deliver(&from, &log_id, payloads);
                 }
                 None => self.note_malformed(&from, "Batch"),
@@ -413,10 +404,12 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                 self.send(&from, answer);
             }
             TransportMessage::StateResponse {
-                snapshot, log_id, ..
+                snapshot,
+                log,
+                log_id,
             } => {
                 if self.hosts(&log_id) {
-                    self.adopt(&from, &log_id, snapshot);
+                    self.adopt(&from, &log_id, snapshot, log);
                 } else {
                     self.note_filtered(&log_id);
                 }
@@ -475,7 +468,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             self.note_filtered(log_id);
             return;
         };
-        let frontier = since.get("frontier").cloned().unwrap_or(Value::Null);
+        let frontier = log.replica.frontier_in(since);
         let ask_back = if log.has_no_history() {
             false
         } else {
@@ -503,7 +496,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         };
         match log.replica.ops_since(frontier) {
             Ok(ops) => {
-                let batch = json!({ "log_id": log_id.as_str(), "events": [ops] });
+                let batch = log.replica.batch_body(log_id, &[ops]);
                 self.send(from, TransportMessage::Batch { batch });
             }
             Err(reason) => refused(&self.replica_id, log_id, log, reason),
@@ -534,14 +527,14 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                  history with a snapshot is not implemented"
             ));
         }
-        match log.replica.snapshot_for(requester) {
+        match log.replica.state_transfer(requester) {
             None => unavailable("a state transfer is not offered by this replica".to_string()),
             Some(Err(reason)) => {
                 unavailable(format!("the replica refused a state transfer: {reason}"))
             }
-            Some(Ok(snapshot)) => TransportMessage::StateResponse {
+            Some(Ok((snapshot, payload))) => TransportMessage::StateResponse {
                 snapshot,
-                log: LogPayload::Plain(Value::Null),
+                log: payload,
                 log_id: log_id.clone(),
             },
         }
@@ -549,11 +542,11 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
 
     /// Take a donor's snapshot while the log has no history, then ask the donor
     /// for a delta either way: a second donor's answer must not undo the first.
-    fn adopt(&mut self, from: &PeerId, log_id: &LogId, snapshot: Value) {
+    fn adopt(&mut self, from: &PeerId, log_id: &LogId, snapshot: Value, payload: LogPayload) {
         if let Some(log) = self.logs.get_mut(log_id)
             && log.has_no_history()
         {
-            match log.replica.apply_remote(from, snapshot) {
+            match log.replica.adopt_transfer(from, snapshot, payload) {
                 Ok(()) => eprintln!(
                     "[{}] adopted state from {from} for log {log_id}",
                     self.replica_id
@@ -583,7 +576,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         let Some(log) = self.logs.get(log_id) else {
             return;
         };
-        let since = json!({ "log_id": log_id.as_str(), "frontier": log.replica.frontier() });
+        let since = log.replica.sync_body(log_id);
         self.send(peer, TransportMessage::SyncRequest { since });
     }
 

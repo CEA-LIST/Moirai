@@ -16,6 +16,7 @@ members = [
     "moirai-netstack-testkit",
     "moirai-netstack-transport",
     "adapters/crdt",
+    "adapters/interp",
     "moirai-netstack-node",
     "moirai-netstack-http",
     "moirai-netstack-router",
