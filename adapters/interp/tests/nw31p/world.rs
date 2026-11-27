@@ -6,8 +6,11 @@
 //! moirai-netstack-interp. Both run in process over a recording transport:
 //! each frame is `serde_json::to_string` of the frame, the bytes `write_frame`
 //! puts on a direct or relay link and a Zenoh put's payload (a Zenoh
-//! attachment is not frame data and is not compared). Frames are delivered by
-//! hand, so a script is deterministic.
+//! attachment is not frame data and is not compared). A transcript holds each
+//! frame as a JSON value, since key order inside payload objects is not part
+//! of wire v1 (NW.31y, option B), with a deflated state-transfer log inflated,
+//! since its bytes move with that order. Frames are delivered by hand, so a
+//! script is deterministic.
 #![allow(dead_code)]
 
 use std::rc::Rc;
@@ -15,7 +18,7 @@ use std::rc::Rc;
 use crate::common::{LOG, json};
 use crate::net::{Out, RecNet};
 use moirai_interp::{ModelLog, ModelOp};
-use moirai_netstack::{ReplicaFactory, ReplicaPort};
+use moirai_netstack::{LogPayload, ReplicaFactory, ReplicaPort};
 use moirai_netstack_node::Node;
 use moirai_network::generic::GenericNode;
 use moirai_network::query::QueryableLog;
@@ -259,13 +262,25 @@ impl<F: ReplicaFactory> World for Candidate<F> {
 /// One line of a transcript: the step, the node, and what it sent or read.
 pub type Line = (String, String, Value);
 
+/// A sent frame as a transcript compares it: its JSON value, with a deflated
+/// state-transfer log replaced by the log it inflates to.
+pub fn frame_value(frame: &str) -> Value {
+    let mut v: Value = serde_json::from_str(frame).expect("a sent frame is JSON");
+    if v["type"] == "StateResponse" && v["log"]["encoding"] == "Deflate" {
+        let log: LogPayload = serde_json::from_value(v["log"].clone()).expect("a log payload");
+        v["log"]["log"] = log.decode().expect("the deflated log inflates");
+    }
+    v
+}
+
 /// The frames node `i` sent since the last call, written to the transcript.
 pub fn take(w: &mut dyn World, t: &mut Vec<Line>, step: &str, i: usize) -> Vec<(String, String)> {
     let sent = w.out(i);
+    let frames: Vec<(&String, Value)> = sent.iter().map(|(to, f)| (to, frame_value(f))).collect();
     t.push((
         step.to_string(),
         w.id(i),
-        serde_json::to_value(&sent).expect("frames"),
+        serde_json::to_value(&frames).expect("frames"),
     ));
     sent
 }
@@ -299,11 +314,7 @@ pub fn kinds(t: &[Line]) -> Vec<String> {
         .iter()
         .filter_map(|(_, _, v)| v.as_array())
         .flatten()
-        .filter_map(|sent| sent.get(1)?.as_str())
-        .filter_map(|frame| {
-            let v: Value = serde_json::from_str(frame).ok()?;
-            Some(v["type"].as_str()?.to_string())
-        })
+        .filter_map(|sent| Some(sent.get(1)?.get("type")?.as_str()?.to_string()))
         .collect();
     kinds.sort();
     kinds.dedup();

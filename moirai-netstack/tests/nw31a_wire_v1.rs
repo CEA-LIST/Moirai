@@ -80,8 +80,17 @@ fn lines(text: &str) -> Vec<&str> {
     text.lines().filter(|line| !line.is_empty()).collect()
 }
 
+/// The variants whose fields hold an opaque payload object. Key order inside
+/// such an object is not part of wire v1 (Cam, 2026-11-27, NW.31y option B), so
+/// their frames re-encode value-equal; every other frame re-encodes byte-equal.
+const WITH_PAYLOAD: [&str; 4] = ["Event", "Batch", "SyncRequest", "StateResponse"];
+
+fn value(text: &str) -> Value {
+    serde_json::from_str(text).expect("a frame is JSON")
+}
+
 #[test]
-fn every_601c887_frame_decodes_to_its_variant_and_re_encodes_byte_identical() {
+fn every_601c887_frame_decodes_to_its_variant_and_re_encodes_value_equal() {
     let frames = lines(FRAMES);
     let mut tags: Vec<String> = Vec::new();
     let mut failures = Vec::new();
@@ -100,9 +109,14 @@ fn every_601c887_frame_decodes_to_its_variant_and_re_encodes_byte_identical() {
                     failures.push(format!("frame {n} ({tag}) decoded as {}", kind(&frame)));
                 }
                 let again = serde_json::to_string(&frame).expect("a frame encodes");
-                if again != *line {
+                let same = if WITH_PAYLOAD.contains(&tag.as_str()) {
+                    value(&again) == value(line)
+                } else {
+                    again == *line
+                };
+                if !same {
                     failures.push(format!(
-                        "frame {n} ({tag}) re-encodes to other bytes:\n  601c887: {line}\n  now:     {again}"
+                        "frame {n} ({tag}) re-encodes to another frame:\n  601c887: {line}\n  now:     {again}"
                     ));
                 }
             }
@@ -153,7 +167,11 @@ fn a_frame_of_a_type_wire_v1_does_not_name_passes_through_whole() {
         let frame: TransportMessage = serde_json::from_str(line)
             .unwrap_or_else(|e| panic!("an unknown frame type is refused: {e}: {line}"));
         assert_eq!(kind(&frame), "Unknown", "{line}");
-        assert_eq!(serde_json::to_string(&frame).unwrap(), line);
+        assert_eq!(
+            value(&serde_json::to_string(&frame).unwrap()),
+            value(line),
+            "{line}"
+        );
     }
 }
 

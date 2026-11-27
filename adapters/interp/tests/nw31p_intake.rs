@@ -30,7 +30,7 @@ use moirai_netstack::{LogPayload, ReplicaPort};
 use moirai_protocol::broadcast::tcsb::StateSnapshot;
 use moirai_protocol::replica::with_network_id_validation;
 use serde_json::{Value, json};
-use world::{Candidate, Reference, World, deliver, hello, state_request};
+use world::{Candidate, Reference, World, deliver, frame_value, hello, state_request};
 
 /// MD.03's invalid ids: a character outside the grammar, and the old
 /// exact-string collision form (md03_replica_ids.rs).
@@ -156,6 +156,14 @@ fn reference_refusal(r: &Reference, frame: &str, kind: Kind) -> String {
     }
 }
 
+/// The frames sent, each as a JSON value (world.rs frame_value): key order
+/// inside payload objects is not part of wire v1 (NW.31y, Cam 2026-11-27).
+fn values(sent: &[(String, String)]) -> Vec<(String, Value)> {
+    sent.iter()
+        .map(|(to, f)| (to.clone(), frame_value(f)))
+        .collect()
+}
+
 /// The frames sent, with the type tag of each.
 fn types(sent: &[(String, String)]) -> Vec<String> {
     sent.iter()
@@ -174,7 +182,11 @@ fn refused_at_intake(kind: Kind) {
         let mut c = Candidate::with(moirai_netstack_interp::factory, &WORLD);
         let (at, from, sound) = lead_in(&mut r, kind);
         let (_, _, sound_c) = lead_in(&mut c, kind);
-        assert_eq!(sound_c, sound, "set-up: the two worlds' sound frames");
+        assert_eq!(
+            frame_value(&sound_c),
+            frame_value(&sound),
+            "set-up: the two worlds' sound frames"
+        );
         let altered = alter(&sound, kind, from, bad);
         let words = format!("Invalid replica id {bad:?}");
 
@@ -201,7 +213,8 @@ fn refused_at_intake(kind: Kind) {
             );
         } else {
             assert_eq!(
-                c_out, r_out,
+                values(&c_out),
+                values(&r_out),
                 "{bad}: frames out (left) differ from model_node's (right)"
             );
         }
@@ -229,7 +242,11 @@ fn refused_at_intake(kind: Kind) {
 
         r.handle(at, from, &sound);
         c.handle(at, from, &sound);
-        assert_eq!(c.out(at), r.out(at), "{bad}: frames after the sound frame");
+        assert_eq!(
+            values(&c.out(at)),
+            values(&r.out(at)),
+            "{bad}: frames after the sound frame"
+        );
         assert_eq!(
             c.reads(at),
             r.reads(at),
