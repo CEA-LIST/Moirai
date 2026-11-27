@@ -293,6 +293,30 @@ impl Resolver {
             .all(|idx| self.resolve(ReplicaIdx(idx)) == other.resolve(ReplicaIdx(idx)))
     }
 
+    /// Refuse a transferred log's index or entry count that passes this list.
+    /// Ordinary deserialization keeps its behaviour; only `with_members` sets
+    /// the `TRANSFER_MEMBERS` guard this checks.
+    #[cfg(feature = "serde")]
+    pub(crate) fn transfer_fits(
+        &self,
+        idx: ReplicaIdx,
+        entries: usize,
+    ) -> std::result::Result<(), String> {
+        if idx.0 < self.len() && entries <= self.len() {
+            return Ok(());
+        }
+        TRANSFER_MEMBERS.with(|members| {
+            if members.borrow().is_some() {
+                Err(format!(
+                    "an inconsistent transfer: its indices pass its {} members",
+                    self.len()
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     /// Validate typed resolvers while decoding an opaque transferred log.
     pub fn with_members<R>(&self, decode: impl FnOnce() -> R) -> R {
         struct Restore(Option<Resolver>);

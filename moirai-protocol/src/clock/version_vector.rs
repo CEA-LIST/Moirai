@@ -87,12 +87,37 @@ impl VersionEntries {
 }
 
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
 pub struct Version {
     pub(super) entries: VersionEntries,
     pub(super) origin_idx: ReplicaIdx,
     pub(super) resolver: Resolver,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Version {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Stored {
+            entries: VersionEntries,
+            origin_idx: ReplicaIdx,
+            resolver: Resolver,
+        }
+        let Stored {
+            entries,
+            origin_idx,
+            resolver,
+        } = Stored::deserialize(deserializer)?;
+        resolver
+            .transfer_fits(origin_idx, entries.0.len())
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            entries,
+            origin_idx,
+            resolver,
+        })
+    }
 }
 
 impl Hash for Version {
