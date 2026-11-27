@@ -1,6 +1,8 @@
 //! NW.31p oracle, part F (vault spec/items/NW.31p.md): the frames an
-//! interpreted-model node on the netstack library sends equal, byte for byte,
-//! the frames model_node's own node code sends for the same script, and every
+//! interpreted-model node on the netstack library sends equal, as JSON values
+//! (key order inside payload objects is not wire v1, NW.31y; a deflated log is
+//! compared inflated), the frames model_node's own node code sends for the
+//! same script, and every
 //! read equals the reference's at each checkpoint (the worlds: nw31p/world.rs).
 //!
 //! The candidate is `Node` over `moirai_netstack_interp::factory()`, which
@@ -20,7 +22,6 @@ mod net;
 mod world;
 
 use common::{LOG, MEMBERS, OTHER, open_op, put};
-use serde_json::Value;
 use world::{
     Candidate, Line, Reference, Spec, World, assert_same, deliver, hello, kinds, read,
     state_request, take,
@@ -163,8 +164,7 @@ fn nw31p_frames_joiner_outside_members_equal_model_node() {
     let snapshot_names_dee = reference
         .iter()
         .filter(|(step, _, _)| step == "state response")
-        .filter_map(|(_, _, sent)| sent.get(0)?.get(1)?.as_str())
-        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+        .filter_map(|(_, _, sent)| sent.get(0)?.get(1))
         .any(|frame| frame["snapshot"].to_string().contains("\"dee\""));
     assert!(
         snapshot_names_dee,

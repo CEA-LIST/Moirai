@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# NW.31y gate (vault spec/items/NW.31y.md): netstack carries opaque payloads as
-# raw JSON and no workspace crate enables serde_json's preserve_order. Checks,
-# each PASS or FAIL:
+# NW.31y gate (vault spec/items/NW.31y.md, round 2, option B): no workspace
+# crate enables serde_json's preserve_order; key order inside payload objects
+# is not part of wire v1. Checks, each PASS or FAIL:
 #  1 no_preserve_order: cargo tree of the workspace (every target) shows no
 #    serde_json feature "preserve_order".
-#  2 change_set: since b35602e only the netstack crates' and the two adapters'
-#    src and manifests and Cargo.lock change; the oracle is as at its commit.
+#  2 change_set: since b35602e only moirai-netstack/Cargo.toml,
+#    moirai-netstack/src/frame.rs and Cargo.lock change outside the oracle
+#    files; the oracle files are as at this gate's commit.
 #  3 named_in_workspace: the 16 named tests (NW.31x's seven and DT.166a-D2's
 #    four, with their siblings) are ok, by name, in the workspace test build.
-#  4 wire_tests: every test of the frame binaries ok at b35602e is ok.
+#  4 wire_tests: every test of the frame binaries ok at b35602e is ok (frames
+#    value-equal where they carry a payload object, byte-equal elsewhere).
 #  5 regression_by_name: every test ok at b35602e (the workspace run here and
 #    NW.31x's per-package run) is ok in the workspace run.
 # Exit 0 only when all pass, 1 when one fails, 2 on a set-up error. Takes
@@ -48,6 +50,10 @@ moirai_network src/lib.rs workload::tests::digests_agree_across_key_ordering
 EOF
 )
 WIRE='^(nw31a_wire_v1|nw31v_snapshot_refusals|nw31p_frames|nw31n_dedup) '
+# Round 2 oracle files, outside $HERE; the change set excludes them, check 2 pins them.
+ORACLE_FILES='moirai-netstack/tests/nw31a_wire_v1.rs adapters/interp/tests/nw31p_frames.rs adapters/interp/tests/nw31p/world.rs'
+# The round 2 rename: a b35602e name the oracle renamed counts under its new name.
+renamed() { sed 's/ every_601c887_frame_decodes_to_its_variant_and_re_encodes_byte_identical$/ every_601c887_frame_decodes_to_its_variant_and_re_encodes_value_equal/'; }
 mkdir -p "$OUT" "$TMPDIR" "$CARGO_TARGET_DIR" || exit 2
 free=$(df --output=avail -BG /volatile | tail -n 1 | tr -dc 0-9)
 [ "$free" -ge 31 ] || { echo "SETUP: DISK $free GB free on /volatile"; exit 2; }
@@ -87,9 +93,9 @@ else echo "PASS no_preserve_order"; fi
 
 # 2
 SPEC=${NW31Y_SPEC:-$(git log -1 --format=%H -- "$HERE/gate.sh")}
-changed=$( { git diff --name-only "$BASE"; git ls-files --others --exclude-standard; } | sort -u | grep -v "^$HERE/")
-outside=$(grep -vE '^(moirai-netstack(-[a-z]+)?/(src/|Cargo\.toml$)|adapters/(crdt|interp)/(src/|Cargo\.toml$)|Cargo\.lock$)' <<<"$changed")
-oracle=$( { git diff --name-only "$SPEC" -- "$HERE"; git ls-files --others --exclude-standard -- "$HERE"; } | sort -u)
+changed=$( { git diff --name-only "$BASE"; git ls-files --others --exclude-standard; } | sort -u | grep -v "^$HERE/" | grep -vxF -f <(tr ' ' '\n' <<<"$ORACLE_FILES"))
+outside=$(grep -vxE 'moirai-netstack/Cargo\.toml|moirai-netstack/src/frame\.rs|Cargo\.lock' <<<"$changed")
+oracle=$( { git diff --name-only "$SPEC" -- "$HERE" $ORACLE_FILES; git ls-files --others --exclude-standard -- "$HERE" $ORACLE_FILES; } | sort -u)
 if [ -n "$(echo -n "$outside" | tr -d '[:space:]')" ]; then bad change_set "outside the scope: $(echo $outside | head -c 600)"
 elif [ -n "$oracle" ]; then bad change_set "oracle changed since $SPEC: $(echo $oracle | head -c 400)"
 else echo "PASS change_set"; fi
@@ -107,10 +113,10 @@ else bad named_in_workspace "$(echo "$missing" | grep -c .) of 16 not ok: $(echo
 if [ "${NW31Y_QUICK:-}" = 1 ]; then
   echo "NOT RUN wire_tests (NW31Y_QUICK)"; echo "NOT RUN regression_by_name (NW31Y_QUICK)"; fail=1
 else
-  lost=$(comm -23 <(grep -E "$WIRE" "$HERE/base-b35602e-workspace.txt" | sort -u) <(echo "$got"))
+  lost=$(comm -23 <(grep -E "$WIRE" "$HERE/base-b35602e-workspace.txt" | renamed | sort -u) <(echo "$got"))
   if [ -z "$lost" ]; then echo "PASS wire_tests ($(grep -cE "$WIRE" "$HERE/base-b35602e-workspace.txt") names)"
   else bad wire_tests "$(echo "$lost" | grep -c .) lost: $(echo $lost | head -c 600)"; fi
-  ref=$(sort -u "$HERE/base-b35602e-workspace.txt" "$HERE/base-b35602e-nw31x.txt")
+  ref=$(cat "$HERE/base-b35602e-workspace.txt" "$HERE/base-b35602e-nw31x.txt" | renamed | sort -u)
   lost=$(comm -23 <(echo "$ref") <(echo "$got"))
   if [ -z "$lost" ]; then echo "PASS regression_by_name ($(echo "$ref" | wc -l) names)"
   else bad regression_by_name "$(echo "$lost" | grep -c .) lost: $(echo $lost | head -c 1200)"; fi
