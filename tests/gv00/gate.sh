@@ -82,10 +82,12 @@ if on http; then
     --out "$OUT/http" --ref "$REF_BIN" --cand "$T/examples/model_node" --boot "$T/moirai-bootnode" \
     --mm "$OUT/metamodels" --ops "$HERE/model-ops.json" > "$OUT/http.log" 2>&1; code=$?
   [ $code = 2 ] && { echo "SETUP: http_diff.py: $(grep -E 'SETUP|Error' "$OUT/http.log" | head -n 3 | cut -c1-600)"; exit 2; }
+  # Each part is judged on its own lines; a script that did not reach its last line fails both.
+  done_=$(grep -cE '^GV00 HTTP (OK|FAIL)$' "$OUT/http.log")
   for part in http cluster; do
     n=$(grep -cE "^GV00 $part .* (PASS|FAIL)" "$OUT/http.log"); f=$(grep -E "^GV00 $part .* FAIL" "$OUT/http.log" | cut -c1-700)
-    if [ $code = 0 ] && [ "$n" -gt 0 ] && [ -z "$f" ]; then echo "PASS $part ($n verdicts)"
-    else bad $part "exit $code; $(echo "${f:-no verdict}" | head -n 4)"; fi
+    if [ "$done_" = 1 ] && [ "$n" -gt 0 ] && [ -z "$f" ]; then echo "PASS $part ($n verdicts)"
+    else bad $part "exit $code; $(echo "${f:-no verdict; $(tail -n 2 "$OUT/http.log" | cut -c1-300)}" | head -n 4)"; fi
   done
 else notrun http "GV00_PARTS=$PARTS"; notrun cluster "GV00_PARTS=$PARTS"; fi
 
