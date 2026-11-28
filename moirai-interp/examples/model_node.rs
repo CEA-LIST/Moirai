@@ -254,18 +254,16 @@ use moirai_netstack_http::{
 };
 use moirai_netstack_interp::{Factory, InterpReplica, Model, factory};
 use moirai_netstack_node::{BatchOutcome, BatchResult, OpResult};
+use moirai_netstack_start::dashboard::{DashboardConfig, DashboardSink, SnapshotRecord, now_ms};
 use moirai_netstack_transport::HashMap;
 use moirai_netstack_transport::any_transport::AnyTransport;
+use moirai_netstack_transport::discovery::{Discovery, DiscoveryConfig};
 use moirai_netstack_transport::transport::{CrdtTransport, PeerStatus, TransportError};
 use moirai_netstack_transport::transport_config::{TransportConfig, TransportKind};
-use moirai_network::dashboard::{
-    DashboardConfig, DashboardSink, EventRecord, SnapshotRecord, now_ms,
-};
-use moirai_network::discovery::{Discovery, DiscoveryConfig};
 use moirai_protocol::replica::with_network_id_validation;
 use moirai_semantics::{from_descriptor, metamodel_digest};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// How other replicas reach this one's replication listener.
@@ -522,12 +520,37 @@ struct MigrationPlan {
 
 /// Reporting to a `moirai-dashboard`, when `DASHBOARD_URL` is set.
 struct Dashboard {
-    sink: DashboardSink<ModelOp>,
+    sink: DashboardSink<EventRecord>,
     /// The operations submitted here and not yet reported, in order: each is
     /// one local delivery of the trace, in the same order.
     local: VecDeque<ModelOp>,
     last_report: Option<Instant>,
     last_state_render: Option<Instant>,
+}
+
+/// One delivery as model_node reports it: the fork's delivery trace in full,
+/// wider than netstack's own record, so the dashboard sees what it saw before.
+#[derive(Serialize)]
+struct EventRecord {
+    id: String,
+    origin: String,
+    seq: usize,
+    lamport: usize,
+    /// The replica's own clock at delivery.
+    ts_ms: u64,
+    local: bool,
+    applied: bool,
+    redundant_on_arrival: bool,
+    reset: bool,
+    /// The operations this delivery removed.
+    superseded: Vec<Superseded>,
+    op: Option<ModelOp>,
+}
+
+#[derive(Serialize)]
+struct Superseded {
+    id: String,
+    concurrent: bool,
 }
 
 /// A refusal answered with its status and sentence.
@@ -1576,7 +1599,10 @@ impl Plane {
                 superseded: delivery
                     .superseded
                     .into_iter()
-                    .map(|s| (format!("{}:{}", s.id.origin_id(), s.id.seq()), s.concurrent))
+                    .map(|s| Superseded {
+                        id: format!("{}:{}", s.id.origin_id(), s.id.seq()),
+                        concurrent: s.concurrent,
+                    })
                     .collect(),
                 id: format!("{origin}:{seq}"),
                 origin,

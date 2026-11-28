@@ -21,6 +21,7 @@ members = [
     "moirai-netstack-http",
     "moirai-netstack-router",
     "moirai-netstack-start",
+    "moirai-state-json",
 ]
 exclude = ["vendor"]
 

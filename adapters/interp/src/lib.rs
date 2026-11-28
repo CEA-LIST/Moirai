@@ -8,7 +8,6 @@ use moirai_interp::{ModelLog, ModelOp};
 use moirai_netstack::{
     LogId, LogPayload, Opaque, Progress, ReplicaFactory, ReplicaPort, decode_json,
 };
-use moirai_network::query::QueryableLog;
 use moirai_protocol::broadcast::{
     batch::Batch,
     internalizer::{Interner, Resolver, SharedInterner, lock_interner},
@@ -18,6 +17,7 @@ use moirai_protocol::broadcast::{
 };
 use moirai_protocol::event::Event;
 use moirai_protocol::replica::{IsReplica, Replica, ReplicaId, with_network_id_validation};
+use moirai_state_json::QueryableLog;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 

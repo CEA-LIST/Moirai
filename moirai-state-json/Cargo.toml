@@ -1,0 +1,12 @@
+[package]
+name = "moirai-state-json"
+edition = "2024"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "The JSON read of a log's state, for the model store's HTTP API"
+
+[dependencies]
+moirai-protocol = { path = "../moirai-protocol" }
+serde_json = "1.0"

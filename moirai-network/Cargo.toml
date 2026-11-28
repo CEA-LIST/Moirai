@@ -15,6 +15,7 @@ path = "src/lib.rs"
 [dependencies]
 moirai-crdt = { path = "../moirai-crdt", features = ["serde"] }
 moirai-protocol = { path = "../moirai-protocol", features = ["serde"] }
+moirai-state-json = { path = "../moirai-state-json" }
 rustc-hash = "2.1.1"
 serde = { version = "1.0", features = ["derive"] }
 # Node boundaries use json_decode's own depth limit instead of serde's 128.

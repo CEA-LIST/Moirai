@@ -1826,10 +1826,12 @@ dependencies = [
  "moirai-netstack-http",
  "moirai-netstack-interp",
  "moirai-netstack-node",
+ "moirai-netstack-start",
  "moirai-netstack-transport",
  "moirai-network",
  "moirai-protocol",
  "moirai-semantics",
+ "moirai-state-json",
  "quick-xml",
  "rand 0.10.3",
  "rand_chacha 0.10.0",
@@ -1901,6 +1903,7 @@ dependencies = [
  "moirai-network",
  "moirai-protocol",
  "moirai-semantics",
+ "moirai-state-json",
  "serde",
  "serde_json",
 ]
@@ -1970,6 +1973,7 @@ dependencies = [
  "flate2",
  "moirai-crdt",
  "moirai-protocol",
+ "moirai-state-json",
  "reqwest",
  "rustc-hash",
  "serde",
@@ -2022,6 +2026,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "smallvec",
+]
+
+[[package]]
+name = "moirai-state-json"
+version = "0.8.3"
+dependencies = [
+ "moirai-protocol",
+ "serde_json",
 ]
 
 [[package]]

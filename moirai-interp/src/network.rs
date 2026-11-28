@@ -2,12 +2,12 @@
 //!
 //! # Why the impl is here and not there
 //!
-//! `QueryableLog` is `moirai-network`'s trait and [`ModelLog`] is this
+//! `QueryableLog` is `moirai-state-json`'s trait and [`ModelLog`] is this
 //! crate's type, so the orphan rule allows the impl in either crate and in no
-//! third one. Writing it there would mean `moirai-network` naming a model
+//! third one. Writing it there would mean `moirai-state-json` naming a model
 //! log, which is exactly what criterion I-A10 forbids; writing it here costs
-//! one optional dependency and no concept at all. `moirai-network` depends on
-//! `moirai-crdt` and `moirai-protocol`, never on this crate, so the edge
+//! one optional dependency and no concept at all. `moirai-state-json` depends
+//! on `moirai-protocol` and `serde_json`, never on this crate, so the edge
 //! added here closes no cycle.
 //!
 //! Behind the `network` feature, off by default: every other test in this
@@ -28,10 +28,10 @@
 //! so a reader that wants a plain document, a JSON model's above all, keeps
 //! getting exactly that.
 
-use moirai_network::query::QueryableLog;
 use moirai_protocol::broadcast::tcsb::Tcsb;
 use moirai_protocol::data_type::query::Read;
 use moirai_protocol::replica::{IsReplica, Replica};
+use moirai_state_json::QueryableLog;
 use serde_json::Value;
 
 use crate::eval::read_identified;

@@ -12,7 +12,7 @@ description = "One log that merges any metamodel a MetamodelSemantics table can 
 moirai-protocol = { path = "../moirai-protocol" }
 moirai-crdt = { path = "../moirai-crdt" }
 moirai-semantics = { path = "../moirai-semantics" }
-moirai-network = { path = "../moirai-network", optional = true }
+moirai-state-json = { path = "../moirai-state-json", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0.128" }
 quick-xml = "0.42.0"
@@ -40,8 +40,12 @@ zenoh = { version = "=1.10.1", default-features = false, features = ["transport_
 moirai-netstack = { path = "../moirai-netstack" }
 moirai-netstack-node = { path = "../moirai-netstack-node" }
 moirai-netstack-http = { path = "../moirai-netstack-http" }
-moirai-netstack-transport = { path = "../moirai-netstack-transport" }
+# model_node takes discovery and the dashboard sink from netstack (NW.32).
+moirai-netstack-transport = { path = "../moirai-netstack-transport", features = ["bootnode"] }
+moirai-netstack-start = { path = "../moirai-netstack-start", features = ["dashboard"] }
 moirai-netstack-interp = { path = "../adapters/interp" }
+# The feature-network tests drive moirai-network's GenericNode and its messages.
+moirai-network = { path = "../moirai-network" }
 
 [[example]]
 name = "model_node"
@@ -111,5 +115,5 @@ serde = ["moirai-protocol/serde", "moirai-crdt/serde"]
 # not compile.
 sink = ["moirai-protocol/sink", "moirai-crdt/sink"]
 fuzz = ["dep:moirai-fuzz", "dep:rand", "test_utils", "moirai-semantics/deepsize"]
-network = ["dep:moirai-network", "serde"]
+network = ["dep:moirai-state-json", "serde"]
 test_utils = ["dep:deepsize", "moirai-protocol/test_utils", "moirai-crdt/test_utils"]
