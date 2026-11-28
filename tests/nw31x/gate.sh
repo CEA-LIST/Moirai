@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
 # NW.31x gate (vault spec/items/NW.31x.md). Six checks, each PASS or FAIL:
-#  1 change_set: since b35602e only model_node.rs, moirai-interp's manifest, the
+#  1 change_set: since 1251af7 (round 2; NW.31y merged) only model_node.rs, moirai-interp's manifest, the
 #    interp adapter, the netstack crates' src and manifests (moirai-netstack's
 #    wire v1 files excepted), Cargo.lock and README.md change; the oracle is as
 #    at its commit.
-#  2 lock_keeps_every_b35602e_entry: no package of b35602e's lock is lost or
+#  2 lock_keeps_every_base_entry: no package of 1251af7's lock is lost or
 #    moved to another version.
 #  3 structure: the model_node binary holds no symbol of moirai-network's node,
 #    HTTP API or transports, and holds the netstack node, the netstack
-#    transports and the interp adapter's port (nm, debug build).
+#    transports and the interp adapter's port (nm, debug build). One symbol is
+#    allowed (round 2, Cam's D4): moirai_network::workload::state_digest, which
+#    the dashboard module (dashboard.rs:391) calls; nothing else of workload.
 #  4 oracle_tests: every NW.31x oracle test passes, by name.
-#  5 regression_by_name: every test that passed at b35602e
-#    (base-b35602e-names.txt) passes, in the same runs.
+#  5 regression_by_name: every test that passed at 1251af7
+#    (base-1251af7-names.txt) passes, in the same runs.
 #  6 fmt: rustfmt --check on every changed .rs file.
 # Exit 0 only when all pass, 1 when one fails, 2 on a set-up error. Takes
 # cargo.lock and then nodes.lock itself: never wrap it in either.
 # NW31X_BASE=1 runs the builds and check 5's runs only and writes the base
-# lists (run on an export of b35602e). NW31X_QUICK=1 runs checks 1 to 4 and 6
+# list (run on a checkout of 1251af7); the HTTP reference stays model_node-b35602e.
+# NW31X_QUICK=1 runs checks 1 to 4 and 6
 # with only the oracle's test targets, marks 5 NOT RUN and never passes.
 set -uo pipefail
 export LC_ALL=C CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
@@ -32,7 +35,8 @@ export TMPDIR=$LOCKS/NW.27/work/nw31x
 export ED16A_DESCRIPTOR=$ROOT/moirai-interp/tests/fixtures/ed16a/notation.metamodel.json
 export NW27_LOOPBACK_SHIM=$LOCKS/NW.31x/loopback.so
 T=$CARGO_TARGET_DIR/debug
-BASE=b35602e
+BASE=1251af7
+NAMES=tests/nw31x/base-1251af7-names.txt
 REF_BIN=${NW31X_REF_BIN:-$LOCKS/bin/model_node-b35602e}
 REF_SHA=4258d22d7d687019dff301cafea2549c02c74eae7c9ca2b594bcaa3bf8734bf6
 mkdir -p "$OUT" "$TMPDIR" "$CARGO_TARGET_DIR" || exit 2
@@ -74,7 +78,7 @@ regression() {
 if [ "${NW31X_BASE:-}" = 1 ]; then
   git rev-parse HEAD > "$OUT/head-before.txt" 2>/dev/null || echo "export of $BASE" > "$OUT/head-before.txt"
   regression
-  cp "$OUT/regression-names.txt" tests/nw31x/base-b35602e-names.txt
+  cp "$OUT/regression-names.txt" "$NAMES"
   echo "BASE written"; exit 0
 fi
 [ -f "$REF_BIN" ] && [ "$(sha256sum < "$REF_BIN" | cut -c1-64)" = "$REF_SHA" ] || { echo "SETUP: $REF_BIN is not the pinned reference model_node"; exit 2; }
@@ -94,11 +98,11 @@ else echo "PASS change_set"; fi
 # 2
 entries() { awk '/^name = /{n=$3} /^version = /{print n, $3}' | sort -u; }
 lost=$(comm -23 <(git show "$BASE:Cargo.lock" | entries) <(entries < Cargo.lock))
-if [ -z "$lost" ]; then echo "PASS lock_keeps_every_b35602e_entry"; else bad lock_keeps_every_b35602e_entry "$(echo $lost | head -c 400)"; fi
+if [ -z "$lost" ]; then echo "PASS lock_keeps_every_base_entry"; else bad lock_keeps_every_base_entry "$(echo $lost | head -c 400)"; fi
 
 # 3
 nm -C --defined-only "$T/examples/model_node" > "$OUT/symbols.txt" 2>/dev/null || { echo "SETUP: nm failed"; exit 2; }
-old=$(grep -cE 'moirai_network::(generic|http_api|state_transfer|any_transport|composite|direct_transport|relay_transport|tcp_transport|zenoh_transport|transport|transport_config|log_replica|message|workload)::' "$OUT/symbols.txt")
+old=$(grep -E 'moirai_network::(generic|http_api|state_transfer|any_transport|composite|direct_transport|relay_transport|tcp_transport|zenoh_transport|transport|transport_config|log_replica|message|workload)::' "$OUT/symbols.txt" | grep -cvE ' moirai_network::workload::state_digest$')
 need=""
 for p in 'moirai_netstack_node::Node<moirai_netstack_interp::.*>::handle_transport_message' 'moirai_netstack_transport::' \
          'moirai_netstack_interp::InterpReplica as moirai_netstack::[a-z_:]*ReplicaPort>::adopt_transfer' \
@@ -120,9 +124,9 @@ got=$(awk '{print $1, $NF}' "$OUT/regression-names.txt" | sort -u)
 missing=$(comm -23 <(echo "$want") <(echo "$got"))
 if [ -z "$missing" ]; then echo "PASS oracle_tests ($(echo "$want" | wc -l) of $(echo "$want" | wc -l))"
 else bad oracle_tests "$(echo "$missing" | grep -c .) of $(echo "$want" | wc -l) not ok: $(echo $missing | head -c 600)"; fi
-lost=$(comm -23 tests/nw31x/base-b35602e-names.txt "$OUT/regression-names.txt")
+lost=$(comm -23 "$NAMES" "$OUT/regression-names.txt")
 if [ "${NW31X_QUICK:-}" = 1 ]; then echo "NOT RUN regression_by_name (NW31X_QUICK)"; fail=1
-elif [ -z "$lost" ]; then echo "PASS regression_by_name ($(wc -l < tests/nw31x/base-b35602e-names.txt) names)"
+elif [ -z "$lost" ]; then echo "PASS regression_by_name ($(wc -l < "$NAMES") names)"
 else bad regression_by_name "$(echo "$lost" | grep -c .) lost: $(echo $lost | head -c 1200)"; fi
 # 6
 rs=$(grep -E '\.rs$' <<<"$changed")
