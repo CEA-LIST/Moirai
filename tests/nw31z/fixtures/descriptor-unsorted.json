@@ -1,0 +1,15 @@
+{
+  "package": "nw31z",
+  "nsURI": "urn:nw31z:order",
+  "formatVersion": 2,
+  "rootClasses": ["Zone"],
+  "enums": {"Tone": ["ZETA", "ALPHA"], "Level": ["HIGH", "LOW"]},
+  "classes": {
+    "Zone": {
+      "superTypes": [],
+      "attributes": {"title": {"type": "EString", "lowerBound": 0}, "code": {"upperBound": 1, "type": "EInt"}},
+      "references": [{"name": "parts", "type": "Part", "containment": true}, {"type": "Zone", "name": "next"}]
+    },
+    "Part": {"label": "éte \"quoted\" \u00e0", "abstract": false}
+  }
+}
