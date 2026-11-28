@@ -26,16 +26,31 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 /// An application's own routes. Called only for a path the crate does not
-/// route, with the method uppercase and the path as requested; `None` is the
-/// catch-all 404.
+/// route, or one the application claimed ([`HttpApi::start_claiming`]), with
+/// the method uppercase and the path as requested; `None` is the catch-all 404.
 pub trait Routes<F: ReplicaFactory, T: CrdtTransport> {
     fn answer(
+        &mut self,
+        _node: &mut Node<F, T>,
+        _method: &str,
+        _path: &str,
+        _body: &str,
+    ) -> Option<(u16, Value)> {
+        None
+    }
+
+    /// The whole answer, headers and body text included; [`Self::answer`]'s
+    /// value as JSON unless an application gives its own.
+    fn reply(
         &mut self,
         node: &mut Node<F, T>,
         method: &str,
         path: &str,
         body: &str,
-    ) -> Option<(u16, Value)>;
+    ) -> Option<Answer> {
+        self.answer(node, method, path, body)
+            .map(|(status, value)| json_answer(status, &value))
+    }
 
     /// `POST /api/leave`: the application's answer when it has a session to
     /// leave, `None` for the launcher's "discovery is not enabled" answer.
@@ -43,6 +58,25 @@ pub trait Routes<F: ReplicaFactory, T: CrdtTransport> {
         None
     }
 }
+
+/// How a caller of a route an application claimed is answered when the event
+/// loop did not take the request in time, as the crate answers its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takeover {
+    /// A 504 `timeout`.
+    Read,
+    /// A 504 that says the operation was not and never will be applied.
+    Op,
+    /// The same for a batch, counting the body's `ops`.
+    Batch,
+    /// `{"success": false, "message": "timeout"}`.
+    Control,
+}
+
+/// The routes an application answers in place of the crate's: the method
+/// uppercase and the path as requested; `None` leaves the request to the
+/// crate.
+pub type Claims = fn(&str, &str) -> Option<Takeover>;
 
 /// No application routes: every path the crate does not route is a 404.
 impl<F: ReplicaFactory, T: CrdtTransport> Routes<F, T> for () {
@@ -75,12 +109,26 @@ impl HttpApi {
         default_log: LogId,
         timeout: Duration,
     ) -> Self {
+        Self::start_claiming(listener, replica_id, default_log, timeout, |_, _| None)
+    }
+
+    /// [`Self::start`], with the routes `claims` names answered by the
+    /// application's [`Routes`] instead of the crate, after the origin and
+    /// content-type checks every request passes.
+    pub fn start_claiming(
+        listener: TcpListener,
+        replica_id: &str,
+        default_log: LogId,
+        timeout: Duration,
+        claims: Claims,
+    ) -> Self {
         let jobs = Arc::new(Mutex::new(VecDeque::new()));
         let inner = Arc::new(Inner {
             replica_id: replica_id.to_string(),
             default_log,
             timeout,
             origins: OriginPolicy::from_env(),
+            claims,
             jobs: jobs.clone(),
         });
         thread::spawn(move || {
@@ -133,6 +181,8 @@ struct Inner {
     timeout: Duration,
     /// Which browser origins are answered, read once at start.
     origins: OriginPolicy,
+    /// The routes the application answers itself.
+    claims: Claims,
     jobs: Arc<Mutex<VecDeque<Job>>>,
 }
 
@@ -228,6 +278,8 @@ impl Inner {
                 headers: Vec::new(),
                 body: String::new(),
             }
+        } else if let Some(takeover) = (self.claims)(method.as_str(), &path) {
+            self.take_over(takeover, &method, &path, &mut request)
         } else {
             self.route(&method, &path, &mut request)
         };
@@ -400,6 +452,38 @@ impl Inner {
         }
     }
 
+    /// A claimed route, handed to the application's [`Routes`] on the loop.
+    fn take_over(
+        &self,
+        takeover: Takeover,
+        method: &Method,
+        path: &str,
+        request: &mut Request,
+    ) -> Answer {
+        let body = match read_body(request) {
+            Ok(body) => body,
+            Err(answer) => return answer,
+        };
+        let expiry = match takeover {
+            Takeover::Read => Expiry::Read,
+            Takeover::Op => Expiry::Op,
+            Takeover::Control => Expiry::Control,
+            Takeover::Batch => Expiry::Batch(
+                serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|batch| batch.get("ops")?.as_array().map(Vec::len))
+                    .unwrap_or(0),
+            ),
+        };
+        self.dispatch(
+            Work::Extension,
+            method.to_string(),
+            path.to_string(),
+            body,
+            expiry,
+        )
+    }
+
     /// Hand one request to the event loop and wait for it, settling the
     /// deadline through its claim: a 504 only when the loop had not taken it,
     /// which it then skips; one taken in time is answered with what the loop
@@ -455,10 +539,9 @@ where
     R: Routes<F, T>,
 {
     match work {
-        Work::Extension => match routes.answer(node, method, path, body) {
-            Some((status, value)) => json_answer(status, &value),
-            None => not_found(),
-        },
+        Work::Extension => routes
+            .reply(node, method, path, body)
+            .unwrap_or_else(not_found),
         Work::State => {
             let log = node.log_id().clone();
             match node.hosted(&log) {
@@ -749,11 +832,13 @@ fn depth(value: &Value) -> usize {
     maximum
 }
 
-/// One reply, before the transport's headers are added.
-struct Answer {
-    status: u16,
-    headers: Vec<(&'static str, String)>,
-    body: String,
+/// One reply, before the transport's headers are added: a `Content-Type` of
+/// JSON unless the status is 204, and the CORS headers.
+pub struct Answer {
+    pub status: u16,
+    pub headers: Vec<(&'static str, String)>,
+    /// Sent as it is.
+    pub body: String,
 }
 
 type Reply = Response<Cursor<Vec<u8>>>;
@@ -773,7 +858,7 @@ fn reply_of(answer: Answer) -> Reply {
     reply
 }
 
-fn json_answer(status: u16, body: &Value) -> Answer {
+pub fn json_answer(status: u16, body: &Value) -> Answer {
     Answer {
         status,
         headers: Vec::new(),
@@ -781,15 +866,15 @@ fn json_answer(status: u16, body: &Value) -> Answer {
     }
 }
 
-fn error(status: u16, message: impl Display) -> Answer {
+pub fn error(status: u16, message: impl Display) -> Answer {
     json_answer(status, &json!({ "error": message.to_string() }))
 }
 
-fn not_found() -> Answer {
+pub fn not_found() -> Answer {
     error(404, "not found")
 }
 
-fn op_answer(result: &OpResult) -> Answer {
+pub fn op_answer(result: &OpResult) -> Answer {
     match serde_json::to_string(result) {
         Ok(body) => Answer {
             status: 200,
@@ -801,7 +886,7 @@ fn op_answer(result: &OpResult) -> Answer {
 }
 
 /// A batch's answer, with the status its outcome maps to.
-fn batch_answer(result: &BatchResult) -> Answer {
+pub fn batch_answer(result: &BatchResult) -> Answer {
     let status = match result.outcome {
         BatchOutcome::Applied => 200,
         BatchOutcome::Stale => 409,
@@ -823,7 +908,7 @@ fn batch_answer(result: &BatchResult) -> Answer {
 /// `base`. `no-store` because a model's state is never the same resource twice
 /// for long, and a cached copy would come with a version the batch would then
 /// be refused over.
-fn state_answer(state: Value, version: Option<String>) -> Answer {
+pub fn state_answer(state: Value, version: Option<String>) -> Answer {
     let mut headers = Vec::new();
     if let Some(version) = version {
         headers.push(("ETag", format!("\"{version}\"")));

@@ -1,9 +1,9 @@
 //! What the library needs from a replica, and the application's hooks
 //! (NW.31 design, sections 2 and 4). No Moirai type appears here.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::LogId;
+use crate::{LogId, LogPayload};
 
 /// A payload the replica produces and only the replica reads.
 pub type Opaque = Value;
@@ -50,6 +50,54 @@ pub trait ReplicaPort {
     /// A state transfer for `requester`; `None` when the replica offers none.
     fn snapshot_for(&mut self, _requester: &str) -> Option<Result<Opaque, String>> {
         None
+    }
+
+    /// The body of a `SyncRequest` for `log_id`.
+    fn sync_body(&self, log_id: &LogId) -> Opaque {
+        json!({ "log_id": log_id.as_str(), "frontier": self.frontier() })
+    }
+
+    /// The frontier a `SyncRequest` body carries, as `ops_since` takes it.
+    fn frontier_in(&self, since: &Opaque) -> Opaque {
+        since.get("frontier").cloned().unwrap_or(Value::Null)
+    }
+
+    /// One `Batch` body for `log_id`: the events of one `submit_batch`, or
+    /// one `ops_since` answer.
+    fn batch_body(&self, log_id: &LogId, payloads: &[Opaque]) -> Opaque {
+        json!({ "log_id": log_id.as_str(), "events": payloads })
+    }
+
+    /// The payloads of a `Batch` body, each handed to `apply_remote` in order.
+    fn batch_payloads(&self, batch: Opaque) -> Vec<Opaque> {
+        match batch.get("events").cloned() {
+            Some(Value::Array(payloads)) => payloads,
+            other => vec![other.unwrap_or(Value::Null)],
+        }
+    }
+
+    /// A state transfer for `requester`: the snapshot and the log beside it.
+    fn state_transfer(&mut self, requester: &str) -> Option<Result<(Opaque, LogPayload), String>> {
+        self.snapshot_for(requester)
+            .map(|snapshot| snapshot.map(|snapshot| (snapshot, LogPayload::Plain(Value::Null))))
+    }
+
+    /// Whether adopting `snapshot` would order the members differently from
+    /// the table this replica may share with its node's other logs: the node
+    /// turns such a transfer away while another of its logs holds anything.
+    fn reorders_members(&self, _snapshot: &Opaque) -> bool {
+        false
+    }
+
+    /// Adopt a donor's state transfer; the node calls it only while the log has
+    /// no history.
+    fn adopt_transfer(
+        &mut self,
+        from: &str,
+        snapshot: Opaque,
+        _log: LogPayload,
+    ) -> Result<(), String> {
+        self.apply_remote(from, snapshot)
     }
 
     /// Submits in order and stops at the first refusal: the applied count,

@@ -1,8 +1,8 @@
 //! Wire v1: 601c887's frames, with the replica's payloads opaque.
 //!
 //! Tags and field names are 601c887's, so a frame encodes to the bytes a
-//! 601c887 node writes. Key order inside opaque payloads is kept by
-//! serde_json's `preserve_order`.
+//! 601c887 node writes. Key order inside opaque payloads is not part of
+//! wire v1: serde_json writes their keys sorted.
 
 use std::fmt;
 
