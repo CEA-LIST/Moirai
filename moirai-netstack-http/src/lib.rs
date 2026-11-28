@@ -850,25 +850,10 @@ fn reply_of(answer: Answer) -> Reply {
 }
 
 pub fn json_answer(status: u16, body: &Value) -> Answer {
-    let mut body = body.clone();
-    sort_keys(&mut body);
     Answer {
         status,
         headers: Vec::new(),
         body: body.to_string(),
-    }
-}
-
-/// Put every object's keys in order, as 601c887's serde_json wrote them:
-/// moirai-netstack turns `preserve_order` on for the whole binary.
-fn sort_keys(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.sort_keys();
-            map.values_mut().for_each(sort_keys);
-        }
-        Value::Array(items) => items.iter_mut().for_each(sort_keys),
-        _ => (),
     }
 }
 
@@ -914,8 +899,7 @@ pub fn batch_answer(result: &BatchResult) -> Answer {
 /// `base`. `no-store` because a model's state is never the same resource twice
 /// for long, and a cached copy would come with a version the batch would then
 /// be refused over.
-pub fn state_answer(mut state: Value, version: Option<String>) -> Answer {
-    sort_keys(&mut state);
+pub fn state_answer(state: Value, version: Option<String>) -> Answer {
     let mut headers = Vec::new();
     if let Some(version) = version {
         headers.push(("ETag", format!("\"{version}\"")));
