@@ -51,6 +51,12 @@ pub trait Routes<F: ReplicaFactory, T: CrdtTransport> {
         self.answer(node, method, path, body)
             .map(|(status, value)| json_answer(status, &value))
     }
+
+    /// `POST /api/leave`: the application's answer when it has a session to
+    /// leave, `None` for the launcher's "discovery is not enabled" answer.
+    fn leave(&mut self) -> Option<OpResult> {
+        None
+    }
 }
 
 /// How a caller of a route an application claimed is answered when the event
@@ -558,10 +564,13 @@ where
         )),
         Work::Resume(peer) => op_answer(&node.resume_peer(&peer)),
         Work::ResumeAll => op_answer(&resume_all(node)),
-        Work::Leave => op_answer(&OpResult {
-            success: false,
-            message: "discovery is not enabled; nothing to leave".to_string(),
-        }),
+        Work::Leave => match routes.leave() {
+            Some(result) => op_answer(&result),
+            None => op_answer(&OpResult {
+                success: false,
+                message: "discovery is not enabled; nothing to leave".to_string(),
+            }),
+        },
         Work::Op(op) => op_answer(&node.submit_op(None, op)),
         Work::Ops { ops, base } => batch_answer(&node.submit_batch(None, ops, base.as_deref())),
         Work::ModelState(id) => match node.hosted(&id) {
