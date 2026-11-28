@@ -9,7 +9,7 @@
 #  3 http, 4 cluster: tests/gv00/http_diff.py against model_node-112289a (sha256 pinned) on
 #    NW.34's three churn schedules, in a network namespace with only loopback.
 #  5 editor: the model editor's 7 targeted e2e files (../model-editor) against this model_node
-#    with MOIRAI_GOVERNANCE=off: 7 files passed, no test skipped, no E2E-SKIP line.
+#    with MOIRAI_GOVERNANCE=off: 7 files passed, no skip but nw02Ports' base-only arm, no E2E-SKIP.
 #  6 cost: registered as deferred to S5 (the spec); always NOT RUN, not counted.
 # Exit 0 only when 0 to 5 all pass; 1 when one fails or is not run; 2 on a set-up error.
 # GV00_PARTS (comma list of bytes,names,http,editor) runs those only and never passes (arms
@@ -92,14 +92,18 @@ else notrun http "GV00_PARTS=$PARTS"; notrun cluster "GV00_PARTS=$PARTS"; fi
 # 5
 if on editor; then
   [ -x "$EDITOR/node_modules/.bin/vitest" ] || { echo "SETUP: no vitest in $EDITOR"; exit 2; }
-  mkdir -p "$OUT/editor-tmp" || exit 2
-  (cd "$EDITOR" && env -u MOIRAI_GOVERNANCE_GENESIS TMPDIR="$OUT/editor-tmp" MOIRAI_GOVERNANCE=off MOIRAI_E2E_NODE_BIN="$T/examples/model_node" \
+  # Browser profiles and Chrome's singleton socket go to TMPDIR: a short path (the socket's is
+  # capped near 108 bytes), deleted after the run.
+  etmp=$(mktemp -d "$LOCKS/GV.00/e.XXXX") || exit 2
+  (cd "$EDITOR" && env -u MOIRAI_GOVERNANCE_GENESIS TMPDIR="$etmp" MOIRAI_GOVERNANCE=off MOIRAI_E2E_NODE_BIN="$T/examples/model_node" \
     flock "$LOCKS/nodes.lock" timeout 3000 npx vitest run --config vitest.e2e.config.ts "${E2E[@]}") > "$OUT/editor.log" 2>&1; code=$?
-  rm -rf "$OUT/editor-tmp"
+  rm -rf "$etmp"
   files=$(grep -E '^ *Test Files ' "$OUT/editor.log" | tail -n 1); tests=$(grep -E '^ *Tests ' "$OUT/editor.log" | tail -n 1)
-  if [ $code = 0 ] && grep -qE "Test Files +${#E2E[@]} passed \(${#E2E[@]}\)" <<<"$files" && ! grep -qiE 'skipped|todo' <<<"$tests" && ! grep -q 'E2E-SKIP' "$OUT/editor.log"
+  # The one skip allowed: nw02Ports' base-only arm, it.runIf(NW02_BASE === '1').
+  skips=$(grep -E '^ *↓ ' "$OUT/editor.log" | grep -v ' nw02_base_ts_ports_picked_by_the_harness_collide_under_the_same_neighbour$')
+  if [ $code = 0 ] && grep -qE "Test Files +${#E2E[@]} passed \(${#E2E[@]}\)" <<<"$files" && [ -z "$skips" ] && ! grep -qi 'todo' <<<"$tests" && ! grep -q 'E2E-SKIP' "$OUT/editor.log"
   then echo "PASS editor ($files; $tests)"
-  else bad editor "exit $code; $files; $tests; $(grep -E 'FAIL|E2E-SKIP' "$OUT/editor.log" | head -n 4 | cut -c1-300)"; fi
+  else bad editor "exit $code; $files; $tests; skips: $(echo $skips | head -c 200); $(grep -E 'FAIL|E2E-SKIP' "$OUT/editor.log" | head -n 4 | cut -c1-300)"; fi
 else notrun editor "GV00_PARTS=$PARTS"; fi
 
 echo "NOT RUN cost: deferred to S5 (spec part 6), not counted"
