@@ -105,6 +105,16 @@
 //!   the replication listener holds>`, which is `LISTEN_PORT` unless that is 0
 //! - `RECONCILE_SECS` — re-register interval, default `5`
 //!
+//! # Governance
+//!
+//! `MOIRAI_GOVERNANCE` is `off` (unset or empty), `lite` or `signed` (refused
+//! on this build, which lacks the feature `gov-crypto`). Under `lite`,
+//! `MOIRAI_GOVERNANCE_GENESIS` names a genesis minted by gov_bootstrap, the
+//! session is its hash (an explicit `SESSION_ID` must equal it), and the node
+//! hosts the governance log G beside its model logs: `GET /api/governance`,
+//! `POST /api/governance/admit` `{principal, role}` and `/revoke` `{principal}`.
+//! Model logs do not read the fold yet. A genesis set while off is refused.
+//!
 //! # Monitoring
 //!
 //! Set `DASHBOARD_URL` to have the replica post what it delivers, and what the
@@ -245,9 +255,12 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use moirai_governance::policy::{Credential, Role};
+use moirai_governance::{GenesisCertificate, GovOp, Principal, SignedGovOp};
 use moirai_interp::ModelOp;
 use moirai_interp::migrate::{adapter_refusal, migrate, rebase};
 use moirai_netstack::{LogId, ReplicaPort, decode_json};
+use moirai_netstack_governed::{Governed, GovernedFactory, governed};
 use moirai_netstack_http::{
     Answer, HttpApi, Routes, Takeover, batch_answer, error, json_answer, not_found, op_answer,
     state_answer,
@@ -439,7 +452,7 @@ const MAX_OPERATION_DEPTH: usize = 768;
 
 /// The node: the library's, over the interp adapter and the transport
 /// `MOIRAI_TRANSPORT` names.
-type Node = moirai_netstack_node::Node<Factory, AnyTransport>;
+type Node = moirai_netstack_node::Node<GovernedFactory<Factory>, AnyTransport>;
 
 /// A metamodel descriptor the node serves: the key a registration's
 /// `metamodel_id` resolves to, what `GET /api/metamodels` lists for it
@@ -656,10 +669,12 @@ struct Plane {
     discovery: Option<Discovery>,
     dashboard: Option<Dashboard>,
     started_at: Instant,
+    /// G's log id when governance is on.
+    governance: Option<LogId>,
 }
 
 fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<&'a InterpReplica> {
-    node.hosted(log_id)
+    node.hosted(log_id).and_then(Governed::model)
 }
 
 impl Plane {
@@ -673,7 +688,59 @@ impl Plane {
             discovery: None,
             dashboard: None,
             started_at: Instant::now(),
+            governance: None,
         }
+    }
+
+    /// `GET /api/governance`: G as this node holds it.
+    fn governance_view(node: &Node, gov: &LogId) -> Answer {
+        match node.hosted(gov).and_then(Governed::gov) {
+            Some(log) => {
+                let mut view = log.describe();
+                view["mode"] = json!("lite");
+                json_answer(200, &view)
+            }
+            None => not_found(),
+        }
+    }
+
+    /// `POST /api/governance/admit` or `/revoke`: this replica's op on its heads.
+    fn governance_op(node: &mut Node, gov: &LogId, verb: &str, body: &str) -> Answer {
+        #[derive(Deserialize)]
+        struct Body {
+            principal: String,
+            role: Option<String>,
+        }
+        let Body { principal, role } = match serde_json::from_str(body) {
+            Ok(body) => body,
+            Err(e) => return error(400, format!("expected {{principal, role}}: {e}")),
+        };
+        let Some(principal) = Principal::new(principal) else {
+            return error(400, "an empty principal");
+        };
+        let op = match (
+            verb,
+            role.as_deref().map(str::to_ascii_lowercase).as_deref(),
+        ) {
+            ("revoke", _) => GovOp::Revoke { principal },
+            (_, Some(role @ ("admin" | "member" | "observer"))) => GovOp::Approve {
+                principal,
+                role: match role {
+                    "admin" => Role::Admin,
+                    "member" => Role::Member,
+                    _ => Role::Observer,
+                },
+                credential: Credential::Human,
+            },
+            (_, role) => {
+                return error(
+                    400,
+                    format!("role {role:?} is not admin, member or observer"),
+                );
+            }
+        };
+        let op = serde_json::to_value(op).expect("a governance op serializes");
+        op_answer(&node.apply_op_to(gov, op))
     }
 
     /// Serve one more descriptor, now: `added: false` when this key is held.
@@ -1817,10 +1884,18 @@ impl Plane {
     }
 }
 
-impl Routes<Factory, AnyTransport> for Plane {
+impl Routes<GovernedFactory<Factory>, AnyTransport> for Plane {
     fn reply(&mut self, node: &mut Node, method: &str, path: &str, body: &str) -> Option<Answer> {
         let segments: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+        // Off, the governance paths fall through to the 404 they always had.
+        let gov = self.governance.clone();
         Some(match (method, segments.as_slice()) {
+            ("GET", ["api", "governance"]) if gov.is_some() => {
+                Self::governance_view(node, gov.as_ref()?)
+            }
+            ("POST", ["api", "governance", verb @ ("admit" | "revoke")]) if gov.is_some() => {
+                Self::governance_op(node, gov.as_ref()?, verb, body)
+            }
             ("GET", ["api", "metamodel"]) => self.descriptor_for(None),
             ("GET", ["api", "metrics"]) => json_answer(200, &self.metrics(node)),
             ("GET", ["api", "operations"]) => json_answer(200, &Self::operations(node)),
@@ -2014,19 +2089,25 @@ fn open_node(
     members: &[String],
     transport: AnyTransport,
     log_id: LogId,
+    genesis: Option<&GenesisCertificate>,
 ) -> Node {
     for member in members {
         if let Err(error) = moirai_protocol::replica::validate_replica_id(member) {
             panic!("{error}");
         }
     }
-    Node::new(
-        factory(),
+    let mut node = Node::new(
+        governed(factory(), genesis.cloned()),
         replica_id,
         &member_refs(members),
         transport,
         log_id,
-    )
+    );
+    if let Some(genesis) = genesis {
+        node.host_log(moirai_netstack_governed::log_id(&genesis.session_id()))
+            .expect("G is the only log hosted beside the default one");
+    }
+    node
 }
 
 /// The transport under `MOIRAI_TRANSPORT=zenoh`, or the end of the process
@@ -2060,6 +2141,7 @@ fn zenoh_or_exit(
 /// - `ZENOH_MODE=client` listens on no port, so with `LISTEN_PORT=0` and
 ///   `PEERS_FILE` the port is reserved with a listener, reported, and
 ///   released, as before.
+#[allow(clippy::too_many_arguments)] // main's start-up settings, each read once
 fn start_zenoh(
     replica_id: &str,
     listen_port: u16,
@@ -2068,6 +2150,7 @@ fn start_zenoh(
     ports_file: Option<&Path>,
     peers_file: Option<&Path>,
     log_id: LogId,
+    genesis: Option<&GenesisCertificate>,
 ) -> Started {
     let id = replica_id.to_string();
     let client = TransportConfig::from_env().is_ok_and(|config| config.is_client());
@@ -2155,12 +2238,88 @@ fn start_zenoh(
             (transport, members, listen_port, http_listener, http_port)
         }
     };
-    let node = open_node(id, &members, transport, log_id);
+    let node = open_node(id, &members, transport, log_id, genesis);
     Started {
         node,
         listen_port,
         http_listener,
         http_port,
+    }
+}
+
+/// End the process at start, naming the configuration error.
+fn refuse(replica_id: &str, why: impl std::fmt::Display) -> ! {
+    eprintln!("[{replica_id}] {why}");
+    std::process::exit(1);
+}
+
+/// `MOIRAI_GOVERNANCE` and its genesis, read before anything binds: the
+/// genesis when lite, `None` when off, and the end of the process on any
+/// configuration error (plan D3 section 4).
+fn governance(replica_id: &str) -> Option<GenesisCertificate> {
+    let genesis = env::var_os("MOIRAI_GOVERNANCE_GENESIS").filter(|path| !path.is_empty());
+    let mode = env::var_os("MOIRAI_GOVERNANCE").map(|mode| mode.to_string_lossy().into_owned());
+    match mode.as_deref() {
+        None | Some("" | "off") => {
+            if let Some(path) = genesis {
+                refuse(
+                    replica_id,
+                    format!(
+                        "MOIRAI_GOVERNANCE_GENESIS is set ({}) while MOIRAI_GOVERNANCE is off; \
+                         set MOIRAI_GOVERNANCE=lite to govern, or unset the genesis",
+                        Path::new(&path).display()
+                    ),
+                );
+            }
+            None
+        }
+        Some("lite") => {
+            let Some(path) = genesis.map(PathBuf::from) else {
+                refuse(
+                    replica_id,
+                    "MOIRAI_GOVERNANCE=lite needs MOIRAI_GOVERNANCE_GENESIS, the path of a \
+                     genesis minted by gov_bootstrap",
+                );
+            };
+            let genesis = std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    serde_json::from_str::<SignedGovOp>(&text).map_err(|e| e.to_string())
+                })
+                .and_then(|op| GenesisCertificate::from_signed(op).map_err(|e| e.to_string()))
+                .unwrap_or_else(|why| {
+                    refuse(
+                        replica_id,
+                        format!(
+                            "MOIRAI_GOVERNANCE_GENESIS `{}` is not a lite genesis: {why}",
+                            path.display()
+                        ),
+                    )
+                });
+            let session = genesis.session_id().to_string();
+            if let Ok(claimed) = env::var("SESSION_ID")
+                && claimed != session
+            {
+                refuse(
+                    replica_id,
+                    format!(
+                        "SESSION_ID `{claimed}` is not the session the genesis derives, \
+                         {session}; leave SESSION_ID unset under governance"
+                    ),
+                );
+            }
+            eprintln!("[{replica_id}] governance lite, session {session}");
+            Some(genesis)
+        }
+        Some("signed") => refuse(
+            replica_id,
+            "MOIRAI_GOVERNANCE=signed needs model_node built with the feature gov-crypto; \
+             this is the default build, which takes off and lite",
+        ),
+        Some(other) => refuse(
+            replica_id,
+            format!("MOIRAI_GOVERNANCE `{other}` is not one of off, lite, signed"),
+        ),
     }
 }
 
@@ -2170,6 +2329,7 @@ fn main() {
         eprintln!("Invalid REPLICA_ID: {error}");
         std::process::exit(1);
     }
+    let genesis = governance(&replica_id);
     let listen_port: u16 = env::var("LISTEN_PORT")
         .unwrap_or_else(|_| "9001".to_string())
         .parse()
@@ -2228,7 +2388,13 @@ fn main() {
             let transport =
                 AnyTransport::from_env_with_listener(replica_id.clone(), listener, addresses)
                     .expect("Failed to create the transport");
-            let node = open_node(replica_id.clone(), &members, transport, log_id);
+            let node = open_node(
+                replica_id.clone(),
+                &members,
+                transport,
+                log_id,
+                genesis.as_ref(),
+            );
             Started {
                 node,
                 listen_port,
@@ -2244,6 +2410,7 @@ fn main() {
             ports_file.as_deref(),
             peers_file.as_deref(),
             log_id,
+            genesis.as_ref(),
         ),
     };
 
@@ -2312,6 +2479,9 @@ fn main() {
         }
     }
     let mut plane = Plane::new(&replica_id, descriptors);
+    plane.governance = genesis
+        .as_ref()
+        .map(|genesis| moirai_netstack_governed::log_id(&genesis.session_id()));
     // Registration, naming, upload, adoption, migration and rebase are the
     // plane's (see `Plane`). No intake guard: `ModelLog::is_enabled` is the
     // structural check. See the header.
@@ -2339,7 +2509,10 @@ fn main() {
     {
         plane.enable_discovery(DiscoveryConfig {
             bootnode_url,
-            session: env::var("SESSION_ID").unwrap_or_else(|_| "default".to_string()),
+            session: match &genesis {
+                Some(genesis) => genesis.session_id().to_string(),
+                None => env::var("SESSION_ID").unwrap_or_else(|_| "default".to_string()),
+            },
             replica_id: replica_id.clone(),
             advertise_addr: advertise_addr(listen_port),
             interval: Duration::from_secs(

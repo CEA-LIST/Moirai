@@ -1916,7 +1916,9 @@ dependencies = [
  "deepsize",
  "moirai-crdt",
  "moirai-fuzz",
+ "moirai-governance",
  "moirai-netstack",
+ "moirai-netstack-governed",
  "moirai-netstack-http",
  "moirai-netstack-interp",
  "moirai-netstack-node",
@@ -1968,6 +1970,16 @@ dependencies = [
  "moirai-netstack-testkit",
  "moirai-netstack-transport",
  "moirai-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "moirai-netstack-governed"
+version = "0.8.3"
+dependencies = [
+ "moirai-governance",
+ "moirai-netstack",
  "serde",
  "serde_json",
 ]

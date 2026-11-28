@@ -23,6 +23,7 @@ members = [
     "moirai-netstack-start",
     "moirai-state-json",
     "moirai-governance",
+    "adapters/governed",
 ]
 exclude = ["vendor"]
 

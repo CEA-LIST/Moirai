@@ -1,0 +1,14 @@
+[package]
+name = "moirai-netstack-governed"
+edition = "2024"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "moirai-netstack's replica port over moirai-governance's plane: the governance log hosted as one more log"
+
+[dependencies]
+moirai-netstack = { path = "../../moirai-netstack" }
+moirai-governance = { path = "../../moirai-governance" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
