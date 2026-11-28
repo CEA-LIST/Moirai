@@ -18,13 +18,96 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "dashboard")]
+use moirai_netstack::ReplicaPort;
 use moirai_netstack::{LogId, ReplicaFactory};
 use moirai_netstack_http::{HttpApi, Routes};
 use moirai_netstack_node::Node;
 use moirai_netstack_transport::HashMap;
 use moirai_netstack_transport::any_transport::AnyTransport;
+#[cfg(any(feature = "bootnode", feature = "dashboard"))]
+use moirai_netstack_transport::transport::CrdtTransport;
 use moirai_netstack_transport::transport_config::{TransportConfig, TransportKind};
 use serde_json::json;
+
+#[cfg(feature = "dashboard")]
+pub mod dashboard;
+
+/// The variables 601c887's launcher reads and this one only reads when the
+/// feature that implements them is built in. Set but not built in, each is a
+/// start error naming the variable and its feature, never dropped silently.
+fn missing_feature() -> Option<String> {
+    let set = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
+    if !cfg!(feature = "bootnode") && set("BOOTNODE_URL") {
+        return Some(
+            "BOOTNODE_URL is set, but this launcher was built without its `bootnode` feature; \
+             rebuild with it, or unset BOOTNODE_URL"
+                .to_string(),
+        );
+    }
+    if !cfg!(feature = "dashboard") && set("DASHBOARD_URL") {
+        return Some(
+            "DASHBOARD_URL is set, but this launcher was built without its `dashboard` feature; \
+             rebuild with it, or unset DASHBOARD_URL"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// `BOOTNODE_URL`, unset when absent or empty.
+#[cfg(feature = "bootnode")]
+fn bootnode_url() -> Option<String> {
+    env::var("BOOTNODE_URL").ok().filter(|url| !url.is_empty())
+}
+
+/// How other replicas reach this one's replication listener, as model_node at
+/// 853b46f computes it.
+#[cfg(feature = "bootnode")]
+fn advertise_addr(listen_port: u16) -> String {
+    env::var("ADVERTISE_ADDR").unwrap_or_else(|_| {
+        let host = env::var("HOSTNAME")
+            .ok()
+            .filter(|host| !host.is_empty())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        format!("{host}:{listen_port}")
+    })
+}
+
+/// The application's routes, with the launcher's discovery answer to
+/// `POST /api/leave` in front of them.
+#[cfg(feature = "bootnode")]
+struct LauncherRoutes<R> {
+    app: R,
+    discovery: Option<moirai_netstack_transport::discovery::Discovery>,
+}
+
+#[cfg(feature = "bootnode")]
+impl<F, T, R> Routes<F, T> for LauncherRoutes<R>
+where
+    F: ReplicaFactory,
+    T: moirai_netstack_transport::transport::CrdtTransport,
+    R: Routes<F, T>,
+{
+    fn answer(
+        &mut self,
+        node: &mut Node<F, T>,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Option<(u16, serde_json::Value)> {
+        self.app.answer(node, method, path, body)
+    }
+
+    fn leave(&mut self) -> Option<moirai_netstack_node::OpResult> {
+        let discovery = self.discovery.take()?;
+        discovery.leave();
+        Some(moirai_netstack_node::OpResult {
+            success: true,
+            message: "deregistered from the bootnode session".to_string(),
+        })
+    }
+}
 
 /// How long a node told `PEERS_FILE` waits for the file to appear.
 const PEERS_FILE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -34,23 +117,6 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `LISTEN_PORT` when it is unset, as 601c887 defaults it.
 const DEFAULT_LISTEN_PORT: u16 = 9001;
-
-/// The variables 601c887's launcher reads that this one does not support yet:
-/// set, each ends the start named, never dropped silently (NW.31i R3).
-const UNSUPPORTED_VARIABLES: [&str; 4] = [
-    "BOOTNODE_URL",
-    "ADVERTISE_ADDR",
-    "RECONCILE_SECS",
-    "DASHBOARD_URL",
-];
-
-/// A variable the launcher cannot honour, returned by [`run`] before it binds
-/// anything, or the process ends.
-fn unsupported_variable() -> Option<&'static str> {
-    UNSUPPORTED_VARIABLES
-        .into_iter()
-        .find(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
-}
 
 /// 601c887's `validate_replica_id` (moirai-protocol is not a dependency here).
 fn valid_replica_id(id: &str) -> bool {
@@ -64,7 +130,7 @@ fn valid_replica_id(id: &str) -> bool {
 /// process ends. The second argument is the HTTP crate's [`Routes`]: an
 /// application's own routes, or `()` for none. A configuration this launcher
 /// cannot honour is returned as an error before any port is bound or reported.
-pub fn run<F, R>(factory: F, mut routes: R) -> Result<(), String>
+pub fn run<F, R>(factory: F, routes: R) -> Result<(), String>
 where
     F: ReplicaFactory,
     R: Routes<F, AnyTransport>,
@@ -75,10 +141,8 @@ where
         eprintln!("{why}");
         Err(why)
     };
-    if let Some(name) = unsupported_variable() {
-        return fail(format!(
-            "{name} is set, but this launcher does not support it yet"
-        ));
+    if let Some(why) = missing_feature() {
+        return fail(why);
     }
     let replica_id = env::var("REPLICA_ID").unwrap_or_else(|_| "replica-a".to_string());
     if !valid_replica_id(&replica_id) {
@@ -120,7 +184,7 @@ where
         std::process::exit(1);
     });
 
-    let (mut node, http_listener, http_port) = match config.kind() {
+    let (mut node, http_listener, http_port, listen_port) = match config.kind() {
         TransportKind::Tcp => start_tcp(
             factory,
             &replica_id,
@@ -144,18 +208,104 @@ where
         ),
     };
 
+    #[cfg(not(feature = "bootnode"))]
+    let _ = listen_port;
+
     node.connect();
     let api = http_listener.map(|listener| {
         HttpApi::start(listener, &replica_id, node.log_id().clone(), REPLY_TIMEOUT)
     });
+
+    // Discovery is opt-in: unset `BOOTNODE_URL` and no thread is spawned.
+    #[cfg(feature = "bootnode")]
+    let discovery = bootnode_url().map(|bootnode_url| {
+        let config = moirai_netstack_transport::discovery::DiscoveryConfig {
+            bootnode_url,
+            session: env::var("SESSION_ID").unwrap_or_else(|_| "default".to_string()),
+            replica_id: replica_id.clone(),
+            advertise_addr: advertise_addr(listen_port),
+            interval: Duration::from_secs(
+                env::var("RECONCILE_SECS")
+                    .ok()
+                    .and_then(|secs| secs.parse().ok())
+                    .unwrap_or(5),
+            ),
+        };
+        eprintln!(
+            "[{replica_id}] discovery on: {} session `{}` as {} every {:?}",
+            config.bootnode_url, config.session, config.advertise_addr, config.interval
+        );
+        moirai_netstack_transport::discovery::Discovery::spawn(config)
+    });
+
+    // Monitoring is opt-in on the same terms: no `DASHBOARD_URL`, no thread.
+    #[cfg(feature = "dashboard")]
+    let dashboard = dashboard::DashboardConfig::from_env(&replica_id)
+        .map(dashboard::DashboardSink::<dashboard::EventRecord<serde_json::Value>>::spawn);
+    #[cfg(feature = "dashboard")]
+    let started_at = Instant::now();
+    #[cfg(feature = "dashboard")]
+    let (mut last_report, mut last_state_render) = (None::<Instant>, None::<Instant>);
+
+    #[cfg(not(feature = "bootnode"))]
+    let mut routes = routes;
+
+    #[cfg(feature = "bootnode")]
+    let mut routes = LauncherRoutes {
+        app: routes,
+        discovery,
+    };
+
     eprintln!(
         "[{replica_id}] Running. POST ops to http://localhost:{}/api/op",
         http_port.unwrap_or(0)
     );
     loop {
         node.poll();
+        #[cfg(feature = "bootnode")]
+        if let Some(discovery) = &routes.discovery
+            && let Some(roster) = discovery.latest_roster()
+        {
+            if let Some(relay) = &roster.relay {
+                node.transport_mut().set_relay(discovery.session(), relay);
+            }
+            for peer in roster.peers {
+                node.transport_mut().add_peer(peer.id, peer.addr);
+            }
+            node.connect();
+        }
         if let Some(api) = &api {
             api.serve(&mut node, &mut routes);
+        }
+        #[cfg(feature = "dashboard")]
+        if let Some(sink) = &dashboard {
+            let now = Instant::now();
+            if last_report.is_none_or(|last| now.duration_since(last) >= sink.interval()) {
+                let render_due = last_state_render
+                    .is_none_or(|last| now.duration_since(last) >= sink.state_interval());
+                let state = render_due
+                    .then(|| {
+                        node.hosted(node.log_id())
+                            .map(|replica| replica.read_state())
+                    })
+                    .flatten();
+                let snapshot = dashboard::SnapshotRecord {
+                    uptime_ms: now.duration_since(started_at).as_millis() as u64,
+                    metrics: node.metrics(),
+                    state,
+                    peers: node
+                        .transport()
+                        .peers()
+                        .into_iter()
+                        .map(|peer| (peer.id, format!("{:?}", peer.status)))
+                        .collect(),
+                };
+                last_report = Some(now);
+                if render_due {
+                    last_state_render = Some(now);
+                }
+                sink.offer_snapshot(snapshot);
+            }
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -174,7 +324,7 @@ fn start_tcp<F: ReplicaFactory>(
     ports_file: Option<&Path>,
     peers_file: Option<&Path>,
     log_id: LogId,
-) -> (Node<F, AnyTransport>, Option<TcpListener>, Option<u16>) {
+) -> (Node<F, AnyTransport>, Option<TcpListener>, Option<u16>, u16) {
     let listener = TcpListener::bind(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         listen_port,
@@ -202,7 +352,7 @@ fn start_tcp<F: ReplicaFactory>(
         transport,
         log_id,
     );
-    (node, http_listener, http_port)
+    (node, http_listener, http_port, listen_port)
 }
 
 /// The Zenoh path, 601c887's `start_zenoh` arm for arm. `LISTEN_PORT=0` with
@@ -221,7 +371,7 @@ fn start_zenoh<F: ReplicaFactory>(
     ports_file: Option<&Path>,
     peers_file: Option<&Path>,
     log_id: LogId,
-) -> (Node<F, AnyTransport>, Option<TcpListener>, Option<u16>) {
+) -> (Node<F, AnyTransport>, Option<TcpListener>, Option<u16>, u16) {
     let id = replica_id.to_string();
     let opened = match peers_file {
         None => {
@@ -234,7 +384,7 @@ fn start_zenoh<F: ReplicaFactory>(
             let listen_port = session_port(replica_id, &transport, listen_port, ports_file);
             let (http_listener, http_port) = bind_http_early(replica_id, http_bind, http_port);
             report_ports(ports_file, replica_id, listen_port, http_port);
-            (transport, members, http_listener, http_port)
+            (transport, members, http_listener, http_port, listen_port)
         }
         Some(path) if listen_port != 0 => {
             let (http_listener, http_port) = bind_http_early(replica_id, http_bind, http_port);
@@ -245,7 +395,7 @@ fn start_zenoh<F: ReplicaFactory>(
                 listen_port,
                 AnyTransport::from_env(id.clone(), listen_port, addresses),
             );
-            (transport, members, http_listener, http_port)
+            (transport, members, http_listener, http_port, listen_port)
         }
         Some(path) if !config.is_client() => {
             let mut transport = zenoh_or_exit(
@@ -264,7 +414,7 @@ fn start_zenoh<F: ReplicaFactory>(
                 );
                 std::process::exit(1);
             }
-            (transport, members, http_listener, http_port)
+            (transport, members, http_listener, http_port, listen_port)
         }
         Some(path) => {
             // A client listens on no port: reserve one only to report it, as
@@ -283,10 +433,10 @@ fn start_zenoh<F: ReplicaFactory>(
                 listen_port,
                 AnyTransport::from_env_with_listener(id.clone(), listener, addresses),
             );
-            (transport, members, http_listener, http_port)
+            (transport, members, http_listener, http_port, listen_port)
         }
     };
-    let (transport, members, http_listener, http_port) = opened;
+    let (transport, members, http_listener, http_port, listen_port) = opened;
     let node = Node::new(
         factory,
         replica_id.to_string(),
@@ -294,7 +444,7 @@ fn start_zenoh<F: ReplicaFactory>(
         transport,
         log_id,
     );
-    (node, http_listener, http_port)
+    (node, http_listener, http_port, listen_port)
 }
 
 /// The port a Zenoh session listens on; the configured one when nobody reads

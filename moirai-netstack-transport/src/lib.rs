@@ -24,6 +24,8 @@
 pub mod any_transport;
 pub mod composite;
 pub mod direct_transport;
+#[cfg(feature = "bootnode")]
+pub mod discovery;
 pub mod relay_transport;
 pub mod tcp_transport;
 pub mod transport;

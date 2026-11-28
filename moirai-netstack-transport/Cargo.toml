@@ -21,8 +21,12 @@ serde_json = "1.0.133"
 # features off: they bring QUIC, UDP, WebSocket, TLS and public-key
 # authentication, none of which Moirai uses; TCP is the one link.
 zenoh = { version = "=1.10.1", default-features = false, features = ["transport_tcp", "unstable"], optional = true }
+# Off by default: only a node with BOOTNODE_URL needs the directory client.
+# No TLS: a bootnode is reached over plain HTTP on the local network.
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking"], optional = true }
 
 [features]
 # `zenoh` on by default; `--no-default-features` builds a TCP-only library.
 default = ["zenoh"]
 zenoh = ["dep:zenoh"]
+bootnode = ["dep:reqwest"]
