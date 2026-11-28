@@ -44,7 +44,10 @@ moirai-netstack-http = { path = "../moirai-netstack-http" }
 moirai-netstack-transport = { path = "../moirai-netstack-transport", features = ["bootnode"] }
 moirai-netstack-start = { path = "../moirai-netstack-start", features = ["dashboard"] }
 moirai-netstack-interp = { path = "../adapters/interp" }
-# The feature-network tests drive moirai-network's GenericNode and its messages.
+# model_node's AdmittedOp reads each operation as a RawValue (NW.32).
+serde_json = { version = "1.0.128", features = ["raw_value"] }
+# Only the feature-network tests use moirai-network (GenericNode and its
+# messages); model_node builds without it.
 moirai-network = { path = "../moirai-network" }
 
 [[example]]
