@@ -1,0 +1,14 @@
+moirai_bootnode src/main.rs registry::tests::a_configured_relay_rides_on_every_answer
+moirai_bootnode src/main.rs registry::tests::a_refresh_is_not_a_membership_change_but_a_move_is
+moirai_bootnode src/main.rs registry::tests::a_returning_replica_is_readmitted
+moirai_bootnode src/main.rs registry::tests::an_entry_expires_once_it_stops_refreshing
+moirai_bootnode src/main.rs registry::tests::expiry_bumps_the_epoch_exactly_once
+moirai_bootnode src/main.rs registry::tests::leave_of_an_unknown_id_is_a_no_op
+moirai_bootnode src/main.rs registry::tests::leave_removes_and_bumps_the_epoch
+moirai_bootnode src/main.rs registry::tests::leaving_an_unknown_session_does_not_conjure_it
+moirai_bootnode src/main.rs registry::tests::register_returns_every_other_member
+moirai_bootnode src/main.rs registry::tests::sessions_are_isolated
+moirai_bootnode src/main.rs registry::tests::the_relay_is_null_unless_one_was_configured
+moirai_bootnode src/main.rs registry::tests::unknown_session_reads_as_empty_at_epoch_zero
+moirai_bootnode src/main.rs tests::nonsense_paths_are_rejected
+moirai_bootnode src/main.rs tests::routes_are_recognised

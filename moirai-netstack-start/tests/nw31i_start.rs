@@ -608,22 +608,25 @@ fn nw31i_three_zenoh_nodes_told_only_the_router_converge() {
     ok(T, "router", router.alive());
 }
 
-/// Round 2, ruling R3: BOOTNODE_URL, ADVERTISE_ADDR, RECONCILE_SECS and
-/// DASHBOARD_URL, which this launcher does not support, make run return at
-/// start an error that names the variable set (and none of the other three),
-/// under TCP and under Zenoh, with no PORTS_FILE written. The node is given
-/// LISTEN_PORT and HTTP_PORT that this test holds, so a launcher that binds
-/// before it reads these variables fails on a port, not on the variable.
+/// NW.32a re-ruling of round 2's R3 (vault spec/items/NW.32a.md, which
+/// replaces nw31i_unsupported_variables_are_start_errors): built with its
+/// default features (neither `bootnode` nor `dashboard`), the launcher refuses
+/// BOOTNODE_URL and DASHBOARD_URL at start, before it binds or reports
+/// anything, under TCP and under Zenoh: under TCP, and for DASHBOARD_URL under
+/// both, run returns an error naming the variable and the feature it needs;
+/// BOOTNODE_URL under Zenoh may instead end at the transport's own refusal,
+/// which names it. ADVERTISE_ADDR or RECONCILE_SECS set alone is ignored, as
+/// model_node at 853b46f ignores them without BOOTNODE_URL: the node reports
+/// its ports and answers /api/health. The refused cases get LISTEN_PORT and
+/// HTTP_PORT that this test holds, so a launcher that binds first fails on a
+/// port, not on the variable.
 #[test]
-fn nw31i_unsupported_variables_are_start_errors() {
-    const T: &str = "start-error";
-    const UNSUPPORTED: [(&str, &str); 4] = [
-        ("BOOTNODE_URL", "http://127.0.0.1:9"),
-        ("ADVERTISE_ADDR", "127.0.0.1:9"),
-        ("RECONCILE_SECS", "5"),
-        ("DASHBOARD_URL", "http://127.0.0.1:9"),
-    ];
-    let dir = scratch("start-error");
+fn nw32a_default_features_refuse_bootnode_url_and_dashboard_url_and_ignore_the_other_two() {
+    const T: &str = "default-features";
+    const REFUSED: [(&str, &str); 2] =
+        [("BOOTNODE_URL", "bootnode"), ("DASHBOARD_URL", "dashboard")];
+    const IGNORED: [(&str, &str); 2] = [("ADVERTISE_ADDR", "127.0.0.1:9"), ("RECONCILE_SECS", "5")];
+    let dir = scratch("default-features");
     let exe = std::env::current_exe().unwrap_or_else(|e| panic!("set-up: {e}"));
     let args = [
         "nw31i_start_error_node",
@@ -631,29 +634,29 @@ fn nw31i_unsupported_variables_are_start_errors() {
         "--nocapture",
         "--test-threads=1",
     ];
+    let base = |transport: &str| {
+        vec![
+            ("NW31I_START_ERROR", "1".to_string()),
+            ("REPLICA_ID", "e".to_string()),
+            ("MOIRAI_TRANSPORT", transport.to_string()),
+            ("HTTP_BIND_ADDR", "127.0.0.1".to_string()),
+            ("LOG_ID", LOG_ID.to_string()),
+        ]
+    };
     for transport in ["tcp", "zenoh"] {
-        for (name, value) in UNSUPPORTED {
+        for (name, feature) in REFUSED {
             let case = format!("{name} under {transport}");
             let bind =
                 || TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("set-up: {e}"));
             let held = [bind(), bind()];
             let port = |l: &TcpListener| l.local_addr().map(|a| a.port().to_string());
             let port = |l| port(l).unwrap_or_else(|e| panic!("set-up: {e}"));
-            let peers = dir
-                .join(format!("{transport}-{name}.peers"))
-                .display()
-                .to_string();
-            let env = [
-                ("NW31I_START_ERROR", "1".to_string()),
-                ("REPLICA_ID", "e".to_string()),
-                ("MOIRAI_TRANSPORT", transport.to_string()),
+            let mut env = base(transport);
+            env.extend([
                 ("LISTEN_PORT", port(&held[0])),
                 ("HTTP_PORT", port(&held[1])),
-                ("HTTP_BIND_ADDR", "127.0.0.1".to_string()),
-                ("LOG_ID", LOG_ID.to_string()),
-                ("PEERS_FILE", peers),
-                (name, value.to_string()),
-            ];
+                (name, "http://127.0.0.1:9".to_string()),
+            ]);
             let mut p = spawn(&exe, &args, &dir, &format!("{transport}-{name}"), &env);
             let status = until(Duration::from_secs(10), || {
                 p.child
@@ -664,28 +667,46 @@ fn nw31i_unsupported_variables_are_start_errors() {
             let status = ok(
                 T,
                 &case,
-                status.map_err(|_| format!("run did not return within 10 s:\n{}", p.tail())),
+                status.map_err(|_| format!("the node still runs after 10 s:\n{}", p.tail())),
             );
             let log = fs::read_to_string(&p.log).unwrap_or_default();
             let line = log
                 .lines()
                 .find(|l| l.starts_with("NW31I start error:"))
                 .unwrap_or("");
-            let others: Vec<&str> = UNSUPPORTED
-                .iter()
-                .map(|(n, _)| *n)
-                .filter(|n| *n != name && line.contains(n))
-                .collect();
+            let named = status.code() == Some(4)
+                && line.contains(name)
+                && line.contains("feature")
+                && line.contains(feature);
+            let transport_refusal =
+                !status.success() && log.contains(name) && log.contains("MOIRAI_TRANSPORT=tcp");
+            let fine =
+                named || (transport == "zenoh" && name == "BOOTNODE_URL" && transport_refusal);
             assert!(
-                status.code() == Some(4) && line.contains(name) && others.is_empty(),
-                "NW31I {T} {case}: run did not return an error naming {name} alone \
-                 (exit {status}, names {others:?} too):\n{}",
+                fine,
+                "NW31I {T} {case}: run did not refuse naming {name} and the {feature} feature \
+                 (exit {status}):\n{}",
                 p.tail()
             );
             assert!(
                 !p.ports.exists(),
-                "NW31I {T} {case}: PORTS_FILE was written before the error"
+                "NW31I {T} {case}: PORTS_FILE was written before the refusal"
             );
+        }
+        for (name, value) in IGNORED {
+            let case = format!("{name} alone under {transport}");
+            let mut env = base(transport);
+            env.extend([("HTTP_PORT", "0".to_string()), (name, value.to_string())]);
+            let mut p = spawn(&exe, &args, &dir, &format!("{transport}-{name}"), &env);
+            let report = ok(T, &case, p.await_report(false));
+            let health = until(Duration::from_secs(10), || {
+                match http(report.http, "GET", "/api/health", None)? {
+                    (200, _) => Ok(()),
+                    other => Err(format!("GET /api/health answered {other:?}")),
+                }
+            });
+            ok(T, &case, health);
+            ok(T, &case, p.alive());
         }
     }
 }
