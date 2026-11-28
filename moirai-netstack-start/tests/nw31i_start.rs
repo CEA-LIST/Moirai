@@ -617,15 +617,22 @@ fn nw31i_three_zenoh_nodes_told_only_the_router_converge() {
 /// BOOTNODE_URL under Zenoh may instead end at the transport's own refusal,
 /// which names it. ADVERTISE_ADDR or RECONCILE_SECS set alone is ignored, as
 /// model_node at 853b46f ignores them without BOOTNODE_URL: the node reports
-/// its ports and answers /api/health. The refused cases get LISTEN_PORT and
-/// HTTP_PORT that this test holds, so a launcher that binds first fails on a
-/// port, not on the variable.
+/// its ports and answers /api/health. NW.32a round 2: BOOTNODE_URL="" and
+/// DASHBOARD_URL="" are unset (start's "set means non-empty" rule, as
+/// model_node reads them), so each alone starts as well. The refused cases
+/// get LISTEN_PORT and HTTP_PORT that this test holds, so a launcher that
+/// binds first fails on a port, not on the variable.
 #[test]
 fn nw32a_default_features_refuse_bootnode_url_and_dashboard_url_and_ignore_the_other_two() {
     const T: &str = "default-features";
     const REFUSED: [(&str, &str); 2] =
         [("BOOTNODE_URL", "bootnode"), ("DASHBOARD_URL", "dashboard")];
-    const IGNORED: [(&str, &str); 2] = [("ADVERTISE_ADDR", "127.0.0.1:9"), ("RECONCILE_SECS", "5")];
+    const IGNORED: [(&str, &str); 4] = [
+        ("ADVERTISE_ADDR", "127.0.0.1:9"),
+        ("RECONCILE_SECS", "5"),
+        ("BOOTNODE_URL", ""),
+        ("DASHBOARD_URL", ""),
+    ];
     let dir = scratch("default-features");
     let exe = std::env::current_exe().unwrap_or_else(|e| panic!("set-up: {e}"));
     let args = [
@@ -694,10 +701,17 @@ fn nw32a_default_features_refuse_bootnode_url_and_dashboard_url_and_ignore_the_o
             );
         }
         for (name, value) in IGNORED {
-            let case = format!("{name} alone under {transport}");
+            let empty = if value.is_empty() { "-empty" } else { "" };
+            let case = format!("{name}{empty} alone under {transport}");
             let mut env = base(transport);
             env.extend([("HTTP_PORT", "0".to_string()), (name, value.to_string())]);
-            let mut p = spawn(&exe, &args, &dir, &format!("{transport}-{name}"), &env);
+            let mut p = spawn(
+                &exe,
+                &args,
+                &dir,
+                &format!("{transport}-{name}{empty}"),
+                &env,
+            );
             let report = ok(T, &case, p.await_report(false));
             let health = until(Duration::from_secs(10), || {
                 match http(report.http, "GET", "/api/health", None)? {

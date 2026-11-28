@@ -10,7 +10,8 @@
 //! Phases, each printed "NW32A <phase> PASS" or "NW32A <phase> FAIL: <why>":
 //! bootnode (three generated TCP nodes, no PEERS, a real moirai-bootnode:
 //! they mesh, converge, report to a dashboard capture, and one leaves),
-//! zenoh_refusal, and three differentials against 853b46f (diff_discovery,
+//! zenoh_refusal, dashboard_failure (round 2: an unreachable DASHBOARD_URL
+//! is reported, not silent), and three differentials against 853b46f (diff_discovery,
 //! diff_defaults, diff_dashboard), each the same script on both binaries
 //! against a capture server, compared after normalization: the port after
 //! "127.0.0.1:" reads PORT. NW32A_ONLY (comma list) runs some phases only.
@@ -642,6 +643,84 @@ fn zenoh_phase(node_bin: &Path, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Round 2 (Cam: a failure is not silent): a node whose DASHBOARD_URL cannot
+/// be reached prints, at its first failed post and although no post ever
+/// succeeded, one line naming DASHBOARD_URL, the URL and the cause, once per
+/// outage, and keeps running. http to a closed 127.0.0.1 port (the cause
+/// says refused); https to a listening plain capture (reqwest has no TLS
+/// here, so the cause names the scheme, https or TLS). Node output is stdout
+/// and stderr together.
+fn dashboard_failure_phase(node_bin: &Path, dir: &Path) -> Result<(), String> {
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map_err(|e| format!("set-up: {e}"))?
+        .port();
+    let plain = Capture::start(Box::new(|_, _| json!({ "ok": true })));
+    let cases: [(&str, String, &[&str]); 2] = [
+        (
+            "f-closed",
+            format!("http://127.0.0.1:{closed}"),
+            &["refused"],
+        ),
+        (
+            "f-https",
+            format!("https://127.0.0.1:{}", plain.port),
+            &["scheme", "https", "tls", "ssl", "handshake"],
+        ),
+    ];
+    let mut procs = Vec::new();
+    for (id, url, _) in &cases {
+        let extra = [
+            ("DASHBOARD_URL", url.clone()),
+            ("DASHBOARD_INTERVAL_MS", "200".to_string()),
+            ("DASHBOARD_STATE_INTERVAL_MS", "200".to_string()),
+        ];
+        let mut p = tcp_node(node_bin, dir, id, &extra);
+        let (_, http_port) = p.report()?;
+        procs.push((p, http_port));
+    }
+    // Lines naming DASHBOARD_URL and the URL whose rest names the cause.
+    let lines = |p: &Proc, url: &str, causes: &[&str]| -> usize {
+        let text = fs::read_to_string(&p.log).unwrap_or_default();
+        text.lines()
+            .filter(|l| l.contains("DASHBOARD_URL") && l.contains(url))
+            .filter(|l| {
+                let rest = l.replace(url, "").to_ascii_lowercase();
+                causes.iter().any(|c| rest.contains(c))
+            })
+            .count()
+    };
+    for ((p, _), (id, url, causes)) in procs.iter().zip(&cases) {
+        until(Duration::from_secs(3), || match lines(p, url, causes) {
+            0 => Err(format!(
+                "{id} printed no line naming DASHBOARD_URL, {url} and the cause"
+            )),
+            _ => Ok(()),
+        })
+        .map_err(|e| format!("{e} within 3 s:\n{}", p.tail()))?;
+    }
+    // The outage goes on (several failed posts with backoff): still one line.
+    thread::sleep(Duration::from_secs(3));
+    for ((p, http_port), (id, url, causes)) in procs.iter_mut().zip(&cases) {
+        let n = lines(p, url, causes);
+        if n != 1 {
+            return Err(format!(
+                "{id} printed {n} failure lines in one outage, not 1:\n{}",
+                p.tail()
+            ));
+        }
+        p.alive()?;
+        match http(*http_port, "GET", "/api/health", None)? {
+            (200, _) => {}
+            other => return Err(format!("{id}: GET /api/health answered {other:?}")),
+        }
+    }
+    if !plain.seen().is_empty() {
+        return Err("the https node's posts reached the plain capture".to_string());
+    }
+    Ok(())
+}
+
 /// Two nodes, no static peer, RECONCILE_SECS=1, SESSION_ID set; they find each
 /// other through the directory, then x leaves twice (NW.32's discovery script).
 fn discovery_script(bin: &Path, dir: &Path) -> Result<Value, String> {
@@ -912,6 +991,10 @@ fn main() {
         (
             "zenoh_refusal",
             Box::new(|| zenoh_phase(&node, &dir.join("zenoh"))),
+        ),
+        (
+            "dashboard_failure",
+            Box::new(|| dashboard_failure_phase(&node, &dir.join("dashboard-failure"))),
         ),
         (
             "diff_discovery",

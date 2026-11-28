@@ -2,7 +2,8 @@
 # NW.32a gate (vault spec/items/NW.32a.md): bootnode discovery (moirai-netstack-transport,
 # feature bootnode) and the dashboard sink (moirai-netstack-start, feature dashboard) for
 # every node started by moirai_netstack_start::run, the Arachne-generated path included;
-# moirai-bootnode copied in from 853b46f unchanged. Checks, each printed PASS or FAIL
+# moirai-bootnode copied in from 853b46f unchanged; round 2 adds record_shape and the
+# e2e phase dashboard_failure. Checks, each printed PASS or FAIL
 # (NOT RUN when an override skips it). Exit 0 only when every check passes with no
 # override; 2 on a set-up error. It takes cargo.lock (and nodes.lock inside it) itself:
 # never wrap it in either.
@@ -149,7 +150,7 @@ arachne="$ARACHNE_TARGET/debug/arachne"
 [ $code = 0 ] && [ -x "$arachne" ] || { echo "SETUP: arachne-cli does not build (exit $code): $(grep -E '^error' <<<"$out" | head -n 2)"; exit 2; }
 generate() { "$arachne" generate "$arch/examples/json.ecore" -o "$1" -p nw31j-json --moirai-path "$ROOT"; }
 out=$(generate "$gen" 2>&1) && [ -f "$gen/Cargo.toml" ] || { echo "SETUP: arachne generate: $(tail -n 3 <<<"$out")"; exit 2; }
-cp tests/nw31j/node.rs "$ws/src/node.rs" && cp tests/nw32a/e2e.rs "$ws/src/e2e.rs" && cp Cargo.lock "$ws/Cargo.lock" || exit 2
+cp tests/nw31j/node.rs "$ws/src/node.rs" && cp tests/nw32a/e2e.rs "$ws/src/e2e.rs" && cp tests/nw32a/shape.rs "$ws/src/shape.rs" && cp Cargo.lock "$ws/Cargo.lock" || exit 2
 feats=$(python3 -I -c 'import json,sys; print(json.dumps([f for f in sys.argv[1].split(",") if f]))' "$FEATURES")
 cat > "$ws/Cargo.toml" <<EOF
 [package]
@@ -166,11 +167,16 @@ path = "src/node.rs"
 name = "nw32a-e2e"
 path = "src/e2e.rs"
 
+[[bin]]
+name = "nw32a-shape"
+path = "src/shape.rs"
+
 [dependencies]
 nw31j-json = { path = "$gen", default-features = false, features = ["serde"] }
 moirai-netstack-start = { path = "$ROOT/moirai-netstack-start", features = $feats }
 moirai-netstack-crdt = { path = "$ROOT/adapters/crdt" }
 serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
 
 [workspace]
 
@@ -178,9 +184,17 @@ serde_json = "1.0"
 zenoh = { path = "$ROOT/vendor/zenoh-1.10.1" }
 EOF
 node="$CARGO_TARGET_DIR/debug/nw32a-node"; e2e="$CARGO_TARGET_DIR/debug/nw32a-e2e"; rm -f "$node" "$e2e"
-out=$(cd "$ws" && cargo_ build -j 2 2>&1); code=$?
+out=$(cd "$ws" && cargo_ build -j 2 --bin nw32a-node --bin nw32a-e2e 2>&1); code=$?
 built=$([ $code = 0 ] && [ -x "$node" ] && [ -x "$e2e" ]; echo $?)
 report node_builds "$built" "exit $code: $(grep -E '^error' -A 3 <<<"$out" | head -n 8)"
+
+# 8b. Round 2, D1 ruled P: the sink is generic over the record it posts and the narrow
+# EventRecord has exactly its seven fields (tests/nw32a/shape.rs, built against the
+# dashboard feature, posting to its own capture on 127.0.0.1:0 with a cleared environment).
+shape="$CARGO_TARGET_DIR/debug/nw32a-shape"; rm -f "$shape"
+out=$(cd "$ws" && cargo_ build -j 2 --bin nw32a-shape 2>&1); code=$?
+[ $code = 0 ] && [ -x "$shape" ] && { out=$(env -i PATH="$PATH" timeout 60 "$shape" 2>&1); code=$?; }
+report record_shape "$([ $code = 0 ] && grep -qx 'NW32A record_shape PASS' <<<"$out"; echo $?)" "exit $code: $(grep -E '^error|^NW32A' -A 3 <<<"$out" | head -n 8 | cut -c1-600)"
 
 # 9. The bootnode binary: the lane's moirai-bootnode, or NW32A_BOOTNODE_BIN.
 if [ -n "${NW32A_BOOTNODE_BIN:-}" ]; then
