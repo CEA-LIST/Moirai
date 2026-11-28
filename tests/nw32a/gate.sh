@@ -54,14 +54,15 @@ stray=$(changes . | grep -Ev '^(moirai-netstack[a-z-]*/(src/|Cargo\.toml$)|moira
 report change_set "$([ -z "$stray" ]; echo $?)" "$(echo $stray)"
 
 # 2. No test changes after the last oracle commit: no file under a tests/ folder, and no
-# line of a #[test] or #[cfg(test)] item added or removed in any other .rs file.
+# line of a #[test] or #[cfg(test)] item added or removed in any other .rs file but
+# moirai-bootnode's (round 3: check 3 pins that tree byte for byte, its own tests included).
 # The last oracle commit: the newest whose subject starts "NW.32a oracle".
 first=$(git log -1 --format=%H --grep='^NW\.32a oracle' -- tests/nw32a)
 if [ -z "$first" ]; then
   report oracle_unchanged 1 "no NW.32a oracle commit"
 else
   t=$({ git diff --name-only "$first" -- tests '*/tests/*'; git status --porcelain --untracked-files=all -- tests '*/tests/*' | cut -c4-; } | sort -u)
-  inline=$(git diff "$first" -- '*.rs' ':(exclude)tests' ':(exclude)*/tests/*' | grep -E '^[+-][^+-].*#\[(cfg\(test\)|test)\]' | head -n 3)
+  inline=$(git diff "$first" -- '*.rs' ':(exclude)tests' ':(exclude)*/tests/*' ':(exclude)moirai-bootnode' | grep -E '^[+-][^+-].*#\[(cfg\(test\)|test)\]' | head -n 3)
   report oracle_unchanged "$([ -z "$t" ] && [ -z "$inline" ]; echo $?)" "$(echo $t) $inline"
 fi
 
