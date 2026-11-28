@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use moirai_netstack::{LogId, LogPayload, ReplicaFactory, ReplicaPort, TransportMessage};
+use moirai_netstack::{LogId, LogPayload, Progress, ReplicaFactory, ReplicaPort, TransportMessage};
 use moirai_netstack_transport::transport::{CrdtTransport, PeerId, PeerStatus};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -314,8 +314,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             .into_iter()
             .map(|event| stamp(event, &log_id))
             .collect();
-        let batch = (events.len() > 1).then(|| log.replica.batch_body(&log_id, &events));
-        self.broadcast_batch(batch, events);
+        self.broadcast_events(&log_id, events);
         let version = self.version_of(&log_id);
         match refusal {
             None => answer(
@@ -339,13 +338,24 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
     }
 
     /// Apply one operation to `log_id` and hand back the event it became, with
-    /// the log id the library owns added to it; or the reason it was refused.
-    fn apply_local(&mut self, log_id: &LogId, op: Value) -> Result<Value, String> {
+    /// the log id the library owns added to it, for [`Self::broadcast_events`];
+    /// or the reason it was refused. Broadcasts nothing.
+    pub fn apply_local(&mut self, log_id: &LogId, op: Value) -> Result<Value, String> {
         let Some(log) = self.logs.get_mut(log_id) else {
             return Err(format!("log {log_id} is not hosted here"));
         };
         let event = log.replica.submit(op)?;
         Ok(stamp(event, log_id))
+    }
+
+    /// Broadcast the events [`Self::apply_local`] made on `log_id`: one
+    /// `Batch` frame for several when it fits, one `Event` frame each otherwise.
+    pub fn broadcast_events(&mut self, log_id: &LogId, events: Vec<Value>) {
+        let batch = (events.len() > 1)
+            .then(|| self.logs.get(log_id))
+            .flatten()
+            .map(|log| log.replica.batch_body(log_id, &events));
+        self.broadcast_batch(batch, events);
     }
 
     /// Broadcast the events one batch became: one frame, the replica's `batch`
@@ -439,7 +449,13 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                     self.request_delta(log_id, &from);
                 }
             }
-            TransportMessage::Hello { id, .. } => self.request_sync(&id),
+            TransportMessage::Hello { id, .. } => {
+                eprintln!("[{}] Peer connected: {id}", self.replica_id);
+                self.request_sync(&id);
+            }
+            TransportMessage::Goodbye { id } => {
+                eprintln!("[{}] Peer disconnected: {id}", self.replica_id);
+            }
             _ => {}
         }
     }
@@ -462,7 +478,8 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
     /// Answer a delta request with a Batch carrying the replica's `ops_since`,
     /// then ask the sender back for a lead its frontier shows and this replica
     /// lacks (388715b): the batch first so it catches up before the ask, once
-    /// per lead, and never for a log with no history.
+    /// per lead, and never for a log with no history. A replica that does not
+    /// compare a frontier has nothing to ask back for (NW.31x D2).
     fn answer_sync(&mut self, from: &PeerId, log_id: &LogId, since: &Value) {
         let Some(log) = self.logs.get_mut(log_id) else {
             self.note_filtered(log_id);
@@ -485,13 +502,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                         }
                     })
                 }
-                Err(reason) => {
-                    eprintln!(
-                        "[{}] log {log_id} cannot compare a frontier from {from}: {reason}",
-                        self.replica_id
-                    );
-                    false
-                }
+                Err(_) => false,
             }
         };
         match log.replica.ops_since(frontier) {
@@ -529,9 +540,8 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         }
         match log.replica.state_transfer(requester) {
             None => unavailable("a state transfer is not offered by this replica".to_string()),
-            Some(Err(reason)) => {
-                unavailable(format!("the replica refused a state transfer: {reason}"))
-            }
+            // The replica's bare reason, as model_node sends it (NW.31x D3).
+            Some(Err(reason)) => unavailable(reason),
             Some(Ok((snapshot, payload))) => TransportMessage::StateResponse {
                 snapshot,
                 log: payload,
@@ -542,10 +552,26 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
 
     /// Take a donor's snapshot while the log has no history, then ask the donor
     /// for a delta either way: a second donor's answer must not undo the first.
+    /// A snapshot that orders the members differently is turned away while a
+    /// sibling log holds anything, since the logs may share one member table.
     fn adopt(&mut self, from: &PeerId, log_id: &LogId, snapshot: Value, payload: LogPayload) {
+        let siblings_hold = self
+            .logs
+            .iter()
+            .any(|(id, log)| id != log_id && log.replica.progress() != Progress::default());
         if let Some(log) = self.logs.get_mut(log_id)
             && log.has_no_history()
         {
+            if siblings_hold && log.replica.reorders_members(&snapshot) {
+                eprintln!(
+                    "[{}] cannot adopt {from}'s state for log {log_id}: it orders the members \
+                     differently from this node, which already holds history in another log; \
+                     falling back to a delta sync",
+                    self.replica_id
+                );
+                self.request_delta(log_id, from);
+                return;
+            }
             match log.replica.adopt_transfer(from, snapshot, payload) {
                 Ok(()) => eprintln!(
                     "[{}] adopted state from {from} for log {log_id}",

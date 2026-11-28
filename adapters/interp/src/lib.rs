@@ -2,6 +2,8 @@
 //! design, step S9). Bodies are moirai-network's messages (payload, resolver,
 //! log id), so a node on the library sends the frames model_node's node sends.
 
+use std::collections::BTreeMap;
+
 use moirai_interp::{ModelLog, ModelOp};
 use moirai_netstack::{
     LogId, LogPayload, Opaque, Progress, ReplicaFactory, ReplicaPort, decode_json,
@@ -9,7 +11,7 @@ use moirai_netstack::{
 use moirai_network::query::QueryableLog;
 use moirai_protocol::broadcast::{
     batch::Batch,
-    internalizer::{Resolver, lock_interner},
+    internalizer::{Interner, Resolver, SharedInterner, lock_interner},
     message::{BatchMessage, EventMessage, SinceMessage},
     since::Since,
     tcsb::{StateSnapshot, Tcsb},
@@ -19,7 +21,8 @@ use moirai_protocol::replica::{IsReplica, Replica, ReplicaId, with_network_id_va
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-type Model = Replica<ModelLog, Tcsb<ModelOp>>;
+/// The replica behind one hosted model log.
+pub type Model = Replica<ModelLog, Tcsb<ModelOp>>;
 
 /// model_node's ceiling on one state transfer's log (moirai-network's
 /// generic.rs, private there).
@@ -52,9 +55,12 @@ fn decode_remote<T: DeserializeOwned>(body: &Value) -> Result<T, serde_json::Err
     with_network_id_validation(|| decode_json(&raw))
 }
 
-/// Opens model logs, each starting from `state`.
+/// Opens model logs: empty ones whose replicas of one id share one member
+/// table, as model_node's logs share their node's, or ones starting from an
+/// installed state, each with its own table.
 pub struct Factory {
-    state: ModelLog,
+    state: Option<ModelLog>,
+    tables: BTreeMap<String, SharedInterner>,
 }
 
 impl ReplicaFactory for Factory {
@@ -66,21 +72,33 @@ impl ReplicaFactory for Factory {
         if !members.iter().any(|m| m == self_id) {
             members.insert(0, self_id.to_string());
         }
+        let id = ReplicaId::from(self_id);
+        let replica = match &self.state {
+            Some(state) => Replica::bootstrap_with_state(id, &members, state.clone()),
+            None => {
+                let table = self
+                    .tables
+                    .entry(self_id.to_string())
+                    .or_insert_with(|| Interner::new().into_shared())
+                    .clone();
+                let members: Vec<&str> = members.iter().map(String::as_str).collect();
+                Replica::bootstrap_with_interner(id, &members, table)
+            }
+        };
         InterpReplica {
-            replica: Replica::bootstrap_with_state(
-                ReplicaId::from(self_id),
-                &members,
-                self.state.clone(),
-            ),
+            replica,
             log: log.to_string(),
+            operations: Vec::new(),
         }
     }
 }
 
-/// Empty logs, as model_node hosts one before its `Install` arrives.
+/// Empty logs, as model_node hosts one before its `Install` arrives, with
+/// one member table for every log a replica id hosts (NW.31x).
 pub fn factory() -> Factory {
     Factory {
-        state: ModelLog::default(),
+        state: None,
+        tables: BTreeMap::new(),
     }
 }
 
@@ -92,7 +110,8 @@ pub fn installed(install: ModelOp) -> Factory {
         .send(install)
         .unwrap_or_else(|refusal| panic!("the Install is refused: {refusal}"));
     Factory {
-        state: installer.log().clone(),
+        state: Some(installer.log().clone()),
+        tables: BTreeMap::new(),
     }
 }
 
@@ -100,9 +119,22 @@ pub fn installed(install: ModelOp) -> Factory {
 pub struct InterpReplica {
     replica: Model,
     log: String,
+    /// Every operation submitted here or received, as model_node lists them.
+    operations: Vec<ModelOp>,
 }
 
 impl InterpReplica {
+    /// The replica itself, for what the port does not read.
+    pub fn model(&self) -> &Model {
+        &self.replica
+    }
+
+    /// Every operation submitted here or received, in arrival order: display
+    /// only, a remote one counts once per copy received.
+    pub fn operations(&self) -> &[ModelOp] {
+        &self.operations
+    }
+
     fn message(&self, payload: Payload, resolver: &Resolver) -> Value {
         to_json(Message {
             payload,
@@ -134,8 +166,9 @@ impl ReplicaPort for InterpReplica {
         let op: ModelOp = serde_json::from_value(op).map_err(|e| format!("op refused: {e}"))?;
         let message = self
             .replica
-            .send(op)
+            .send(op.clone())
             .map_err(|refusal| format!("Operation not enabled: {refusal}"))?;
+        self.operations.push(op);
         Ok(self.message(Payload::Event(message.event().clone()), message.resolver()))
     }
 
@@ -144,10 +177,16 @@ impl ReplicaPort for InterpReplica {
             payload, resolver, ..
         } = self.read(ops).map_err(|e| format!("from {from}: {e}"))?;
         match payload {
-            Payload::Event(event) => self.replica.receive(EventMessage::new(event, resolver)),
-            Payload::Batch(batch) => self
-                .replica
-                .receive_batch(BatchMessage::new(batch, resolver)),
+            Payload::Event(event) => {
+                self.operations.push(event.op().clone());
+                self.replica.receive(EventMessage::new(event, resolver))
+            }
+            Payload::Batch(batch) => {
+                self.operations
+                    .extend(batch.events().iter().map(|event| event.op().clone()));
+                self.replica
+                    .receive_batch(BatchMessage::new(batch, resolver))
+            }
             Payload::Since(_) => return Err(format!("a frontier from {from} is not an event")),
         }
         Ok(())
@@ -261,15 +300,38 @@ impl ReplicaPort for InterpReplica {
             }
         };
         let raw = serde_json::to_vec(&exported).expect("a JSON value serializes");
+        let me = self.replica_id().to_string();
         if raw.len() > MAX_STATE_TRANSFER_LOG_BYTES {
+            eprintln!(
+                "[{me}] refusing a state transfer of log {} to {requester}: the log is {} bytes, \
+                 ceiling is {MAX_STATE_TRANSFER_LOG_BYTES}",
+                self.log,
+                raw.len()
+            );
             return Some(Err(format!(
                 "this replica's log is {} bytes, above the {MAX_STATE_TRANSFER_LOG_BYTES} byte \
                  ceiling on one state transfer",
                 raw.len()
             )));
         }
+        eprintln!(
+            "[{me}] serving a state transfer to {requester} for log {}: {} bytes",
+            self.log,
+            raw.len()
+        );
         let snapshot = self.snapshot_for(requester)?;
         Some(snapshot.map(|snapshot| (snapshot, LogPayload::encode(exported, &raw))))
+    }
+
+    /// Whether the snapshot's member order disagrees with the table this
+    /// replica shares with its node's other logs; an undecodable one is left
+    /// to [`Self::adopt_transfer`] to refuse.
+    fn reorders_members(&self, snapshot: &Opaque) -> bool {
+        decode_remote::<StateSnapshot<ModelOp>>(snapshot).is_ok_and(|snapshot| {
+            !lock_interner(self.replica.tcsb().shared_interner())
+                .resolver()
+                .agrees_with(snapshot.resolver())
+        })
     }
 
     fn adopt_transfer(
