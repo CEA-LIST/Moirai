@@ -5,7 +5,8 @@
 #    moirai-network (own target dir), the four nw31z digest tests are ok: every fixture digests to
 #    its 1251af7 value in file key order and with every key order reversed.
 #  2 change_set: since 1251af7 only moirai-semantics/src/digest.rs and moirai-network/src/workload.rs
-#    change outside the oracle files; the oracle files are as at this gate's commit.
+#    change outside the oracle files; the oracle files are as at this gate's commit. Round 2 adds
+#    ecr1a_describe_fixtures.rs to them: its PINNED_ELSEWHERE skips tests/nw31z/fixtures.
 #  3 named_in_workspace: the 6 named tests (the five nw31z tests, plain features, and
 #    moirai-interp's keys_are_sorted canary) are ok in one cargo test --workspace run.
 #  4 regression_by_name: every test ok at 1251af7 (NW.31y's assessment run, base-1251af7-workspace.txt)
@@ -35,7 +36,7 @@ nw31z_state_digest_order tests/nw31z_state_digest_order.rs nw31z_state_digest_is
 moirai_interp src/lib.rs eval::tests::keys_are_sorted_because_the_map_behind_them_is_ordered
 EOF
 )
-ORACLE_FILES='moirai-semantics/tests/nw31z_digest_order.rs moirai-semantics/tests/nw31z_no_preserve_order.rs moirai-network/tests/nw31z_state_digest_order.rs'
+ORACLE_FILES='moirai-semantics/tests/nw31z_digest_order.rs moirai-semantics/tests/nw31z_no_preserve_order.rs moirai-network/tests/nw31z_state_digest_order.rs moirai-interp/tests/ecr1a_describe_fixtures.rs'
 mkdir -p "$OUT" "$TMPDIR" "$CARGO_TARGET_DIR" "$FORCED_TARGET" || exit 2
 free=$(df --output=avail -BG /volatile | tail -n 1 | tr -dc 0-9)
 [ "$free" -ge 31 ] || { echo "SETUP: DISK $free GB free on /volatile"; exit 2; }
