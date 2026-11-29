@@ -29,12 +29,7 @@ moirai-protocol = { path = "../moirai-protocol", features = ["serde"] }
 # `rand_core`, which nothing here calls: keypairs are still built from an
 # explicit 32-byte seed, so the entropy decision remains this crate's and is
 # visible in `key.rs` rather than buried in a dependency's default.
-#
-# shortcut: `batch` is off, so `key::verify_batch` does not build under
-# `gov-crypto` yet: the `merlin` it pulls turns on `zeroize`'s derive, which
-# changes model-store's existing `zeroize` lock entry. Restore
-# `features = ["batch"]` with that lock change in step S6 (signed).
-ed25519-dalek = { version = "2.2", optional = true }
+ed25519-dalek = { version = "2.2", optional = true, features = ["batch"] }
 # The two checks `verify_strict` makes and the batch equation does not: a
 # signature commitment that is not a curve point, and one of small order. Not a
 # new tree — `ed25519-dalek` is built on it — and named here because

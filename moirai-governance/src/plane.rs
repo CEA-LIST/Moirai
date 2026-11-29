@@ -917,6 +917,13 @@ impl GovPlane {
     pub fn memoized_folds(&self) -> usize {
         self.memo.len()
     }
+
+    /// The fold at `heads`, through this plane's memo: what an operation's
+    /// author held at its own cut, which the refold has already taken for every
+    /// operation it applied.
+    pub fn fold_at(&mut self, heads: &[Hash]) -> Result<GovView, GovernanceError> {
+        self.dag.fold_with(heads, &mut self.memo)
+    }
 }
 
 /// The display form of every principal a view puts in a model log.
