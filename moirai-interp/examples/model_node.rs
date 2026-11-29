@@ -2387,7 +2387,7 @@ fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)
                     replica_id,
                     format!(
                         "MOIRAI_GOVERNANCE_GENESIS is set ({}) while MOIRAI_GOVERNANCE is off; \
-                         set MOIRAI_GOVERNANCE=lite to govern, or unset the genesis",
+                         set MOIRAI_GOVERNANCE={MODE} to govern, or unset the genesis",
                         Path::new(&path).display()
                     ),
                 );

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use moirai_governance::seam::hash::Hash;
 use moirai_governance::{
-    GenesisCertificate, GovOp, GovPlane, Principal, Role, SessionId, SharedPlane, SignedGovOp,
+    GenesisCertificate, GovOp, Principal, SessionId, SharedPlane, SignedGovOp,
 };
 #[cfg(feature = "gov-crypto")]
 use moirai_governance::{ModelSigner, ReplicaKeypair};
@@ -117,19 +117,6 @@ pub struct GovLog {
     keypair: Option<Box<ReplicaKeypair>>,
 }
 
-/// Whether `op`'s author could cast it at its own cut, the fold's own test
-/// (an Invite needs a writer, every other decision an admin).
-fn authorized(plane: &mut GovPlane, op: &SignedGovOp) -> bool {
-    let role = plane
-        .fold_at(op.predecessors())
-        .ok()
-        .and_then(|view| view.role_of(op.author()));
-    match op.op() {
-        GovOp::Invite { .. } => matches!(role, Some(Role::Admin | Role::Member)),
-        _ => role == Some(Role::Admin),
-    }
-}
-
 impl GovLog {
     pub fn plane(&self) -> &SharedPlane {
         &self.plane
@@ -182,6 +169,27 @@ impl GovLog {
         self.journal
             .borrow_mut()
             .record(&self.me, &self.log, from, "refused", cause);
+    }
+
+    /// The author and cause of each op placed in G (by this merge or apply, or
+    /// released from the parked ones) whose author held no authority for it at
+    /// its own cut; it stays in the DAG, where the fold gives it no effect.
+    fn unauthorized(&self, placed: &[Hash]) -> Vec<(String, String)> {
+        let mut plane = self.plane.write();
+        let mut found = Vec::new();
+        for hash in placed {
+            if plane.authorized(hash).unwrap_or(false) {
+                continue;
+            }
+            let author = plane
+                .get(hash)
+                .map_or_else(String::new, |op| op.author().display_id());
+            let cause = format!(
+                "governance op {hash} by {author} refused: its author holds no authority for it at its own cut"
+            );
+            found.push((author, cause));
+        }
+        found
     }
 
     /// The session, the heads, the members and roles of the fold, the ops
@@ -262,9 +270,14 @@ impl ReplicaPort for GovLog {
             Some(keypair) => SignedGovOp::sign(op, heads, keypair),
             None => return Err("this replica holds no signing key".to_string()),
         };
-        self.plane
-            .apply(signed.clone())
+        let settled = self
+            .plane
+            .write()
+            .apply_settling(signed.clone())
             .map_err(|e| format!("governance op refused: {e}"))?;
+        for (author, cause) in self.unauthorized(&settled) {
+            self.refuse(&author, &cause);
+        }
         self.refold_models();
         Ok(json!({ "ops": [signed] }))
     }
@@ -287,26 +300,18 @@ impl ReplicaPort for GovLog {
                 )),
             }
         }
-        let merged = self.plane.merge(decoded.iter().cloned());
+        let merged = self.plane.merge(decoded);
         causes.extend(
             merged
                 .refused()
                 .iter()
                 .map(|hash| format!("governance op {hash} refused by the merge")),
         );
-        let applied: BTreeSet<&Hash> = merged.applied().iter().collect();
-        {
-            let mut plane = self.plane.write();
-            for op in decoded.iter().filter(|op| applied.contains(op.hash())) {
-                if !authorized(&mut plane, op) {
-                    causes.push(format!(
-                        "governance op {} by {} refused: its author holds no authority for it at its own cut",
-                        op.hash(),
-                        op.author().display_id()
-                    ));
-                }
-            }
-        }
+        causes.extend(
+            self.unauthorized(merged.applied())
+                .into_iter()
+                .map(|(_, cause)| cause),
+        );
         for cause in &causes {
             self.refuse(from, cause);
         }

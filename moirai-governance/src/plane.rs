@@ -281,12 +281,18 @@ impl GovPlane {
     /// nobody will send twice.
     pub fn apply(&mut self, op: SignedGovOp) -> Result<Hash, GovernanceError> {
         let hash = *op.hash();
+        self.apply_settling(op)?;
+        Ok(hash)
+    }
+
+    /// [`GovPlane::apply`], answering the parked operations it placed too.
+    pub fn apply_settling(&mut self, op: SignedGovOp) -> Result<Vec<Hash>, GovernanceError> {
         let moved = self.absorb(op)?;
-        let settled = !self.settle_pending().is_empty();
-        if moved || settled {
+        let settled = self.settle_pending();
+        if moved || !settled.is_empty() {
             self.refold();
         }
-        Ok(hash)
+        Ok(settled)
     }
 
     /// Take a peer's governance operations in whatever order they arrived.
@@ -918,11 +924,15 @@ impl GovPlane {
         self.memo.len()
     }
 
-    /// The fold at `heads`, through this plane's memo: what an operation's
-    /// author held at its own cut, which the refold has already taken for every
-    /// operation it applied.
-    pub fn fold_at(&mut self, heads: &[Hash]) -> Result<GovView, GovernanceError> {
-        self.dag.fold_with(heads, &mut self.memo)
+    /// Whether the operation `hash` names was cast by an author holding the
+    /// authority for it at its own cut, the fold's test through this plane's
+    /// memo; false for one this DAG does not hold.
+    pub fn authorized(&mut self, hash: &Hash) -> Result<bool, GovernanceError> {
+        let Some(op) = self.dag.get(hash) else {
+            return Ok(false);
+        };
+        let view = self.dag.fold_with(op.predecessors(), &mut self.memo)?;
+        Ok(op.op().may_be_cast_by(view.role_of(op.author())))
     }
 }
 

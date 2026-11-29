@@ -151,32 +151,39 @@ struct Gate {
     /// the fold withdrew (a stranger the fold never decided about is counted).
     masked: BTreeSet<String>,
     refused: u64,
-    /// The ops refused here, oldest first, so a copy refused again counts once (an
-    /// op without a name counts per copy); pruned at delivery, at most REFUSALS_KEPT.
-    refusals: VecDeque<(String, Seq, Hash)>,
+    /// The ops refused here, oldest first, so a copy refused again for the same
+    /// reason (a bad signature, or not a member) counts once (an op without a
+    /// name counts per copy); pruned at delivery, at most REFUSALS_KEPT.
+    refusals: VecDeque<(String, Seq, Hash, bool)>,
+    /// Whether this log's authenticator can sign its writes (signed mode).
+    #[cfg(feature = "gov-crypto")]
+    signs: bool,
 }
 
 /// How many refusals a gate remembers: past it, the oldest is forgotten.
 const REFUSALS_KEPT: usize = 4096;
 
 /// Whether this refusal of `origin`'s op `seq` is its first here, remembering it.
+/// `forged` keeps a signature refusal apart from a membership one: the name
+/// ignores the signature, and a genuine copy refused after a forged one is news.
 fn first_refusal(
-    refusals: &mut VecDeque<(String, Seq, Hash)>,
+    refusals: &mut VecDeque<(String, Seq, Hash, bool)>,
     origin: &str,
     seq: Seq,
     name: Option<Hash>,
+    forged: bool,
 ) -> bool {
     let Some(name) = name else { return true };
     if refusals
         .iter()
-        .any(|(o, s, n)| o == origin && *s == seq && *n == name)
+        .any(|(o, s, n, f)| o == origin && *s == seq && *n == name && *f == forged)
     {
         return false;
     }
     if refusals.len() == REFUSALS_KEPT {
         refusals.pop_front();
     }
-    refusals.push_back((origin.to_string(), seq, name));
+    refusals.push_back((origin.to_string(), seq, name, forged));
     true
 }
 
@@ -334,7 +341,7 @@ impl InterpReplica {
         });
         // A delivered op is never judged again.
         gate.refusals
-            .retain(|(origin, seq, _)| *seq > delivered.get(origin).copied().unwrap_or(0));
+            .retain(|(origin, seq, ..)| *seq > delivered.get(origin).copied().unwrap_or(0));
     }
 
     /// The names of the latest event per origin delivered here: what a write
@@ -399,7 +406,7 @@ impl InterpReplica {
         // Signed, only a writer's proven signature is admissible: a missing or
         // forged one is refused visibly, never delivered or held.
         if cfg!(feature = "gov-crypto") && !authorship.is_proven() {
-            if first_refusal(&mut gate.refusals, &origin, seq, name) {
+            if first_refusal(&mut gate.refusals, &origin, seq, name, true) {
                 gate.refused += 1;
                 let cause = match cut.signature {
                     None => format!("{origin}'s op carries no signature"),
@@ -432,7 +439,7 @@ impl InterpReplica {
                 }
                 // Judged on every copy, since the fold may have re-admitted the origin since.
                 Verdict::Unauthorized => {
-                    if !first_refusal(&mut gate.refusals, &origin, seq, name) {
+                    if !first_refusal(&mut gate.refusals, &origin, seq, name, false) {
                         return;
                     }
                     gate.refused += 1;
@@ -506,7 +513,7 @@ impl InterpReplica {
                     }
                     Verdict::Unauthorized => {
                         let (seq, entry) = first.remove_entry();
-                        if !first_refusal(&mut gate.refusals, origin, seq, entry.name) {
+                        if !first_refusal(&mut gate.refusals, origin, seq, entry.name, false) {
                             continue;
                         }
                         gate.refused += 1;
@@ -624,6 +631,12 @@ impl ReplicaPort for InterpReplica {
                     return Err(format!(
                         "{me} is not a member of the governance fold at heads [{}]: only a member writes",
                         heads.join(", ")
+                    ));
+                }
+                #[cfg(feature = "gov-crypto")]
+                if !gate.signs {
+                    return Err(format!(
+                        "{me} holds no signing key: a write it cannot sign is refused here, as every peer would refuse it"
                     ));
                 }
                 Some(Cut {
@@ -962,6 +975,8 @@ impl Gated for InterpReplica {
             masked: BTreeSet::new(),
             refused: 0,
             refusals: VecDeque::new(),
+            #[cfg(feature = "gov-crypto")]
+            signs: false,
         });
         self.count();
     }
@@ -969,6 +984,7 @@ impl Gated for InterpReplica {
     #[cfg(feature = "gov-crypto")]
     fn sign_as(&mut self, signer: ModelSigner) {
         if let Some(gate) = &mut self.gate {
+            gate.signs = signer.public().is_some();
             gate.authenticator = Box::new(signer);
         }
     }

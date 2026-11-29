@@ -511,9 +511,7 @@ impl GovDag {
             };
             let author = op.author().to_owned();
             let at_issue = self.fold_at(op.predecessors(), memo)?;
-            let role = at_issue.role_of(&author);
-            let is_admin = role == Some(Role::Admin);
-            let may_invite = matches!(role, Some(Role::Admin | Role::Member));
+            let authorized = op.op().may_be_cast_by(at_issue.role_of(&author));
 
             let mut vote = |subject, kind| {
                 let entry: &mut Votes = claims.entry((subject, kind)).or_default();
@@ -529,7 +527,7 @@ impl GovDag {
                     role,
                     credential,
                 } => {
-                    if may_invite {
+                    if authorized {
                         // An invitation confers nothing, so several may stand
                         // for one invitee. The lowest hash is taken so that the
                         // record is a function of the cut and not of arrival.
@@ -554,7 +552,7 @@ impl GovDag {
                     role,
                     credential,
                 } => {
-                    if is_admin {
+                    if authorized {
                         vote(
                             Subject::Principal(principal.to_owned()),
                             ClaimKind::Grant {
@@ -565,7 +563,7 @@ impl GovDag {
                     }
                 }
                 GovOp::Revoke { principal } => {
-                    if is_admin {
+                    if authorized {
                         vote(Subject::Principal(principal.to_owned()), ClaimKind::Revoke);
                     }
                 }
@@ -574,7 +572,7 @@ impl GovDag {
                     credential,
                     retiring,
                 } => {
-                    if is_admin {
+                    if authorized {
                         // One operation, two subjects. Each half is counted
                         // under its own quorum, so a composite whose retirement
                         // half cannot gather the votes still promotes, and the
@@ -591,7 +589,7 @@ impl GovDag {
                 }
                 #[cfg(feature = "gov-crypto")]
                 GovOp::PolicyChange { policy } => {
-                    if is_admin {
+                    if authorized {
                         vote(Subject::Policy, ClaimKind::Adopt(*policy));
                     }
                 }

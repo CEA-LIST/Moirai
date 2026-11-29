@@ -144,6 +144,16 @@ impl GovOp {
         }
     }
 
+    /// Whether an author holding `role` at this operation's own cut may cast
+    /// it: an invitation needs a writer, every other decision an admin. The
+    /// fold's rule, and the one a refusal at receive reads.
+    pub const fn may_be_cast_by(&self, role: Option<Role>) -> bool {
+        match self {
+            Self::Invite { .. } => matches!(role, Some(Role::Admin | Role::Member)),
+            _ => matches!(role, Some(Role::Admin)),
+        }
+    }
+
     /// Whether this operation is the DAG's root.
     pub const fn is_genesis(&self) -> bool {
         matches!(self, Self::Genesis { .. })
