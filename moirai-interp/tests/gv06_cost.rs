@@ -214,7 +214,11 @@ fn gv06_signed_receive_cost_is_recorded() {
                 "GV06 COST {} batch {} median_ratio {ratio:.3}",
                 l["load"], s["batch"]
             );
-            assert!(ratio.is_finite() && ratio > 0.0, "{}: no ratio measured", l["load"]);
+            assert!(
+                ratio.is_finite() && ratio > 0.0,
+                "{}: no ratio measured",
+                l["load"]
+            );
         }
     }
 }

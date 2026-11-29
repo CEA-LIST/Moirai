@@ -11,7 +11,8 @@
 #    oracle.
 #  2 curve_crates: the default build's tree (model_node's, dev-dependencies included) has no
 #    ed25519-dalek or curve25519-dalek; the gov-crypto build's has ed25519-dalek with "batch".
-#  3 signed: moirai-interp's gv06_signed (--features network,gov-crypto), every name below ok.
+#  3 signed: moirai-interp's gv06_signed (--features network,gov-crypto), every name below ok, and
+#    the malformed-signature test run alone uncaptured prints a refused line naming the signature.
 #  4 modes: tests/gv06/modes.py, six cases, in a network namespace with only loopback.
 #  5 nodes: tests/gv06/signed_nodes.py, GV.04's online_then_paused and revoke_silent as signed nodes.
 #  6 cost: moirai-interp's gv06_cost (release, --ignored) under cargo.lock and nodes.lock with no
@@ -45,7 +46,9 @@ NAMES=(gv06_signed_a_held_op_is_delivered_by_the_governance_arrival_alone gv06_s
   gv06_signed_an_adopt_over_a_pending_inbox_delivers_the_resent_op gv06_signed_a_fenced_hold_the_adopted_snapshot_covers_is_dropped
   gv06_g_ops_and_model_ops_are_signed_and_verified gv06_a_forged_revoke_is_not_applied_and_is_refused_with_its_cause
   gv06_a_forged_or_unsigned_model_op_is_refused_with_its_cause gv06_a_forged_op_in_a_batch_of_eight_is_refused_wherever_it_sits
-  gv06_an_equivocation_voids_both_arms_and_is_shown)
+  gv06_an_equivocation_voids_both_arms_and_is_shown gv06_a_malformed_signature_in_a_batch_refuses_that_event_alone
+  gv06_an_unauthorized_g_op_is_refused_once_and_the_frame_goes_on gv06_a_non_admin_local_g_submit_is_refused_at_intake)
+MALFORMED=gv06_a_malformed_signature_in_a_batch_refuses_that_event_alone
 MODES=(signed_on_default lite_on_signed lite_genesis_on_signed signed_genesis_on_lite signed_starts lite_starts)
 SCHEDULES=(online_then_paused revoke_silent)
 COST=gv06_signed_receive_cost_is_recorded
@@ -104,7 +107,9 @@ mkdir -p "$OUT/metamodels" && cp moirai-interp/tests/fixtures/json.metamodel.jso
 # 3
 scargo test -j 2 --locked -p moirai-interp --features network,gov-crypto --test gv06_signed -- --test-threads=1 > "$OUT/signed.log" 2>&1; code=$?
 notok=""; for n in "${NAMES[@]}"; do grep -qx "test $n ... ok" "$OUT/signed.log" || notok="$notok $n"; done
-if [ $code = 0 ] && [ -z "$notok" ] && grep -q "test result: ok. ${#NAMES[@]} passed; 0 failed" "$OUT/signed.log"; then echo "PASS signed (${#NAMES[@]} tests)"
+scargo test -j 2 --locked -p moirai-interp --features network,gov-crypto --test gv06_signed -- --exact "$MALFORMED" --nocapture > "$OUT/signed-stderr.log" 2>&1
+grep -qiE 'refused an op from [0-9a-f]{64}: .*signature' "$OUT/signed-stderr.log" || notok="$notok stderr_line"
+if [ $code = 0 ] && [ -z "$notok" ] && grep -q "test result: ok. ${#NAMES[@]} passed; 0 failed" "$OUT/signed.log"; then echo "PASS signed (${#NAMES[@]} tests, stderr line)"
 else bad signed "exit $code; not ok:$notok; $(grep -E '^error|panicked at' -A2 "$OUT/signed.log" | grep -vE '^--$|note: run with' | head -n 12 | cut -c1-300 | tr '\n' ' ')"; fi
 
 # 4, 5

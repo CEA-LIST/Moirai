@@ -9,7 +9,8 @@
 //!     the display ids the fold names as equivocators; each G refusal is also a decision
 //!     {log: <G's log id>, origin, decision: "refused", cause}
 //!   model bodies: each event's signature sits in its cut, the object holding its `gref`, under
-//!     `signature` (null when unsigned); a refusal for a bad or missing signature names "signature"
+//!     `signature` (omitted when unsigned, round 3 ruling); a refusal for a bad, malformed or
+//!     missing signature names "signature"
 //!
 //! The first eight tests are GV.04's in-process tests (moirai-interp/tests/gv04_admission.rs at
 //! 188e5b8) with their bodies unchanged and their helpers taking a seed name for each replica;
@@ -156,7 +157,12 @@ fn sync(asker: &mut Peer, donor: &mut Peer) {
     asker
         .model
         .apply_remote(&donor.id, batch)
-        .unwrap_or_else(|e| panic!("set-up: {} refused a batch from {}: {e}", asker.id, donor.id));
+        .unwrap_or_else(|e| {
+            panic!(
+                "set-up: {} refused a batch from {}: {e}",
+                asker.id, donor.id
+            )
+        });
 }
 
 /// `joiner` adopts `donor`'s state transfer of M.
@@ -764,7 +770,6 @@ fn gv06_signed_a_fenced_hold_the_adopted_snapshot_covers_is_dropped() {
     assert_eq!(admission(&j), [0, 0, 0], "j still holds or refused ops");
 }
 
-
 /// The `signature` of every event's cut in a body, in order: one per object holding a `gref`.
 fn signatures(v: &Value) -> Vec<Value> {
     fn walk(v: &Value, out: &mut Vec<Value>) {
@@ -883,7 +888,11 @@ fn gv06_g_ops_and_model_ops_are_signed_and_verified() {
         );
         took(&mut d, "a", body);
     }
-    assert_eq!(keys(&d), strings(&["a1"]), "d did not deliver a's signed ops");
+    assert_eq!(
+        keys(&d),
+        strings(&["a1"]),
+        "d did not deliver a's signed ops"
+    );
     assert_eq!(admission(&d), [0, 0, 0], "d held or refused a's signed ops");
 }
 
@@ -902,7 +911,11 @@ fn gv06_a_forged_revoke_is_not_applied_and_is_refused_with_its_cause() {
     let open = install(&mut a);
     took(&mut b, "a", &open);
     took(&mut d, "a", &open);
-    assert_eq!(gov_refused(&d), 0, "set-up: d counts refusals before any forgery");
+    assert_eq!(
+        gov_refused(&d),
+        0,
+        "set-up: d counts refusals before any forgery"
+    );
     let revoke_b = GovOp::Revoke {
         principal: principal("b"),
     };
@@ -953,14 +966,22 @@ fn gv06_a_forged_or_unsigned_model_op_is_refused_with_its_cause() {
     let open = install(&mut a);
     took(&mut b, "a", &open);
     took(&mut d, "a", &open);
-    let (b1, b2, b3) = (write(&mut b, "b1"), write(&mut b, "b2"), write(&mut b, "b3"));
+    let (b1, b2, b3) = (
+        write(&mut b, "b1"),
+        write(&mut b, "b2"),
+        write(&mut b, "b3"),
+    );
     took(&mut d, "b", &b1);
     let other = signatures(&b1)
         .into_iter()
         .next()
         .expect("set-up: b1 carries no cut");
     let _ = take(&mut d, "b", &with_signature(&b2, 0, &other));
-    assert_eq!(keys(&d), strings(&["b1"]), "d delivered b2 under b1's signature");
+    assert_eq!(
+        keys(&d),
+        strings(&["b1"]),
+        "d delivered b2 under b1's signature"
+    );
     assert_eq!(
         (admission(&d)[2], signature_refusals(&d, "b")),
         (1, 1),
@@ -1076,5 +1097,161 @@ fn gv06_an_equivocation_voids_both_arms_and_is_shown() {
         j!([id("a")]),
         "d's G read-out does not name a as the equivocator: {}",
         short(&view)
+    );
+}
+
+/// (S1, round 3) a batch of eight of b's ops through the node's sync path whose last cut carries a
+/// signature that does not decode (bad base64, then a wrong length): the batch still decodes, that
+/// one event is refused with the signature as cause and the seven before it are delivered; the
+/// genuine copy then delivers it.
+#[test]
+fn gv06_a_malformed_signature_in_a_batch_refuses_that_event_alone() {
+    let g = genesis();
+    let (mut a, mut b) = (peer("a", &g), peer("b", &g));
+    let history = vec![admit(&mut a, "b"), admit(&mut a, "d")];
+    for op in &history {
+        g_take(&mut b, "a", op);
+    }
+    let open = install(&mut a);
+    took(&mut b, "a", &open);
+    let want: Vec<String> = (1..=8).map(|i| format!("b{i}")).collect();
+    for k in &want {
+        write(&mut b, k);
+    }
+    let cases: [(&str, fn(&str) -> String); 2] = [
+        ("bad base64", |s| format!("!{}", &s[1..])),
+        ("wrong length", |s| s[..120].to_string()),
+    ];
+    for (what, malformed) in cases {
+        let mut d = peer("d", &g);
+        for op in &history {
+            g_take(&mut d, "a", op);
+        }
+        took(&mut d, "a", &open);
+        let batch = batch_from(&d, &mut b);
+        let found = signatures(&batch);
+        let last = found.get(7).and_then(Value::as_str).unwrap_or_else(|| {
+            panic!(
+                "set-up: b's batch has no signed eighth cut: {}",
+                short(&batch)
+            )
+        });
+        assert_eq!(
+            last.len(),
+            128,
+            "set-up: a signature is not 128 base64 characters"
+        );
+        let forged = with_signature(&batch, 7, &j!(malformed(last)));
+        assert_eq!(
+            d.model.apply_remote(&b.id, forged),
+            Ok(()),
+            "{what}: one malformed signature failed the whole batch"
+        );
+        assert_eq!(
+            keys(&d),
+            want[..7].to_vec(),
+            "{what}: d did not deliver exactly the seven honest ops"
+        );
+        assert_eq!(
+            (admission(&d)[2], signature_refusals(&d, "b")),
+            (1, 1),
+            "{what}: d's refusal of the op with a malformed signature (refused, refused decisions)"
+        );
+        let again = batch_from(&d, &mut b);
+        took(&mut d, "b", &again);
+        assert_eq!(
+            keys(&d),
+            want,
+            "{what}: the genuine copy of b8 was not delivered"
+        );
+        assert_eq!(progress(&d).1, 0, "{what}: d still has ops pending");
+    }
+}
+
+/// (S2, round 3) a governance op signed by c, a member and no admin at its gref, relayed by b:
+/// d's G refuses it once with c as origin and answers Ok, so a node goes on with the frame's
+/// other payloads, and b's model op after it is delivered.
+#[test]
+fn gv06_an_unauthorized_g_op_is_refused_once_and_the_frame_goes_on() {
+    let g = genesis();
+    let (mut a, mut b, mut c, mut d) = (peer("a", &g), peer("b", &g), peer("c", &g), peer("d", &g));
+    for who in ["b", "c", "d"] {
+        let op = admit(&mut a, who);
+        for p in [&mut b, &mut c, &mut d] {
+            g_take(p, "a", &op);
+        }
+    }
+    let open = install(&mut a);
+    took(&mut b, "a", &open);
+    took(&mut d, "a", &open);
+    let unauthorized = SignedGovOp::sign(
+        GovOp::Revoke {
+            principal: principal("b"),
+        },
+        plane_heads(&d),
+        &key("c"),
+    );
+    assert_eq!(
+        d.gov.apply_remote(&id("b"), j!({ "ops": [unauthorized] })),
+        Ok(()),
+        "d's G answered Err for an op it merged: a node would skip the frame's other payloads"
+    );
+    assert!(
+        d.gov.members().contains(&id("b")),
+        "d applied c's unauthorized revoke of b"
+    );
+    let glog = d.glog.clone();
+    let refused = |origin: Option<&str>| {
+        decisions_on(&d, &glog, origin)
+            .into_iter()
+            .filter(|(x, _)| x == "refused")
+            .count()
+    };
+    assert_eq!(
+        (gov_refused(&d), refused(None), refused(Some("c"))),
+        (1, 1, 1),
+        "d's refusal of c's op relayed by b (gov_refused, refused decisions on G, of them with c as origin)"
+    );
+    let b1 = write(&mut b, "b1");
+    took(&mut d, "b", &b1);
+    assert_eq!(
+        keys(&d),
+        strings(&["b1"]),
+        "d did not deliver b's op after the refusal"
+    );
+}
+
+/// (S3, round 3) c, a member and no admin, submits a revoke of b at its own G: refused at local
+/// intake with its cause, nothing written to c's G, so nothing to broadcast.
+#[test]
+fn gv06_a_non_admin_local_g_submit_is_refused_at_intake() {
+    let g = genesis();
+    let (mut a, mut c) = (peer("a", &g), peer("c", &g));
+    for who in ["b", "c"] {
+        let op = admit(&mut a, who);
+        g_take(&mut c, "a", &op);
+    }
+    let before = heads(&c);
+    let body = serde_json::to_value(GovOp::Revoke {
+        principal: principal("b"),
+    })
+    .expect("a governance op serializes");
+    match c.gov.submit(body) {
+        Ok(sent) => panic!(
+            "c's unauthorized revoke was accepted for broadcast: {}",
+            short(&sent)
+        ),
+        Err(cause) => {
+            let lower = cause.to_ascii_lowercase();
+            assert!(
+                lower.contains("authori") || lower.contains("admin"),
+                "c's refusal does not name its lack of authority: {cause}"
+            );
+        }
+    }
+    assert_eq!(heads(&c), before, "c's refused revoke was written to its G");
+    assert!(
+        c.gov.members().contains(&id("b")),
+        "c's refused revoke took effect on its own fold"
     );
 }
