@@ -4,7 +4,7 @@
 //! Under governance (plan D3, S4) each event travels with its cut and every
 //! remote one passes the fold's gate before `receive`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use moirai_governance::seam::admission::AdmissionRequest;
 use moirai_governance::seam::gref::Gref;
@@ -57,9 +57,15 @@ enum Payload {
     GovernedBatch(Batch<ModelOp>, Vec<Cut>),
 }
 
+/// The snapshot key under which a state transfer carries, governance on, the
+/// cuts of the events the joiner takes as delivered, so it serves them cut.
+const CUTS: &str = "cuts";
+
+/// One carried cut: origin, sequence, cut and name.
+type CarriedCut = (String, Seq, Cut, Option<Hash>);
+
 /// The governance heads an event was written under and the model events it
-/// names as predecessors (the fence's ties). Empty for an event whose cut this
-/// replica never saw (one adopted in a snapshot).
+/// names as predecessors (the fence's ties).
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Cut {
     gref: Gref,
@@ -102,6 +108,8 @@ fn judge(plane: &SharedPlane, event: &Event<ModelOp>, cut: &Cut, name: Option<Ha
 
 /// A remote event kept back from `receive` with why.
 struct Held {
+    /// The peer it came from, asked for G while it awaits governance.
+    from: String,
     event: Event<ModelOp>,
     resolver: Resolver,
     cut: Cut,
@@ -117,7 +125,8 @@ struct Gate {
     /// Held events by origin and sequence: a suffix per origin, so that nothing
     /// relayed from here has a gap.
     held: BTreeMap<String, BTreeMap<Seq, Held>>,
-    /// The cut and name of every event sent or delivered here, for serving and naming.
+    /// The cut and name of each event sent or received here that is still in
+    /// the outbox or inbox, and of each origin's latest delivered one.
     cuts: HashMap<(String, Seq), (Cut, Option<Hash>)>,
     /// Members whose rows this log leaves out of the stable minimum: the ones
     /// the fold withdrew (a stranger the fold never decided about is counted).
@@ -248,6 +257,33 @@ impl InterpReplica {
             .map_or(0, |idx| version.seq_by_idx(idx))
     }
 
+    /// The highest sequence of every origin delivered here.
+    fn delivered_by_origin(&self) -> HashMap<String, Seq> {
+        let since = self.replica.since();
+        let version = since.since().version();
+        version
+            .iter()
+            .filter_map(|(idx, seq)| Some((version.resolver().resolve(idx)?.0.clone(), seq)))
+            .collect()
+    }
+
+    /// Forgets the cuts nothing reads any more: those of events stabilized out
+    /// of the outbox, but each origin's latest delivered one, which a write
+    /// here names.
+    fn prune_cuts(&mut self) {
+        let delivered = self.delivered_by_origin();
+        let outbox: HashSet<(String, Seq)> = self
+            .replica
+            .tcsb()
+            .outbox()
+            .map(|event| (event.id().origin_id().0.clone(), event.id().seq()))
+            .collect();
+        let Some(gate) = &mut self.gate else { return };
+        gate.cuts.retain(|key, _| {
+            key.1 >= delivered.get(&key.0).copied().unwrap_or(0) || outbox.contains(key)
+        });
+    }
+
     /// The names of the latest event per origin delivered here: what a write
     /// here follows, so a survivor's write ties a fenced event it delivered.
     fn predecessors(&self, gate: &Gate) -> Vec<Hash> {
@@ -284,7 +320,9 @@ impl InterpReplica {
             .held
             .get(&origin)
             .and_then(|held| held.keys().next().copied());
+        // Also a copy already admitted but still in the Tcsb inbox (its cut is kept).
         if seq <= delivered
+            || gate.cuts.contains_key(&(origin.clone(), seq))
             || gate
                 .held
                 .get(&origin)
@@ -328,6 +366,7 @@ impl InterpReplica {
         gate.held.entry(origin).or_default().insert(
             seq,
             Held {
+                from: from.to_string(),
                 event,
                 resolver,
                 cut,
@@ -366,6 +405,9 @@ impl InterpReplica {
                     Verdict::Fenced => (true, fenced_cause(origin)),
                 };
                 if cause != entry.cause {
+                    if !fenced {
+                        gate.journal.borrow_mut().want_sync(&entry.from);
+                    }
                     let decision = if fenced { "fenced" } else { "held" };
                     gate.journal
                         .borrow_mut()
@@ -498,12 +540,12 @@ impl ReplicaPort for InterpReplica {
         } = self.read(ops).map_err(|e| format!("from {from}: {e}"))?;
         if self.gate.is_some() {
             let events: Vec<(Event<ModelOp>, Cut)> = match payload {
-                Payload::Event(event) => vec![(event, Cut::default())],
-                Payload::Batch(batch) => batch
-                    .into_events()
-                    .into_iter()
-                    .map(|event| (event, Cut::default()))
-                    .collect(),
+                // Judged at no gref, a cut-less event would read as current.
+                Payload::Event(_) | Payload::Batch(_) => {
+                    return Err(format!(
+                        "an event from {from} without its cut refused: governance is on"
+                    ));
+                }
                 Payload::Governed(event, cut) => vec![(event, cut)],
                 Payload::GovernedBatch(batch, cuts) => {
                     if cuts.len() != batch.events().len() {
@@ -523,6 +565,7 @@ impl ReplicaPort for InterpReplica {
             // A survivor's tie in this frame may lift a fence.
             self.drain();
             self.remask();
+            self.prune_cuts();
             self.count();
             return Ok(());
         }
@@ -562,18 +605,18 @@ impl ReplicaPort for InterpReplica {
         let payload = match &self.gate {
             None => Payload::Batch(batch),
             Some(gate) => {
-                let cuts = batch
-                    .events()
-                    .iter()
-                    .map(|event| {
+                // Never a cut-less event: a peer would judge it at the wrong gref.
+                let version = batch.version().clone();
+                let (events, cuts) = batch
+                    .into_events()
+                    .into_iter()
+                    .filter_map(|event| {
                         let key = (event.id().origin_id().0.clone(), event.id().seq());
-                        gate.cuts
-                            .get(&key)
-                            .map(|(cut, _)| cut.clone())
-                            .unwrap_or_default()
+                        let cut = gate.cuts.get(&key)?.0.clone();
+                        Some((event, cut))
                     })
-                    .collect();
-                Payload::GovernedBatch(batch, cuts)
+                    .unzip();
+                Payload::GovernedBatch(Batch::new(events, version), cuts)
             }
         };
         Ok(self.message(payload, answer.resolver()))
@@ -618,10 +661,22 @@ impl ReplicaPort for InterpReplica {
             lock_interner(self.replica.tcsb().shared_interner())
                 .intern(&ReplicaId::from(requester));
         }
-        Some(
-            serde_json::to_value(self.replica.snapshot())
-                .map_err(|e| format!("the snapshot does not serialize: {e}")),
-        )
+        let mut snapshot = match serde_json::to_value(self.replica.snapshot()) {
+            Ok(snapshot) => snapshot,
+            Err(e) => return Some(Err(format!("the snapshot does not serialize: {e}"))),
+        };
+        if let Some(gate) = &self.gate {
+            // The joiner's inbox is empty: carry no cut of an event past its delivered.
+            let delivered = self.delivered_by_origin();
+            let cuts: Vec<CarriedCut> = gate
+                .cuts
+                .iter()
+                .filter(|((origin, seq), _)| *seq <= delivered.get(origin).copied().unwrap_or(0))
+                .map(|((origin, seq), (cut, name))| (origin.clone(), *seq, cut.clone(), *name))
+                .collect();
+            snapshot[CUTS] = to_json(cuts);
+        }
+        Some(Ok(snapshot))
     }
 
     fn sync_body(&self, _log_id: &LogId) -> Opaque {
@@ -652,7 +707,8 @@ impl ReplicaPort for InterpReplica {
                 continue;
             };
             let (event, cut) = match payload {
-                Payload::Event(event) => (event, None),
+                // Under the gate a cut-less event would be refused whole.
+                Payload::Event(event) if self.gate.is_none() => (event, None),
                 Payload::Governed(event, cut) => (event, Some(cut)),
                 _ => continue,
             };
@@ -725,6 +781,16 @@ impl ReplicaPort for InterpReplica {
         snapshot: Opaque,
         log: LogPayload,
     ) -> Result<(), String> {
+        let carried: Vec<CarriedCut> = match (&self.gate, snapshot.get(CUTS)) {
+            (None, _) => Vec::new(),
+            (Some(_), None) => {
+                return Err(format!(
+                    "a snapshot from {from} refused: it carries no cuts while governance is on"
+                ));
+            }
+            (Some(_), Some(cuts)) => serde_json::from_value(cuts.clone())
+                .map_err(|e| format!("a snapshot from {from} refused: its cuts {e}"))?,
+        };
         let snapshot: StateSnapshot<ModelOp> = decode_remote(&snapshot)
             .map_err(|e| format!("a malformed snapshot from {from}: {e}"))?;
         // Every member list must be the snapshot's, or adopting panics.
@@ -744,6 +810,11 @@ impl ReplicaPort for InterpReplica {
         // Adopting drops the mask: the fold puts it back.
         if let Some(gate) = &mut self.gate {
             gate.masked.clear();
+            gate.cuts.extend(
+                carried
+                    .into_iter()
+                    .map(|(origin, seq, cut, name)| ((origin, seq), (cut, name))),
+            );
             self.remask();
         }
         Ok(())
@@ -793,18 +864,18 @@ impl Gated for InterpReplica {
                 *table = fold;
             }
         } else {
-            let added = {
-                let mut table = lock_interner(&table);
-                writers.iter().filter(|id| table.intern(id).1).count()
-            };
-            if added > 0 {
-                // A pull syncs the replica's rows with its grown table.
-                let since = self.replica.since();
-                self.replica.pull(since);
+            let mut locked = lock_interner(&table);
+            for id in &writers {
+                locked.intern(id);
             }
+            drop(locked);
+            // A pull syncs the rows with the table, which a sibling log may have grown.
+            let since = self.replica.since();
+            self.replica.pull(since);
         }
         self.remask();
         self.drain();
+        self.prune_cuts();
         self.count();
     }
 }
