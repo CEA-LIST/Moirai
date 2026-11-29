@@ -10,7 +10,7 @@
 #    moirai-protocol/src/replica.rs).
 #  2 founders: tests/gv05/founders.py, in a network namespace with only loopback.
 #  3 editor_lite: tests/gv05/editor_arm.sh off, then lite, on this model_node, the editor at
-#    9542ab6 with a clean tracked tree; judged by tests/gv05/compare.py.
+#    9542ab6 with a clean tracked tree; judged by tests/gv05/compare.py (one known race there).
 #  4 cost: moirai-interp's gv05_cost (release, --ignored) under cargo.lock and nodes.lock with no
 #    cargo, rustc, model_node or moirai-bootnode running (else NOT RUN, which fails).
 #  5 gv04 (full run only): GV04_SPEC=188e5b8 bash tests/gv04/gate.sh --subset ends SUBSET PASS, or
@@ -94,7 +94,7 @@ flock "$LOCKS/cargo.lock" flock "$LOCKS/nodes.lock" bash -c '
   echo "uptime: $(uptime)"
   GV05_COST_OUT="$1" exec "$2" --ignored --exact "$3" --nocapture --test-threads=1' _ "$OUT/cost.json" "$CBIN" "$COST" > "$OUT/cost.log" 2>&1; code=$?
 if [ $code = 9 ]; then echo "NOT RUN cost: not quiet, $(grep '^BUSY' "$OUT/cost.log")"; fail=1
-elif [ $code = 0 ] && grep -qx "test $COST ... ok" "$OUT/cost.log"; then echo "PASS cost ($(grep -E '^GV05 COST [a-z"]+ median_ratio' "$OUT/cost.log" | cut -d' ' -f3- | tr '\n' ';'))"
+elif [ $code = 0 ] && grep -q '^test result: ok. 1 passed; 0 failed' "$OUT/cost.log"; then echo "PASS cost ($(grep -E '^GV05 COST [a-z"]+ median_ratio' "$OUT/cost.log" | cut -d' ' -f3- | tr '\n' ';'))"
 else bad cost "exit $code; $(grep -E 'median_ratio|panicked|is over' "$OUT/cost.log" | head -n 4 | cut -c1-300 | tr '\n' ' ')"; fi
 
 facts() {

@@ -91,7 +91,7 @@ def main():
                 print(f"GV05 founders {ids[0]} PASS")
             except Fail as e:
                 ok = False
-                print(f"GV05 founders {ids[0]} FAIL: {str(e)[:700]}")
+                print(f"GV05 founders {ids[0]} FAIL: {str(e).replace(chr(10), ' | ')[:700]}")
     except SetUp as e:
         print(f"GV05 founders SETUP: {e}")
         return 2
