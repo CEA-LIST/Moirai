@@ -109,9 +109,10 @@
 //!
 //! `MOIRAI_GOVERNANCE` is `off` (unset or empty), `lite` or `signed` (refused
 //! on this build, which lacks the feature `gov-crypto`). Under `lite`,
-//! `MOIRAI_GOVERNANCE_GENESIS` names a genesis minted by gov_bootstrap, the
-//! session is its hash (an explicit `SESSION_ID` must equal it), and the node
-//! hosts the governance log G beside its model logs: `GET /api/governance`,
+//! `MOIRAI_GOVERNANCE_GENESIS` names a genesis minted by gov_bootstrap (its
+//! bare certificate, or its whole printed document, whose `ops` G takes before
+//! the node serves), the session is its hash (an explicit `SESSION_ID` must
+//! equal it), and the node hosts the governance log G beside its model logs: `GET /api/governance`,
 //! `POST /api/governance/admit` `{principal, role}` and `/revoke` `{principal}`.
 //! Model logs do not read the fold yet. A genesis set while off is refused,
 //! and so is a `LOG_ID` equal to G's. G is not a model: `GET /api/models`
@@ -259,7 +260,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use moirai_governance::policy::{Credential, Role};
-use moirai_governance::{GenesisCertificate, GovOp, Principal, SignedGovOp};
+use moirai_governance::{GenesisCertificate, GovOp, Principal, SharedPlane, SignedGovOp};
 use moirai_interp::ModelOp;
 use moirai_interp::migrate::{adapter_refusal, migrate, rebase};
 use moirai_netstack::{LogId, ReplicaPort, decode_json};
@@ -2155,26 +2156,26 @@ struct Started {
 }
 
 /// The node over `transport`, hosting `log_id` with `members`, each of which
-/// must be a valid replica id.
+/// must be a valid replica id, and G with `gov_ops` merged when `genesis` is given.
 fn open_node(
     replica_id: String,
     members: &[String],
     transport: AnyTransport,
     log_id: LogId,
     genesis: Option<&GenesisCertificate>,
+    gov_ops: &[SignedGovOp],
 ) -> Node {
     for member in members {
         if let Err(error) = moirai_protocol::replica::validate_replica_id(member) {
             panic!("{error}");
         }
     }
-    let mut node = Node::new(
-        governed(factory(), genesis.cloned()),
-        replica_id,
-        &member_refs(members),
-        transport,
-        log_id,
-    );
+    let logs = governed(factory(), genesis.cloned());
+    if let Some(plane) = logs.plane() {
+        // Before Node::new opens the model log, so its member table is the fold's.
+        plane.merge(gov_ops.iter().cloned());
+    }
+    let mut node = Node::new(logs, replica_id, &member_refs(members), transport, log_id);
     if let Some(genesis) = genesis {
         node.host_log(moirai_netstack_governed::log_id(&genesis.session_id()))
             .expect("G is the only log hosted beside the default one");
@@ -2223,6 +2224,7 @@ fn start_zenoh(
     peers_file: Option<&Path>,
     log_id: LogId,
     genesis: Option<&GenesisCertificate>,
+    gov_ops: &[SignedGovOp],
 ) -> Started {
     let id = replica_id.to_string();
     let client = TransportConfig::from_env().is_ok_and(|config| config.is_client());
@@ -2310,7 +2312,7 @@ fn start_zenoh(
             (transport, members, listen_port, http_listener, http_port)
         }
     };
-    let node = open_node(id, &members, transport, log_id, genesis);
+    let node = open_node(id, &members, transport, log_id, genesis, gov_ops);
     Started {
         node,
         listen_port,
@@ -2325,10 +2327,17 @@ fn refuse(replica_id: &str, why: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+/// gov_bootstrap's printed document; its other fields are the rig's.
+#[derive(Deserialize)]
+struct Minted {
+    genesis: SignedGovOp,
+    ops: Vec<SignedGovOp>,
+}
+
 /// `MOIRAI_GOVERNANCE` and its genesis, read before anything binds: the
-/// genesis when lite, `None` when off, and the end of the process on any
-/// configuration error (plan D3 section 4).
-fn governance(replica_id: &str) -> Option<GenesisCertificate> {
+/// genesis and the ops minted with it when lite, `None` when off, and the end
+/// of the process on any configuration error (plan D3 section 4).
+fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)> {
     let genesis = env::var_os("MOIRAI_GOVERNANCE_GENESIS").filter(|path| !path.is_empty());
     let mode = env::var_os("MOIRAI_GOVERNANCE").map(|mode| mode.to_string_lossy().into_owned());
     match mode.as_deref() {
@@ -2353,12 +2362,30 @@ fn governance(replica_id: &str) -> Option<GenesisCertificate> {
                      genesis minted by gov_bootstrap",
                 );
             };
-            let genesis = std::fs::read_to_string(&path)
+            let (genesis, ops) = std::fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|text| {
-                    serde_json::from_str::<SignedGovOp>(&text).map_err(|e| e.to_string())
+                .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()))
+                .and_then(|value| {
+                    if value.get("genesis").is_some() {
+                        serde_json::from_value::<Minted>(value).map(|m| (m.genesis, m.ops))
+                    } else {
+                        serde_json::from_value::<SignedGovOp>(value).map(|op| (op, Vec::new()))
+                    }
+                    .map_err(|e| e.to_string())
                 })
-                .and_then(|op| GenesisCertificate::from_signed(op).map_err(|e| e.to_string()))
+                .and_then(|(op, ops)| {
+                    let genesis = GenesisCertificate::from_signed(op).map_err(|e| e.to_string())?;
+                    let merged = SharedPlane::from_genesis(genesis.clone()).merge(ops.clone());
+                    if merged.refused().is_empty() && merged.is_complete() {
+                        Ok((genesis, ops))
+                    } else {
+                        Err(format!(
+                            "its ops do not all apply to its genesis ({} refused, {} missing)",
+                            merged.refused().len(),
+                            merged.missing().len()
+                        ))
+                    }
+                })
                 .unwrap_or_else(|why| {
                     refuse(
                         replica_id,
@@ -2381,7 +2408,7 @@ fn governance(replica_id: &str) -> Option<GenesisCertificate> {
                 );
             }
             eprintln!("[{replica_id}] governance lite, session {session}");
-            Some(genesis)
+            Some((genesis, ops))
         }
         Some("signed") => refuse(
             replica_id,
@@ -2401,7 +2428,8 @@ fn main() {
         eprintln!("Invalid REPLICA_ID: {error}");
         std::process::exit(1);
     }
-    let genesis = governance(&replica_id);
+    let (genesis, gov_ops) = governance(&replica_id).unzip();
+    let gov_ops = gov_ops.unwrap_or_default();
     let listen_port: u16 = env::var("LISTEN_PORT")
         .unwrap_or_else(|_| "9001".to_string())
         .parse()
@@ -2477,6 +2505,7 @@ fn main() {
                 transport,
                 log_id,
                 genesis.as_ref(),
+                &gov_ops,
             );
             Started {
                 node,
@@ -2494,6 +2523,7 @@ fn main() {
             peers_file.as_deref(),
             log_id,
             genesis.as_ref(),
+            &gov_ops,
         ),
     };
 

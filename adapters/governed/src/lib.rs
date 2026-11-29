@@ -479,6 +479,13 @@ pub struct GovernedFactory<F> {
     holding: Holding,
 }
 
+impl<F> GovernedFactory<F> {
+    /// G's plane when governance is on: ops merged here before a log opens are in its fold.
+    pub fn plane(&self) -> Option<&SharedPlane> {
+        self.governance.as_ref().map(|governance| &governance.plane)
+    }
+}
+
 /// `inner`'s logs, and G when `genesis` is given (governance on).
 pub fn governed<F>(inner: F, genesis: Option<GenesisCertificate>) -> GovernedFactory<F> {
     GovernedFactory {
