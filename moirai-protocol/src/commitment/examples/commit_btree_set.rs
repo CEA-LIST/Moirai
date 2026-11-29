@@ -419,7 +419,7 @@ mod tests {
         >,
     >;
 
-    fn event_commit_replicas<L: crate::state::log::IsLog>(
+    fn event_commit_replicas<L>(
         n: usize,
     ) -> Vec<
         crate::replica::Replica<
@@ -428,7 +428,10 @@ mod tests {
                 crate::commitment::commit_protocols::omega::support_op::SupportOp<L::Update>,
             >,
         >,
-    > {
+    >
+    where
+        L: crate::state::log::IsLog,
+    {
         use crate::{
             commitment::{
                 commit_protocols::omega::{omega_commit::OmegaCommit, oracle::EventOracle},

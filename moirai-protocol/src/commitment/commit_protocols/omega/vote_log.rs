@@ -112,8 +112,6 @@ impl VoteLog {
                 "Commit checkpoints must advance causally"
             );
             self.last_committed = Some(vertex.clone());
-        } else {
-            return;
         }
     }
 

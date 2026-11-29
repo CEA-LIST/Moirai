@@ -200,7 +200,10 @@ impl<L: IsLog> IsReplica<LamportCommitLog<L>> for LamportCommitReplica<L> {
 }
 
 /// Build a fixed-membership system using Lamport timestamp stability.
-pub fn lamport_commit_replicas<L: IsLog>(n: usize) -> Vec<LamportCommitReplica<L>> {
+pub fn lamport_commit_replicas<L>(n: usize) -> Vec<LamportCommitReplica<L>>
+where
+    L: IsLog,
+{
     assert!(n > 0, "Commitment requires a nonempty membership");
     assert!(
         n <= usize::from(u16::MAX) + 1,
@@ -217,7 +220,10 @@ pub fn lamport_commit_replicas<L: IsLog>(n: usize) -> Vec<LamportCommitReplica<L
 /// Build `n` replicas with default child logs, named `replica-0`, `replica-1`, etc.
 /// All replicas initially follow stable member 0. For example, use
 /// `commit_replicas::<VecLog<MyDataType>>(3)` to create a three-member system.
-pub fn commit_replicas<L: IsLog>(n: usize) -> Vec<CommitReplica<L>> {
+pub fn commit_replicas<L>(n: usize) -> Vec<CommitReplica<L>>
+where
+    L: IsLog,
+{
     assert!(n > 0, "Commitment requires a nonempty membership");
     assert!(
         n <= usize::from(u16::MAX) + 1,

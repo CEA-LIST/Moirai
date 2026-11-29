@@ -142,10 +142,10 @@ mod tests {
         }
     }
 
-    fn assert_convergence<R: IsReplica<VecLog<MyTypedGraph<LwwPolicy>>>>(
-        replica_a: &R,
-        replica_b: &R,
-    ) {
+    fn assert_convergence<R>(replica_a: &R, replica_b: &R)
+    where
+        R: IsReplica<VecLog<MyTypedGraph<LwwPolicy>>>,
+    {
         assert!(
             vf2::isomorphisms(
                 &replica_a.query(&Read::new()),

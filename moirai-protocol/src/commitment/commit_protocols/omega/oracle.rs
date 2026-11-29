@@ -46,7 +46,7 @@ impl Default for Omega {
 
 impl IsOracle for Omega {
     fn query(&self) -> StableReplicaId {
-        self.leader.clone()
+        self.leader
     }
     fn set_leader(&mut self, leader: impl Into<StableReplicaId>) {
         self.leader = leader.into();
