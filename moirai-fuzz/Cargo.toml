@@ -34,3 +34,6 @@ deepsize = { git = "https://github.com/leo-olivier/deepsize.git", features = [
 [features]
 default = []
 sink = ["moirai-protocol/sink"]
+
+[lints]
+workspace = true

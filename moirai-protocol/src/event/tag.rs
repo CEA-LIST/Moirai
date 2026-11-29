@@ -22,7 +22,7 @@ use crate::event::{id::EventId, lamport::Lamport};
 
 /// A tag that contains an event ID and a Lamport timestamp
 #[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Hash)]
 pub struct Tag {
     id: EventId,
     lamport: Lamport,

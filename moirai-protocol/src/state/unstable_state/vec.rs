@@ -82,7 +82,10 @@ where
         }
     }
 
-    fn retain<T: Fn(&TaggedOp<O>) -> bool>(&mut self, predicate: T) {
+    fn retain<T>(&mut self, predicate: T)
+    where
+        T: Fn(&TaggedOp<O>) -> bool,
+    {
         Self::retain(self, predicate);
     }
 

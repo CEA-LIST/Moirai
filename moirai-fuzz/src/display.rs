@@ -212,6 +212,7 @@ const fn has_displayable_metrics(stats: &crate::fuzzer::ReplicaStats) -> bool {
         || stats.avg_effect_time.is_some()
         || stats.p99_effect_time.is_some()
         || stats.total_effect_time.is_some()
+        || stats.effect_throughput_events_per_sec.is_some()
         || stats.avg_response_time.is_some()
         || stats.p99_response_time.is_some()
         || stats.total_response_time.is_some()
@@ -379,6 +380,12 @@ fn replica_metrics_table(replica_idx: usize, stats: &crate::fuzzer::ReplicaStats
         "Total time",
         format_optional_duration(stats.total_effect_time),
     );
+    add_metric_row(
+        &mut table,
+        "Effect",
+        "Throughput",
+        format_optional_throughput(stats.effect_throughput_events_per_sec, "events/s"),
+    );
 
     add_metric_row(
         &mut table,
@@ -402,14 +409,7 @@ fn replica_metrics_table(replica_idx: usize, stats: &crate::fuzzer::ReplicaStats
         &mut table,
         "Response",
         "Throughput",
-        stats
-            .throughput_calls_per_sec
-            .map_or_else(not_available, |throughput| {
-                format!(
-                    "{} calls/s",
-                    group_decimal_digits(&format!("{throughput:.2}"))
-                )
-            }),
+        format_optional_throughput(stats.throughput_calls_per_sec, "calls/s"),
     );
 
     add_metric_row(
@@ -501,6 +501,12 @@ fn format_count(value: usize) -> String {
 
 fn format_optional_decimal(value: Option<f64>) -> String {
     value.map_or_else(not_available, |value| format!("{value:.2}"))
+}
+
+fn format_optional_throughput(value: Option<f64>, unit: &str) -> String {
+    value.map_or_else(not_available, |value| {
+        format!("{} {unit}", group_decimal_digits(&format!("{value:.2}")))
+    })
 }
 
 fn format_optional_bytes(bytes: Option<usize>) -> String {

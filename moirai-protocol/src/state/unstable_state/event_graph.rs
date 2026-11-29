@@ -270,7 +270,10 @@ where
         }
     }
 
-    fn retain<T: Fn(&TaggedOp<O>) -> bool>(&mut self, predicate: T) {
+    fn retain<T>(&mut self, predicate: T)
+    where
+        T: Fn(&TaggedOp<O>) -> bool,
+    {
         // Evaluate each event once before changing the graph, so a panic leaves it intact.
         let keep: Vec<_> = self.graph.node_weights().map(predicate).collect();
         if keep.iter().all(|&keep| keep) {

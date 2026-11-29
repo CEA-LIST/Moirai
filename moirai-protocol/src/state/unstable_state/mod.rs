@@ -65,7 +65,9 @@ pub trait IsUnstablePrune<Update> {
     /// Remove a tagged operation from the unstable state by its ID.
     fn remove(&mut self, event_id: &EventId);
     /// Retain only the tagged operations that satisfy the given predicate.
-    fn retain<T: Fn(&TaggedOp<Update>) -> bool>(&mut self, predicate: T);
+    fn retain<T>(&mut self, predicate: T)
+    where
+        T: Fn(&TaggedOp<Update>) -> bool;
     /// Clear all tagged operations from the unstable state.
     fn clear(&mut self);
 }
