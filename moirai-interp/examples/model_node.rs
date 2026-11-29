@@ -1644,7 +1644,7 @@ impl Plane {
             fields.insert("peers_known".to_string(), json!(peers.len()));
             fields.insert("routes".to_string(), json!(routes));
             fields.insert("hosted_logs".to_string(), json!(node.hosted_logs().count()));
-            // Lite only: hosted_logs counts G, named here apart from the models.
+            // Governance on (lite or signed): hosted_logs counts G, named here apart from the models.
             if let Some(gov) = &self.governance {
                 fields.insert("governance_log".to_string(), json!(gov.as_str()));
             }

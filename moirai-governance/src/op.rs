@@ -149,6 +149,8 @@ impl GovOp {
     /// fold's rule, and the one a refusal at receive reads.
     pub const fn may_be_cast_by(&self, role: Option<Role>) -> bool {
         match self {
+            // The root is cast before any role exists; the fold gives it no vote.
+            Self::Genesis { .. } => true,
             Self::Invite { .. } => matches!(role, Some(Role::Admin | Role::Member)),
             _ => matches!(role, Some(Role::Admin)),
         }

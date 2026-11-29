@@ -95,8 +95,9 @@ pub trait Gated: ReplicaPort {
     /// mask, then the held ops the fold now admits.
     fn refold(&mut self, others_hold: bool);
     /// Signs this log's writes and verifies its remote ops with `signer` (signed mode).
+    /// The default ignores `signer`, so this crate's gov-crypto feature stays additive.
     #[cfg(feature = "gov-crypto")]
-    fn sign_as(&mut self, signer: ModelSigner);
+    fn sign_as(&mut self, _signer: ModelSigner) {}
 }
 
 /// Every model log a factory opened, for G to refold.
@@ -178,15 +179,18 @@ impl GovLog {
         let mut plane = self.plane.write();
         let mut found = Vec::new();
         for hash in placed {
-            if plane.authorized(hash).unwrap_or(false) {
-                continue;
-            }
             let author = plane
                 .get(hash)
                 .map_or_else(String::new, |op| op.author().display_id());
-            let cause = format!(
-                "governance op {hash} by {author} refused: its author holds no authority for it at its own cut"
-            );
+            let cause = match plane.authorized(hash) {
+                Ok(true) => continue,
+                Ok(false) => format!(
+                    "governance op {hash} by {author} refused: its author holds no authority for it at its own cut"
+                ),
+                Err(e) => format!(
+                    "governance op {hash} by {author} refused: its authority does not fold: {e}"
+                ),
+            };
             found.push((author, cause));
         }
         found
@@ -270,6 +274,15 @@ impl ReplicaPort for GovLog {
             Some(keypair) => SignedGovOp::sign(op, heads, keypair),
             None => return Err("this replica holds no signing key".to_string()),
         };
+        if !signed
+            .op()
+            .may_be_cast_by(self.plane.read().view().role_of(signed.author()))
+        {
+            return Err(format!(
+                "governance op refused at intake: {} holds no authority for it at its heads",
+                self.me
+            ));
+        }
         let settled = self
             .plane
             .write()
@@ -307,11 +320,10 @@ impl ReplicaPort for GovLog {
                 .iter()
                 .map(|hash| format!("governance op {hash} refused by the merge")),
         );
-        causes.extend(
-            self.unauthorized(merged.applied())
-                .into_iter()
-                .map(|(_, cause)| cause),
-        );
+        // Merged, an unauthorized op is refused under its author and the frame goes on.
+        for (author, cause) in self.unauthorized(merged.applied()) {
+            self.refuse(&author, &cause);
+        }
         for cause in &causes {
             self.refuse(from, cause);
         }

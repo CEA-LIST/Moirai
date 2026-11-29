@@ -72,11 +72,41 @@ type CarriedCut = (String, Seq, Cut, Option<Hash>);
 /// names as predecessors (the fence's ties), and its writer's signature over
 /// both and the event (signed mode; absent on the wire when unsigned).
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(from = "WireCut")]
 struct Cut {
     gref: Gref,
     predecessors: Vec<Hash>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     signature: Option<EventSignature>,
+    /// Why a received signature did not decode: that event alone is refused.
+    #[serde(skip)]
+    malformed: Option<String>,
+}
+
+/// A cut as received: its signature decoded on its own, so one that does not
+/// decode refuses its event at the gate and never the whole frame.
+#[derive(Deserialize)]
+struct WireCut {
+    gref: Gref,
+    predecessors: Vec<Hash>,
+    #[serde(default)]
+    signature: Option<Value>,
+}
+
+impl From<WireCut> for Cut {
+    fn from(wire: WireCut) -> Self {
+        let (signature, malformed) = match wire.signature.map(serde_json::from_value) {
+            None => (None, None),
+            Some(Ok(signature)) => (signature, None),
+            Some(Err(e)) => (None, Some(e.to_string())),
+        };
+        Self {
+            gref: wire.gref,
+            predecessors: wire.predecessors,
+            signature,
+            malformed,
+        }
+    }
 }
 
 /// `event` under `cut`, as the authenticator names, signs and verifies it.
@@ -408,9 +438,10 @@ impl InterpReplica {
         if cfg!(feature = "gov-crypto") && !authorship.is_proven() {
             if first_refusal(&mut gate.refusals, &origin, seq, name, true) {
                 gate.refused += 1;
-                let cause = match cut.signature {
-                    None => format!("{origin}'s op carries no signature"),
-                    Some(_) => {
+                let cause = match (cut.signature, &cut.malformed) {
+                    (None, Some(e)) => format!("{origin}'s op signature is malformed: {e}"),
+                    (None, None) => format!("{origin}'s op carries no signature"),
+                    (Some(_), _) => {
                         format!("{origin}'s op signature does not verify under {origin}'s key")
                     }
                 };
@@ -642,7 +673,7 @@ impl ReplicaPort for InterpReplica {
                 Some(Cut {
                     gref: plane.gref(),
                     predecessors: self.predecessors(gate),
-                    signature: None,
+                    ..Cut::default()
                 })
             }
         };
@@ -927,6 +958,14 @@ impl ReplicaPort for InterpReplica {
             (Some(_), Some(cuts)) => serde_json::from_value(cuts.clone())
                 .map_err(|e| format!("a snapshot from {from} refused: its cuts {e}"))?,
         };
+        if let Some(e) = carried
+            .iter()
+            .find_map(|(_, _, cut, _)| cut.malformed.as_ref())
+        {
+            return Err(format!(
+                "a snapshot from {from} refused: a cut's signature is malformed: {e}"
+            ));
+        }
         let snapshot: StateSnapshot<ModelOp> = decode_remote(&snapshot)
             .map_err(|e| format!("a malformed snapshot from {from}: {e}"))?;
         // Every member list must be the snapshot's, or adopting panics.
