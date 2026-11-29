@@ -709,12 +709,20 @@ impl Plane {
             return;
         }
         let since = log.sync_body(gov);
+        let mut unsent = Vec::new();
         for peer in wanted {
             let ask = moirai_netstack::TransportMessage::SyncRequest {
                 since: since.clone(),
             };
             if let Err(e) = node.transport_mut().send(&peer, ask) {
                 eprintln!("[{}] could not ask {peer} for G: {e}", self.replica_id);
+                unsent.push(peer);
+            }
+        }
+        // shortcut: an unreachable peer is re-asked every loop pass, throttle if that floods stderr.
+        if let Some(g) = node.hosted(gov).and_then(Governed::gov) {
+            for peer in unsent {
+                g.want_sync(&peer);
             }
         }
     }

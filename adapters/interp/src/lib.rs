@@ -132,6 +132,8 @@ struct Gate {
     /// the fold withdrew (a stranger the fold never decided about is counted).
     masked: BTreeSet<String>,
     refused: u64,
+    /// The ops refused here, by origin, sequence and name, so a resent copy counts once.
+    refusals: HashSet<(String, Seq, Option<Hash>)>,
 }
 
 fn to_json(value: impl Serialize) -> Value {
@@ -267,17 +269,21 @@ impl InterpReplica {
             .collect()
     }
 
+    /// The origin and sequence of every event in the outbox.
+    fn outbox_keys(&self) -> HashSet<(String, Seq)> {
+        self.replica
+            .tcsb()
+            .outbox()
+            .map(|event| (event.id().origin_id().0.clone(), event.id().seq()))
+            .collect()
+    }
+
     /// Forgets the cuts nothing reads any more: those of events stabilized out
     /// of the outbox, but each origin's latest delivered one, which a write
     /// here names.
     fn prune_cuts(&mut self) {
         let delivered = self.delivered_by_origin();
-        let outbox: HashSet<(String, Seq)> = self
-            .replica
-            .tcsb()
-            .outbox()
-            .map(|event| (event.id().origin_id().0.clone(), event.id().seq()))
-            .collect();
+        let outbox = self.outbox_keys();
         let Some(gate) = &mut self.gate else { return };
         gate.cuts.retain(|key, _| {
             key.1 >= delivered.get(&key.0).copied().unwrap_or(0) || outbox.contains(key)
@@ -331,6 +337,9 @@ impl InterpReplica {
             return;
         }
         let name = digest(&event, &cut);
+        if gate.refusals.contains(&(origin.clone(), seq, name)) {
+            return;
+        }
         {
             // A survivor's tie counts whatever becomes of the event that carries it.
             let request = request(&event, &cut, name);
@@ -346,6 +355,7 @@ impl InterpReplica {
                 }
                 Verdict::Unauthorized => {
                     gate.refused += 1;
+                    gate.refusals.insert((origin.clone(), seq, name));
                     let cause = format!("{origin} is not a member of the governance fold");
                     gate.journal
                         .borrow_mut()
@@ -381,9 +391,13 @@ impl InterpReplica {
     /// admits, and stops each origin at its first one still held.
     fn drain(&mut self) {
         let me = self.replica_id().to_string();
+        let delivered = self.delivered_by_origin();
         let mut released = Vec::new();
         let Some(gate) = &mut self.gate else { return };
         for (origin, held) in &mut gate.held {
+            // An adopted snapshot may cover a held op, whose fence nothing here can lift.
+            let covered = delivered.get(origin).copied().unwrap_or(0);
+            held.retain(|seq, _| *seq > covered);
             while let Some(mut first) = held.first_entry() {
                 let entry = first.get_mut();
                 let (fenced, cause) = match judge(&gate.plane, &entry.event, &entry.cut, entry.name)
@@ -393,8 +407,10 @@ impl InterpReplica {
                         continue;
                     }
                     Verdict::Unauthorized => {
-                        first.remove();
+                        let entry = first.remove();
                         gate.refused += 1;
+                        gate.refusals
+                            .insert((origin.clone(), entry.event.id().seq(), entry.name));
                         let cause = format!("{origin} is not a member of the governance fold");
                         gate.journal
                             .borrow_mut()
@@ -807,15 +823,23 @@ impl ReplicaPort for InterpReplica {
             .with_members(|| decode_remote(&value))
             .map_err(|e| refused(format!("does not decode: {e}")))?;
         self.replica.adopt(snapshot, state);
-        // Adopting drops the mask: the fold puts it back.
+        // Adopting drops the mask and the Tcsb inbox: the fold puts the mask back, and
+        // the cuts of the inbox's events go, so their resent copies are admitted again.
+        let delivered = self.delivered_by_origin();
+        let outbox = self.outbox_keys();
         if let Some(gate) = &mut self.gate {
             gate.masked.clear();
+            gate.cuts.retain(|key, _| {
+                key.1 <= delivered.get(&key.0).copied().unwrap_or(0) || outbox.contains(key)
+            });
             gate.cuts.extend(
                 carried
                     .into_iter()
                     .map(|(origin, seq, cut, name)| ((origin, seq), (cut, name))),
             );
             self.remask();
+            self.drain();
+            self.count();
         }
         Ok(())
     }
@@ -830,13 +854,18 @@ impl Gated for InterpReplica {
             cuts: HashMap::new(),
             masked: BTreeSet::new(),
             refused: 0,
+            refusals: HashSet::new(),
         });
         self.count();
     }
 
     /// The table takes the fold's writers in the fold's order (self last when it
     /// is not one) while nothing here could be reordered; once history exists
-    /// newly admitted writers are appended in that order.
+    /// newly admitted writers are appended in that order. The fold's order is its
+    /// BTreeMap's, by principal id: a writer whose id sorts before a member and is
+    /// admitted once history exists is appended on old nodes but sorted in place on a
+    /// fresh one, so "one order on every node" holds when admissions follow id order or
+    /// the joiner adopts a snapshot (the Tcsb's resolvers cope with either order).
     fn refold(&mut self, others_hold: bool) {
         let Some(gate) = &self.gate else { return };
         let writers: Vec<ReplicaId> = gate
@@ -869,7 +898,8 @@ impl Gated for InterpReplica {
                 locked.intern(id);
             }
             drop(locked);
-            // A pull syncs the rows with the table, which a sibling log may have grown.
+            // Workaround: pull() reaches Tcsb::sync_members, which grows the rows to the
+            // table a sibling log may have grown; its batch is discarded.
             let since = self.replica.since();
             self.replica.pull(since);
         }

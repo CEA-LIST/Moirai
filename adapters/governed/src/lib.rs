@@ -110,8 +110,17 @@ impl GovLog {
             .collect()
     }
 
+    /// Asks again for G from `peer`, whose ask was not sent.
+    pub fn want_sync(&self, peer: &str) {
+        self.journal.borrow_mut().want_sync(peer);
+    }
+
     /// After G moved: every model log rereads the fold and delivers what it admits.
     fn refold_models(&self) {
+        // A log no longer hosted leaves a dead entry: drop it.
+        self.models
+            .borrow_mut()
+            .retain(|(_, model)| model.strong_count() > 0);
         let models: Vec<(String, Rc<RefCell<dyn Gated>>)> = self
             .models
             .borrow()
