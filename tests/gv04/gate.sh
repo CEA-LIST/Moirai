@@ -30,7 +30,7 @@ NAMES=(gv04_a_held_op_is_delivered_by_the_governance_arrival_alone gv04_a_held_o
   gv04_six_delivery_orders_give_one_verdict_per_op gv04_an_offline_admitted_member_pins_and_its_revoke_masks_it
   gv04_model_logs_take_one_member_order_from_the_fold gv04_a_non_member_local_write_is_refused_with_its_cause
   gv04_an_adopt_over_a_pending_inbox_delivers_the_resent_op gv04_a_fenced_hold_the_adopted_snapshot_covers_is_dropped
-  gv04_an_unauthorized_op_received_twice_is_refused_once)
+  gv04_an_unauthorized_op_received_twice_is_refused_once gv04_a_refusal_is_not_sticky_after_readmission)
 SCHEDULES=(online_then_paused fresh_late_joiner late_joiner_with_history hold_then_release revoke_silent)
 SUBSET=0
 case "${1:-}" in --subset) SUBSET=1 ;; "") ;; *) echo "SETUP: unknown argument $1"; exit 2 ;; esac

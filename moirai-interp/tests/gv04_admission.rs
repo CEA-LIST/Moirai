@@ -784,3 +784,95 @@ fn gv04_an_unauthorized_op_received_twice_is_refused_once() {
         "b's refusals of one op received twice (count, refused decisions)"
     );
 }
+
+/// Round 6 (6c): a refusal is not sticky. b refuses c1 declared after c's revoke (counted once, as
+/// 6b), a then re-admits c (a later decision supersedes the revoke), and a resent c1 is judged
+/// again at b's new heads and delivered, c's next op c2 too, and b converges with a, which
+/// delivered c1. d is admitted and silent, so nothing is stable and c1 is never stale.
+#[test]
+fn gv04_a_refusal_is_not_sticky_after_readmission() {
+    let g = genesis();
+    let (mut a, mut b, mut c) = (peer("a", &g), peer("b", &g), peer("c", &g));
+    for who in ["b", "c", "d"] {
+        let op = admit(&mut a, who);
+        g_take(&mut b, "a", &op);
+        g_take(&mut c, "a", &op);
+    }
+    let open = install(&mut a);
+    took(&mut b, "a", &open);
+    took(&mut c, "a", &open);
+    let c1 = write(&mut c, "c1");
+    let revocation = revoke(&mut a, "c");
+    g_take(&mut b, "a", &revocation);
+    let a1 = write(&mut a, "a1"); // declared after the revoke
+    took(&mut b, "a", &a1);
+    let after = gref_in(&a1)
+        .expect("set-up: a1's body carries no gref")
+        .clone();
+    let mut late = c1.clone();
+    assert!(
+        set_gref(&mut late, &after),
+        "set-up: c1's body carries no gref"
+    );
+    let _ = take(&mut b, "c", &late);
+    let refused = |p: &Peer| {
+        decisions(p, "c")
+            .iter()
+            .filter(|(d, _)| d == "refused")
+            .count()
+    };
+    assert_eq!(
+        (admission(&b)[2], refused(&b), keys(&b)),
+        (1, 1, strings(&["a1"])),
+        "set-up: b does not refuse c1 declared after c's revoke once"
+    );
+    // A grant that differs from the first one in content, so it is its own decision, causally
+    // after the revoke, and supersedes it (fold.rs a_later_decision_supersedes...); an identical
+    // Approve would be a second vote for the first grant, which the revoke already superseded.
+    let readmit = gov_op(
+        &mut a,
+        GovOp::Approve {
+            principal: principal("c"),
+            role: Role::Member,
+            credential: Credential::Agent {
+                accountable_to: principal("a"),
+            },
+        },
+    );
+    g_take(&mut b, "a", &readmit);
+    g_take(&mut c, "a", &revocation);
+    g_take(&mut c, "a", &readmit);
+    took(&mut a, "c", &late);
+    assert_eq!(
+        keys(&a),
+        strings(&["a1", "c1"]),
+        "set-up: a does not deliver c1 once c is re-admitted"
+    );
+    assert_eq!(
+        take(&mut b, "c", &late),
+        Ok(()),
+        "a resent copy must answer Ok"
+    );
+    assert!(
+        keys(&b).contains(&"c1".to_string()),
+        "b did not judge the resent c1 again after c's re-admission: its refusal stuck"
+    );
+    let c2 = write(&mut c, "c2");
+    took(&mut c, "a", &a1);
+    took(&mut a, "c", &c2);
+    took(&mut b, "c", &c2);
+    let all = strings(&["a1", "c1", "c2"]);
+    assert_eq!(keys(&a), all, "set-up: a did not deliver c2");
+    assert_eq!(keys(&c), all, "set-up: c's own state");
+    assert_eq!(
+        keys(&b),
+        all,
+        "b did not converge with a after c's re-admission"
+    );
+    assert_eq!(progress(&b).1, 0, "b still has ops pending");
+    assert_eq!(
+        (admission(&b), refused(&b)),
+        ([0, 0, 1], 1),
+        "b's admission after the re-admission (held, fenced, refused; refused decisions)"
+    );
+}
