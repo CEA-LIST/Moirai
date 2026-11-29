@@ -4,7 +4,8 @@
 #  0 oracle_unchanged: tests/gv04 and moirai-interp/tests/gv04_admission.rs as at the last commit of
 #    this file (GV04_SPEC overrides).
 #  1 change_set: since b935757 only adapters/governed/**, adapters/interp/** (not its tests/gv00*),
-#    moirai-interp/examples/model_node.rs, moirai-interp/Cargo.toml, Cargo.lock and the oracle change.
+#    moirai-interp/examples/model_node.rs, moirai-interp/Cargo.toml, Cargo.lock, the oracle change, and
+#    of moirai-protocol only src/replica.rs (Replica::set_masked, Cam 2026-11-29).
 #  2 admission: moirai-interp's gv04_admission (--features network), every name below ok.
 #  3 nodes: tests/gv04/lite_nodes.py, its five schedules, in a network namespace with only loopback.
 #  4 gv02_nodes: GV.02's tests/gv02/gov_nodes.py on the same binaries, GV02 NODES OK.
@@ -50,7 +51,7 @@ else bad oracle_unchanged "since ${SPEC:-no commit}: $(echo $changed | head -c 4
 
 # 1
 files=$( { git diff --name-only "$BASE" --; git ls-files --others --exclude-standard; } | sort -u)
-outside=$( { grep -vE '^(adapters/governed/.*|adapters/interp/.*|moirai-interp/examples/model_node\.rs|moirai-interp/Cargo\.toml|Cargo\.lock|moirai-interp/tests/gv04_admission\.rs|tests/gv04/.*)$' <<<"$files"; grep -E '^adapters/interp/tests/gv00' <<<"$files"; } | sort -u)
+outside=$( { grep -vE '^(adapters/governed/.*|adapters/interp/.*|moirai-interp/examples/model_node\.rs|moirai-interp/Cargo\.toml|Cargo\.lock|moirai-protocol/src/replica\.rs|moirai-interp/tests/gv04_admission\.rs|tests/gv04/.*)$' <<<"$files"; grep -E '^adapters/interp/tests/gv00' <<<"$files"; } | sort -u)
 if [ -z "$outside" ]; then echo "PASS change_set ($(grep -c . <<<"$files") files since $BASE)"
 else bad change_set "outside the registered paths: $(echo $outside | head -c 600)"; fi
 
