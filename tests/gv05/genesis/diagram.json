@@ -1,0 +1,23 @@
+{
+  "founder": "diagram",
+  "genesis": {
+    "author": "diagram",
+    "op": {
+      "Genesis": {
+        "founder": "diagram",
+        "label": "gv05-diagram",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [],
+  "ops": [],
+  "revocations": [],
+  "session": "f71b0e6a"
+}

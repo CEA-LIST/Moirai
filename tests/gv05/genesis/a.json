@@ -1,0 +1,61 @@
+{
+  "founder": "a",
+  "genesis": {
+    "author": "a",
+    "op": {
+      "Genesis": {
+        "founder": "a",
+        "label": "gv05-a",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [
+    {
+      "id": "b",
+      "index": 0,
+      "seed": "b"
+    },
+    {
+      "id": "c",
+      "index": 1,
+      "seed": "c"
+    }
+  ],
+  "ops": [
+    {
+      "author": "a",
+      "op": {
+        "Approve": {
+          "credential": "Human",
+          "principal": "b",
+          "role": "Admin"
+        }
+      },
+      "predecessors": [
+        "Mg/UEZ8dap8YlKxcAUyj4pWzrlq2c1PYa0iaA9O3hBY="
+      ]
+    },
+    {
+      "author": "a",
+      "op": {
+        "Approve": {
+          "credential": "Human",
+          "principal": "c",
+          "role": "Admin"
+        }
+      },
+      "predecessors": [
+        "8rcEDeTgopLRR3wRzndxtx0d18jsfSlPxodYx2Al4+g="
+      ]
+    }
+  ],
+  "revocations": [],
+  "session": "320fd411"
+}

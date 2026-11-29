@@ -1,0 +1,23 @@
+{
+  "founder": "ag01",
+  "genesis": {
+    "author": "ag01",
+    "op": {
+      "Genesis": {
+        "founder": "ag01",
+        "label": "gv05-ag01",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [],
+  "ops": [],
+  "revocations": [],
+  "session": "6e3a16f9"
+}

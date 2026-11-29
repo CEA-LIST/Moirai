@@ -1,0 +1,43 @@
+{
+  "founder": "ed33-alice",
+  "genesis": {
+    "author": "ed33-alice",
+    "op": {
+      "Genesis": {
+        "founder": "ed33-alice",
+        "label": "gv05-ed33-alice",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [
+    {
+      "id": "ed33-bob",
+      "index": 0,
+      "seed": "ed33-bob"
+    }
+  ],
+  "ops": [
+    {
+      "author": "ed33-alice",
+      "op": {
+        "Approve": {
+          "credential": "Human",
+          "principal": "ed33-bob",
+          "role": "Admin"
+        }
+      },
+      "predecessors": [
+        "28ZoObGWMfCxAZmPKHYK8wzD5oyJHNNzepXLS31kwYI="
+      ]
+    }
+  ],
+  "revocations": [],
+  "session": "dbc66839"
+}

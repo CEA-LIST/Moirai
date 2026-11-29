@@ -1,0 +1,23 @@
+{
+  "founder": "ed13",
+  "genesis": {
+    "author": "ed13",
+    "op": {
+      "Genesis": {
+        "founder": "ed13",
+        "label": "gv05-ed13",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [],
+  "ops": [],
+  "revocations": [],
+  "session": "5d6ba86f"
+}

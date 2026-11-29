@@ -1,0 +1,79 @@
+{
+  "founder": "alice",
+  "genesis": {
+    "author": "alice",
+    "op": {
+      "Genesis": {
+        "founder": "alice",
+        "label": "gv05-alice",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [
+    {
+      "id": "bob",
+      "index": 0,
+      "seed": "bob"
+    },
+    {
+      "id": "carol",
+      "index": 1,
+      "seed": "carol"
+    },
+    {
+      "id": "dave",
+      "index": 2,
+      "seed": "dave"
+    }
+  ],
+  "ops": [
+    {
+      "author": "alice",
+      "op": {
+        "Approve": {
+          "credential": "Human",
+          "principal": "bob",
+          "role": "Admin"
+        }
+      },
+      "predecessors": [
+        "73qgR6p+5vxF5jrGTLdkEQT8cERjlMfCR4TQ1U/i0pg="
+      ]
+    },
+    {
+      "author": "alice",
+      "op": {
+        "Approve": {
+          "credential": "Human",
+          "principal": "carol",
+          "role": "Admin"
+        }
+      },
+      "predecessors": [
+        "DO2CUl6hwK6W1JblmvmwEVWsBeGEO4KaR170/ofAOLU="
+      ]
+    },
+    {
+      "author": "alice",
+      "op": {
+        "Approve": {
+          "credential": "Human",
+          "principal": "dave",
+          "role": "Admin"
+        }
+      },
+      "predecessors": [
+        "FuG06q426RuAXxZxj+7ADLdmP7Ey6/+V0vU1dOqigig="
+      ]
+    }
+  ],
+  "revocations": [],
+  "session": "ef7aa047"
+}

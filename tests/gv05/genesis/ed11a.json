@@ -1,0 +1,43 @@
+{
+  "founder": "ed11a",
+  "genesis": {
+    "author": "ed11a",
+    "op": {
+      "Genesis": {
+        "founder": "ed11a",
+        "label": "gv05-ed11a",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [
+    {
+      "id": "ed11b",
+      "index": 0,
+      "seed": "ed11b"
+    }
+  ],
+  "ops": [
+    {
+      "author": "ed11a",
+      "op": {
+        "Approve": {
+          "credential": "Human",
+          "principal": "ed11b",
+          "role": "Admin"
+        }
+      },
+      "predecessors": [
+        "+14i58P9nYmTjAL4ETQaXQFnOT4HSApFrBArkB2DFMo="
+      ]
+    }
+  ],
+  "revocations": [],
+  "session": "fb5e22e7"
+}
