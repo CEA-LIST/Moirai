@@ -150,6 +150,31 @@ impl MatrixClock {
         svv
     }
 
+    /// [`Self::column_wise_min_incremental`] over every row but the `masked` ones, floored at
+    /// `last_svv` so that putting a row back into the minimum never moves a column back. A column
+    /// whose rows are all masked holds.
+    pub fn column_wise_min_masked(
+        &self,
+        last_svv: &CausalFrontier,
+        updated_columns: &[ReplicaIdx],
+        masked: &[ReplicaIdx],
+    ) -> CausalFrontier {
+        let mut svv = last_svv.clone();
+        for col_idx in updated_columns {
+            let floor = svv.seq_by_idx(*col_idx);
+            let min = self
+                .entries
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !masked.contains(&ReplicaIdx(*i)))
+                .map(|(_, ver)| ver.seq_by_idx(*col_idx))
+                .min();
+            svv.set_by_idx(*col_idx, min.map_or(floor, |m| m.max(floor)));
+        }
+        svv
+    }
+
     /// Check if the matrix clock is square
     /// # Complexity
     /// `O(n)`

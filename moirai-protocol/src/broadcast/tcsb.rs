@@ -74,6 +74,9 @@ pub struct Tcsb<O> {
     interner: SharedInterner,
     /// The indices of the columns that were updated in the last matrix clock update, used for efficient stable version computation.
     last_updated_columns: Vec<ReplicaIdx>,
+    /// Members whose rows are left out of the stable minimum; `None` until `set_masked` is first
+    /// called, so that a replica that never masks computes stability exactly as before.
+    masked: Option<Vec<ReplicaId>>,
 }
 
 /// Causal bookkeeping transferred alongside a log, using the donor's member indices.
@@ -146,9 +149,22 @@ where
     }
 
     fn is_stable(&mut self) -> Option<&CausalFrontier> {
-        let lsv = self
-            .matrix_clock
-            .column_wise_min_incremental(&self.last_stable_version, &self.last_updated_columns);
+        let lsv = match &self.masked {
+            None => self
+                .matrix_clock
+                .column_wise_min_incremental(&self.last_stable_version, &self.last_updated_columns),
+            Some(masked) => {
+                let rows: Vec<ReplicaIdx> = {
+                    let table = lock_interner(&self.interner);
+                    masked.iter().filter_map(|m| table.get(m)).collect()
+                };
+                self.matrix_clock.column_wise_min_masked(
+                    &self.last_stable_version,
+                    &self.last_updated_columns,
+                    &rows,
+                )
+            }
+        };
         if lsv == self.last_stable_version {
             None
         } else {
@@ -650,7 +666,20 @@ impl<O: Clone + Debug> Tcsb<O> {
             last_stable_version: CausalFrontier::new(resolver),
             interner,
             last_updated_columns: Vec::new(),
+            masked: None,
         }
+    }
+
+    /// Take a member's row out of (`true`) or back into (`false`) the minimum that makes the
+    /// stable frontier. The row itself is still maintained; the next `is_stable` rescans every
+    /// column and never moves one back.
+    pub fn set_masked(&mut self, member: &ReplicaId, masked: bool) {
+        let set = self.masked.get_or_insert_with(Vec::new);
+        set.retain(|m| m != member);
+        if masked {
+            set.push(member.clone());
+        }
+        self.last_updated_columns = (0..self.members_len()).map(ReplicaIdx).collect();
     }
 
     fn sync_members(&mut self) {
