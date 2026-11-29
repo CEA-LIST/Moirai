@@ -117,6 +117,14 @@ required-features = ["network"]
 name = "gv05_cost"
 required-features = ["network"]
 
+[[test]]
+name = "gv06_signed"
+required-features = ["network"]
+
+[[test]]
+name = "gv06_cost"
+required-features = ["network"]
+
 [features]
 # `serde` because the table travels inside the log (decision D2), `test_utils`
 # because the PO-Log lengths of `ip11` are read through `IsLogTest`. Neither
