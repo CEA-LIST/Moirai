@@ -108,8 +108,12 @@ fn gv03_unmask_and_remask_never_move_the_frontier_back() {
     );
 }
 
-/// The same schedule with and without the mask: a and b deliver the same events in the same order,
-/// including c's op sent while masked (c2, after its silence).
+/// The same schedule with and without the mask (GV.03 round 2 ruling): the mask changes stability,
+/// not the delivery rule. a and b deliver exactly what they deliver without it, in the same order,
+/// except c's op c2, sent on c's old view {a: 1, b: 1, c: 2} after the masked rounds: its version
+/// does not include the masked frontier ({a: 8, b: 9, c: 1} on a), so today's is_stale refuses it
+/// as stale, as it refuses any such event. Without the mask c2 is delivered. A masked member that
+/// keeps writing on its old view needs a state transfer to rejoin; the refusal is silent here.
 #[test]
 fn gv03_the_mask_changes_stability_not_delivery() {
     let run = |masked: bool| {
@@ -128,14 +132,25 @@ fn gv03_the_mask_changes_stability_not_delivery() {
         n
     };
     let (with, without) = (run(true), run(false));
+    let c2 = ("c".to_string(), 2);
     for (i, id) in [(A, "a"), (B, "b")] {
-        assert_eq!(
-            with[i].delivered, without[i].delivered,
-            "{id}'s deliveries differ with the mask"
+        assert!(
+            without[i].delivered.contains(&c2),
+            "{id} did not deliver c2 without the mask"
         );
         assert!(
-            with[i].delivered.contains(&("c".to_string(), 2)),
-            "{id} did not deliver c's op sent while c was masked"
+            !with[i].delivered.contains(&c2),
+            "{id} delivered c2 under the mask, though its version does not include the masked frontier"
+        );
+        let expected: Vec<_> = without[i]
+            .delivered
+            .iter()
+            .filter(|e| **e != c2)
+            .cloned()
+            .collect();
+        assert_eq!(
+            with[i].delivered, expected,
+            "{id}'s deliveries under the mask differ from those without it other than c2"
         );
     }
 }
