@@ -10,7 +10,8 @@
 #    moirai-protocol/src/replica.rs).
 #  2 founders: tests/gv05/founders.py, in a network namespace with only loopback.
 #  3 editor_lite: tests/gv05/editor_arm.sh off, then lite, on this model_node, the editor at
-#    9542ab6 with a clean tracked tree; judged by tests/gv05/compare.py (one known race there).
+#    9542ab6 with a clean tracked tree; judged by tests/gv05/compare.py (one known race there; round 2
+#    rulings R1, ED.20 E1 by design with its cause shown, and R2, short-lived nodes, 2026-11-29T14:49:13+01:00).
 #  4 cost: moirai-interp's gv05_cost (release, --ignored) under cargo.lock and nodes.lock with no
 #    cargo, rustc, model_node or moirai-bootnode running (else NOT RUN, which fails).
 #  5 gv04 (full run only): GV04_SPEC=188e5b8 bash tests/gv04/gate.sh --subset ends SUBSET PASS, or
@@ -84,7 +85,7 @@ for mode in off lite; do
 done
 python3 -I -B "$HERE/compare.py" --off "$OUT/off" --lite "$OUT/lite" --facts "$OUT/editor-facts.json" > "$OUT/editor.log" 2>&1; code=$?
 [ $code = 2 ] && { echo "SETUP: compare.py: $(grep -E 'SETUP|Error' "$OUT/editor.log" | head -n 3 | cut -c1-600)"; exit 2; }
-if [ $code = 0 ] && grep -qx 'GV05 EDITOR OK' "$OUT/editor.log"; then echo "PASS editor_lite ($(grep -c '^GV05 editor .* off ' "$OUT/editor.log") files; $(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["green_at_off"], "tests green at off,", d["nodes"]["lite"], "lite nodes")' "$OUT/editor-facts.json"))"
+if [ $code = 0 ] && grep -qx 'GV05 EDITOR OK' "$OUT/editor.log"; then echo "PASS editor_lite ($(grep -c '^GV05 editor .* off ' "$OUT/editor.log") files; $(grep -c '^GV05 editor BY DESIGN' "$OUT/editor.log") by design, $(grep -c '^GV05 editor EXEMPT' "$OUT/editor.log") exempt nodes; $(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["green_at_off"], "tests green at off,", d["nodes"]["lite"], "lite nodes")' "$OUT/editor-facts.json"))"
 else bad editor_lite "exit $code; $(grep -c '^GV05 editor FAIL' "$OUT/editor.log") failures: $(grep '^GV05 editor FAIL' "$OUT/editor.log" | head -n 4 | cut -c1-400 | tr '\n' ' ')"; fi
 
 # 4
@@ -104,7 +105,7 @@ from pathlib import Path
 out = Path(sys.argv[1])
 read = lambda name: json.loads((out / name).read_text()) if (out / name).is_file() else None
 (out / "facts.json").write_text(json.dumps({
-    "item": "GV.05", "registered_at": "2026-11-29T11:53:46+01:00", "commit": (out / "head.txt").read_text().strip(),
+    "item": "GV.05", "registered_at": "2026-11-29T11:53:46+01:00", "rulings_registered_at": "2026-11-29T14:49:13+01:00", "commit": (out / "head.txt").read_text().strip(),
     "base": "94f9e9b", "editor_head": sys.argv[2], "binaries": (out / "binaries.sha256").read_text().splitlines(),
     "editor": read("editor-facts.json"), "cost": read("cost.json"), "cost_bound": 4.0,
     "commands": {"subset": "bash tests/gv05/gate.sh --subset", "full": "bash tests/gv05/gate.sh",
