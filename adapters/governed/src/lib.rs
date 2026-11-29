@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use moirai_governance::seam::hash::Hash;
 use moirai_governance::{
-    GenesisCertificate, GovOp, Principal, SessionId, SharedPlane, SignedGovOp,
+    GenesisCertificate, GovOp, GovPlane, Principal, Role, SessionId, SharedPlane, SignedGovOp,
 };
+#[cfg(feature = "gov-crypto")]
+use moirai_governance::{ModelSigner, ReplicaKeypair};
 use moirai_netstack::{LogId, Opaque, Progress, ReplicaFactory, ReplicaPort};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,10 +25,11 @@ pub fn log_id(session: &SessionId) -> LogId {
     LogId::from_bytes_named(bytes, "governance")
 }
 
-/// Every G body, event, batch answer or transfer: governance ops in any order.
+/// Every G body, event, batch answer or transfer: governance ops in any order,
+/// each decoded (and, signed, verified) on its own.
 #[derive(Deserialize)]
 struct Ops {
-    ops: Vec<SignedGovOp>,
+    ops: Vec<Value>,
 }
 
 /// A frontier: the heads of the asker's G.
@@ -91,6 +94,9 @@ pub trait Gated: ReplicaPort {
     /// neither this log nor, when `others_hold`, a sibling holds anything), the
     /// mask, then the held ops the fold now admits.
     fn refold(&mut self, others_hold: bool);
+    /// Signs this log's writes and verifies its remote ops with `signer` (signed mode).
+    #[cfg(feature = "gov-crypto")]
+    fn sign_as(&mut self, signer: ModelSigner);
 }
 
 /// Every model log a factory opened, for G to refold.
@@ -99,10 +105,29 @@ type Models = Rc<RefCell<Vec<(String, Weak<RefCell<dyn Gated>>)>>>;
 /// One replica's G behind the port.
 pub struct GovLog {
     me: String,
+    log: String,
     plane: SharedPlane,
     journal: SharedJournal,
     models: Models,
     holding: Holding,
+    /// Governance ops refused at receive since start.
+    refused: u64,
+    /// Boxed: a signing key would make every hosted log as large as G.
+    #[cfg(feature = "gov-crypto")]
+    keypair: Option<Box<ReplicaKeypair>>,
+}
+
+/// Whether `op`'s author could cast it at its own cut, the fold's own test
+/// (an Invite needs a writer, every other decision an admin).
+fn authorized(plane: &mut GovPlane, op: &SignedGovOp) -> bool {
+    let role = plane
+        .fold_at(op.predecessors())
+        .ok()
+        .and_then(|view| view.role_of(op.author()));
+    match op.op() {
+        GovOp::Invite { .. } => matches!(role, Some(Role::Admin | Role::Member)),
+        _ => role == Some(Role::Admin),
+    }
 }
 
 impl GovLog {
@@ -151,8 +176,17 @@ impl GovLog {
         }
     }
 
+    /// A governance op from `from` refused at receive, counted and logged with its cause.
+    fn refuse(&mut self, from: &str, cause: &str) {
+        self.refused += 1;
+        self.journal
+            .borrow_mut()
+            .record(&self.me, &self.log, from, "refused", cause);
+    }
+
     /// The session, the heads, the members and roles of the fold, the ops
-    /// parked for a predecessor, and the model logs' gate counts and decisions.
+    /// parked for a predecessor, the governance ops refused and the fold's
+    /// equivocators, and the model logs' gate counts and decisions.
     pub fn describe(&self) -> Value {
         let plane = self.plane.read();
         let heads: Vec<String> = plane
@@ -167,12 +201,22 @@ impl GovLog {
             .iter()
             .map(|(id, membership)| json!({ "id": id.display_id(), "role": membership.role() }))
             .collect();
+        let equivocators: Vec<String> = plane
+            .view()
+            .equivocators()
+            .iter()
+            .map(Principal::display_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let journal = self.journal.borrow();
         json!({
             "session": plane.session_id().to_string(),
             "heads": heads,
             "members": members,
             "parked": plane.pending(),
+            "gov_refused": self.refused,
+            "equivocators": equivocators,
             "admission": journal.admission,
             "decisions": journal.decisions,
         })
@@ -206,11 +250,18 @@ impl ReplicaPort for GovLog {
     fn submit(&mut self, op: Value) -> Result<Opaque, String> {
         let op: GovOp =
             serde_json::from_value(op).map_err(|e| format!("not a governance op: {e}"))?;
-        let author = Principal::new(self.me.clone())
-            .ok_or_else(|| "an empty replica id is not a principal".to_string())?;
-        // shortcut: lite only (an unsigned op), S6 signs under gov-crypto.
-        let signed =
-            SignedGovOp::from_parts_unsigned(op, self.plane.gref().heads().to_vec(), author);
+        let heads = self.plane.gref().heads().to_vec();
+        #[cfg(not(feature = "gov-crypto"))]
+        let signed = {
+            let author = Principal::new(self.me.clone())
+                .ok_or_else(|| "an empty replica id is not a principal".to_string())?;
+            SignedGovOp::from_parts_unsigned(op, heads, author)
+        };
+        #[cfg(feature = "gov-crypto")]
+        let signed = match &self.keypair {
+            Some(keypair) => SignedGovOp::sign(op, heads, keypair),
+            None => return Err("this replica holds no signing key".to_string()),
+        };
         self.plane
             .apply(signed.clone())
             .map_err(|e| format!("governance op refused: {e}"))?;
@@ -218,21 +269,53 @@ impl ReplicaPort for GovLog {
         Ok(json!({ "ops": [signed] }))
     }
 
-    /// Merges the ops as one batch: parked before their predecessors, refolded once.
+    /// Merges the ops that decode as one batch: parked before their
+    /// predecessors, refolded once. An op that does not decode (signed: whose
+    /// signature does not verify), one the merge refuses and one whose author
+    /// could not cast it is refused visibly; the last stays in the DAG, where
+    /// the fold gives it no effect.
     fn apply_remote(&mut self, from: &str, ops: Opaque) -> Result<(), String> {
         let Ops { ops } = serde_json::from_value(ops)
             .map_err(|e| format!("a malformed governance payload from {from}: {e}"))?;
-        let merged = self.plane.merge(ops);
+        let mut causes = Vec::new();
+        let mut decoded = Vec::with_capacity(ops.len());
+        for op in ops {
+            match serde_json::from_value::<SignedGovOp>(op) {
+                Ok(op) => decoded.push(op),
+                Err(e) => causes.push(format!(
+                    "a governance op that does not decode or verify: {e}"
+                )),
+            }
+        }
+        let merged = self.plane.merge(decoded.iter().cloned());
+        causes.extend(
+            merged
+                .refused()
+                .iter()
+                .map(|hash| format!("governance op {hash} refused by the merge")),
+        );
+        let applied: BTreeSet<&Hash> = merged.applied().iter().collect();
+        {
+            let mut plane = self.plane.write();
+            for op in decoded.iter().filter(|op| applied.contains(op.hash())) {
+                if !authorized(&mut plane, op) {
+                    causes.push(format!(
+                        "governance op {} by {} refused: its author holds no authority for it at its own cut",
+                        op.hash(),
+                        op.author().display_id()
+                    ));
+                }
+            }
+        }
+        for cause in &causes {
+            self.refuse(from, cause);
+        }
         self.refold_models();
-        match merged.refused() {
+        match causes.as_slice() {
             [] => Ok(()),
-            refused => Err(format!(
+            causes => Err(format!(
                 "governance ops from {from} refused: {}",
-                refused
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                causes.join("; ")
             )),
         }
     }
@@ -469,6 +552,8 @@ struct Governance {
     plane: SharedPlane,
     journal: SharedJournal,
     models: Models,
+    #[cfg(feature = "gov-crypto")]
+    keypair: Option<ReplicaKeypair>,
 }
 
 /// Opens G for its log id when a genesis is given, and every other log from
@@ -477,6 +562,9 @@ pub struct GovernedFactory<F> {
     inner: F,
     governance: Option<Governance>,
     holding: Holding,
+    /// The model logs' signer (signed mode): the node's key, or none to verify only.
+    #[cfg(feature = "gov-crypto")]
+    signer: ModelSigner,
 }
 
 impl<F> GovernedFactory<F> {
@@ -486,7 +574,8 @@ impl<F> GovernedFactory<F> {
     }
 }
 
-/// `inner`'s logs, and G when `genesis` is given (governance on).
+/// `inner`'s logs, and G when `genesis` is given (governance on; on the
+/// gov-crypto build, with no key: G ops are not written, model ops verified only).
 pub fn governed<F>(inner: F, genesis: Option<GenesisCertificate>) -> GovernedFactory<F> {
     GovernedFactory {
         inner,
@@ -495,9 +584,29 @@ pub fn governed<F>(inner: F, genesis: Option<GenesisCertificate>) -> GovernedFac
             plane: SharedPlane::from_genesis(genesis),
             journal: SharedJournal::default(),
             models: Models::default(),
+            #[cfg(feature = "gov-crypto")]
+            keypair: None,
         }),
         holding: Holding::default(),
+        #[cfg(feature = "gov-crypto")]
+        signer: ModelSigner::verifier(),
     }
+}
+
+/// `inner`'s logs and G under signed mode: G ops and model ops signed with
+/// `keypair`, whose display id is the replica id, and every remote one verified.
+#[cfg(feature = "gov-crypto")]
+pub fn signed<F>(
+    inner: F,
+    genesis: GenesisCertificate,
+    keypair: ReplicaKeypair,
+) -> GovernedFactory<F> {
+    let mut factory = governed(inner, Some(genesis));
+    factory.signer = ModelSigner::new(keypair.clone());
+    if let Some(governance) = &mut factory.governance {
+        governance.keypair = Some(keypair);
+    }
+    factory
 }
 
 impl<F: ReplicaFactory> ReplicaFactory for GovernedFactory<F>
@@ -510,16 +619,22 @@ where
         match &self.governance {
             Some(governance) if governance.id.as_str() == log => Governed::Gov(GovLog {
                 me: self_id.to_string(),
+                log: log.to_string(),
                 plane: governance.plane.clone(),
                 journal: governance.journal.clone(),
                 models: governance.models.clone(),
                 holding: self.holding.clone(),
+                refused: 0,
+                #[cfg(feature = "gov-crypto")]
+                keypair: governance.keypair.clone().map(Box::new),
             }),
             _ => {
                 let replica = Rc::new(RefCell::new(self.inner.open(log, self_id, members)));
                 if let Some(governance) = &self.governance {
                     let mut gated = replica.borrow_mut();
                     gated.govern(governance.plane.clone(), governance.journal.clone());
+                    #[cfg(feature = "gov-crypto")]
+                    gated.sign_as(self.signer.clone());
                     gated.refold(lock(&self.holding).iter().any(|held| held != log));
                     let model: Weak<RefCell<dyn Gated>> = Rc::downgrade(&replica) as _;
                     governance

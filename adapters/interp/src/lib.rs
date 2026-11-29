@@ -6,10 +6,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+#[cfg(feature = "gov-crypto")]
+use moirai_governance::ModelSigner;
 use moirai_governance::seam::admission::AdmissionRequest;
 use moirai_governance::seam::gref::Gref;
 use moirai_governance::seam::hash::Hash;
-use moirai_governance::seam::signature::{Envelope, EventAuthenticator};
+use moirai_governance::seam::signature::{
+    Attestation, Authorship, Envelope, EventAuthenticator, EventSignature,
+};
 use moirai_governance::{Namer, Role, SharedPlane, Verdict};
 use moirai_interp::{ModelLog, ModelOp};
 use moirai_netstack::{
@@ -64,25 +68,28 @@ const CUTS: &str = "cuts";
 /// One carried cut: origin, sequence, cut and name.
 type CarriedCut = (String, Seq, Cut, Option<Hash>);
 
-/// The governance heads an event was written under and the model events it
-/// names as predecessors (the fence's ties).
+/// The governance heads an event was written under, the model events it
+/// names as predecessors (the fence's ties), and its writer's signature over
+/// both and the event (signed mode; absent on the wire when unsigned).
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Cut {
     gref: Gref,
     predecessors: Vec<Hash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<EventSignature>,
 }
 
-/// The fold's name for `event` under `cut`.
-fn digest(event: &Event<ModelOp>, cut: &Cut) -> Option<Hash> {
-    let envelope = Envelope::new(
+/// `event` under `cut`, as the authenticator names, signs and verifies it.
+fn envelope(event: &Event<ModelOp>, cut: &Cut) -> Envelope<ModelOp> {
+    Envelope::new(
         event.id().clone(),
         *event.lamport(),
         event.op().clone(),
         event.version().clone(),
         cut.gref.clone(),
         cut.predecessors.clone(),
-    );
-    EventAuthenticator::<ModelOp>::digest(&Namer, &envelope)
+    )
+    .with_signature(cut.signature)
 }
 
 /// What the gate saw of one remote event.
@@ -90,15 +97,23 @@ fn request<'a>(
     event: &'a Event<ModelOp>,
     cut: &'a Cut,
     name: Option<Hash>,
+    authorship: Authorship,
 ) -> AdmissionRequest<'a> {
     AdmissionRequest::new(event.id(), &cut.gref, &cut.predecessors)
         .with_lamport(*event.lamport())
         .with_digest(name)
+        .with_authorship(authorship)
 }
 
 /// The fold's verdict on one remote event, its fence outcome recorded.
-fn judge(plane: &SharedPlane, event: &Event<ModelOp>, cut: &Cut, name: Option<Hash>) -> Verdict {
-    let request = request(event, cut, name);
+fn judge(
+    plane: &SharedPlane,
+    event: &Event<ModelOp>,
+    cut: &Cut,
+    name: Option<Hash>,
+    authorship: Authorship,
+) -> Verdict {
+    let request = request(event, cut, name, authorship);
     let verdict = plane.read().verdict(&request);
     if verdict.is_fence_outcome() {
         plane.write().record_fence(&request, &verdict);
@@ -114,6 +129,7 @@ struct Held {
     resolver: Resolver,
     cut: Cut,
     name: Option<Hash>,
+    authorship: Authorship,
     fenced: bool,
     cause: String,
 }
@@ -122,6 +138,9 @@ struct Held {
 struct Gate {
     plane: SharedPlane,
     journal: SharedJournal,
+    /// Names, signs and verifies events: the Namer under lite, the node's
+    /// ModelSigner under signed.
+    authenticator: Box<dyn EventAuthenticator<ModelOp>>,
     /// Held events by origin and sequence: a suffix per origin, so that nothing
     /// relayed from here has a gap.
     held: BTreeMap<String, BTreeMap<Seq, Held>>,
@@ -343,38 +362,71 @@ impl InterpReplica {
         }
     }
 
-    /// Admits, holds or refuses one remote event from `from`.
-    fn admit(&mut self, from: &str, event: Event<ModelOp>, cut: Cut, resolver: Resolver) {
+    /// Whether `event` is neither delivered here nor already admitted (a copy
+    /// still in the Tcsb inbox keeps its cut) or held.
+    fn unseen(&self, event: &Event<ModelOp>) -> bool {
+        let origin = &event.id().origin_id().0;
+        let seq = event.id().seq();
+        let Some(gate) = &self.gate else { return true };
+        seq > self.delivered(origin)
+            && !gate.cuts.contains_key(&(origin.clone(), seq))
+            && !gate
+                .held
+                .get(origin)
+                .is_some_and(|held| held.contains_key(&seq))
+    }
+
+    /// Admits, holds or refuses one remote event from `from`, attested at the frame.
+    fn admit(
+        &mut self,
+        from: &str,
+        event: Event<ModelOp>,
+        cut: Cut,
+        resolver: Resolver,
+        attestation: Attestation,
+    ) {
+        if !self.unseen(&event) {
+            return;
+        }
         let origin = event.id().origin_id().0.clone();
         let seq = event.id().seq();
         let me = self.replica_id().to_string();
-        let delivered = self.delivered(&origin);
         let Some(gate) = &mut self.gate else { return };
+        let Attestation {
+            authorship,
+            digest: name,
+        } = attestation;
+        // Signed, only a writer's proven signature is admissible: a missing or
+        // forged one is refused visibly, never delivered or held.
+        if cfg!(feature = "gov-crypto") && !authorship.is_proven() {
+            if first_refusal(&mut gate.refusals, &origin, seq, name) {
+                gate.refused += 1;
+                let cause = match cut.signature {
+                    None => format!("{origin}'s op carries no signature"),
+                    Some(_) => {
+                        format!("{origin}'s op signature does not verify under {origin}'s key")
+                    }
+                };
+                gate.journal
+                    .borrow_mut()
+                    .record(&me, &self.log, &origin, "refused", &cause);
+            }
+            return;
+        }
         let behind = gate
             .held
             .get(&origin)
             .and_then(|held| held.keys().next().copied());
-        // Also a copy already admitted but still in the Tcsb inbox (its cut is kept).
-        if seq <= delivered
-            || gate.cuts.contains_key(&(origin.clone(), seq))
-            || gate
-                .held
-                .get(&origin)
-                .is_some_and(|held| held.contains_key(&seq))
-        {
-            return;
-        }
-        let name = digest(&event, &cut);
         {
             // A survivor's tie counts whatever becomes of the event that carries it.
-            let request = request(&event, &cut, name);
+            let request = request(&event, &cut, name, authorship);
             if !request.predecessors().is_empty() && !gate.plane.read().knows_all_ties(&request) {
                 gate.plane.write().witness(&request);
             }
         }
         let (fenced, cause) = match behind.filter(|first| *first < seq) {
             Some(first) => (false, format!("behind {origin}'s held op {first}")),
-            None => match judge(&gate.plane, &event, &cut, name) {
+            None => match judge(&gate.plane, &event, &cut, name, authorship) {
                 Verdict::Admit | Verdict::Survived => {
                     return self.deliver(event, resolver, cut, name);
                 }
@@ -409,10 +461,23 @@ impl InterpReplica {
                 resolver,
                 cut,
                 name,
+                authorship,
                 fenced,
                 cause,
             },
         );
+    }
+
+    /// What the authenticator concludes about each of a frame's events, at once.
+    fn attest(&self, events: &[(Event<ModelOp>, Cut)]) -> Vec<Attestation> {
+        let envelopes: Vec<Envelope<ModelOp>> = events
+            .iter()
+            .map(|(event, cut)| envelope(event, cut))
+            .collect();
+        match &self.gate {
+            Some(gate) => gate.authenticator.attest_batch(&envelopes),
+            None => Namer.attest_batch(&envelopes),
+        }
     }
 
     /// Delivers, origin by origin and in sequence, the held events the fold now
@@ -428,8 +493,13 @@ impl InterpReplica {
             held.retain(|seq, _| *seq > covered);
             while let Some(mut first) = held.first_entry() {
                 let entry = first.get_mut();
-                let (fenced, cause) = match judge(&gate.plane, &entry.event, &entry.cut, entry.name)
-                {
+                let (fenced, cause) = match judge(
+                    &gate.plane,
+                    &entry.event,
+                    &entry.cut,
+                    entry.name,
+                    entry.authorship,
+                ) {
                     Verdict::Admit | Verdict::Survived => {
                         released.push(first.remove());
                         continue;
@@ -559,6 +629,7 @@ impl ReplicaPort for InterpReplica {
                 Some(Cut {
                     gref: plane.gref(),
                     predecessors: self.predecessors(gate),
+                    signature: None,
                 })
             }
         };
@@ -568,11 +639,13 @@ impl ReplicaPort for InterpReplica {
             .map_err(|refusal| format!("Operation not enabled: {refusal}"))?;
         self.operations.push(op);
         let event = message.event().clone();
-        let Some(cut) = cut else {
+        let Some(mut cut) = cut else {
             return Ok(self.message(Payload::Event(event), message.resolver()));
         };
-        let name = digest(&event, &cut);
         if let Some(gate) = &mut self.gate {
+            let unsigned = envelope(&event, &cut);
+            cut.signature = gate.authenticator.sign(&unsigned);
+            let name = gate.authenticator.digest(&unsigned);
             let key = (event.id().origin_id().0.clone(), event.id().seq());
             gate.cuts.insert(key, (cut.clone(), name));
         }
@@ -604,8 +677,13 @@ impl ReplicaPort for InterpReplica {
                 }
                 Payload::Since(_) => return Err(format!("a frontier from {from} is not an event")),
             };
-            for (event, cut) in events {
-                self.admit(from, event, cut, resolver.clone());
+            let events: Vec<(Event<ModelOp>, Cut)> = events
+                .into_iter()
+                .filter(|(event, _)| self.unseen(event))
+                .collect();
+            let attested = self.attest(&events);
+            for ((event, cut), attestation) in events.into_iter().zip(attested) {
+                self.admit(from, event, cut, resolver.clone(), attestation);
             }
             // A survivor's tie in this frame may lift a fence.
             self.drain();
@@ -878,6 +956,7 @@ impl Gated for InterpReplica {
         self.gate = Some(Gate {
             plane,
             journal,
+            authenticator: Box::new(Namer),
             held: BTreeMap::new(),
             cuts: HashMap::new(),
             masked: BTreeSet::new(),
@@ -885,6 +964,13 @@ impl Gated for InterpReplica {
             refusals: VecDeque::new(),
         });
         self.count();
+    }
+
+    #[cfg(feature = "gov-crypto")]
+    fn sign_as(&mut self, signer: ModelSigner) {
+        if let Some(gate) = &mut self.gate {
+            gate.authenticator = Box::new(signer);
+        }
     }
 
     /// The table takes the fold's writers in the fold's order (self last when it

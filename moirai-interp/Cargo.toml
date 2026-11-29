@@ -139,3 +139,7 @@ sink = ["moirai-protocol/sink", "moirai-crdt/sink"]
 fuzz = ["dep:moirai-fuzz", "dep:rand", "test_utils", "moirai-semantics/deepsize"]
 network = ["dep:moirai-state-json", "serde"]
 test_utils = ["dep:deepsize", "moirai-protocol/test_utils", "moirai-crdt/test_utils"]
+# model_node under MOIRAI_GOVERNANCE=signed (plan D3, S6): a second build, the
+# default one stays free of every curve crate. Forwards to dev-dependencies,
+# which only model_node and the tests use.
+gov-crypto = ["moirai-netstack-interp/gov-crypto", "moirai-netstack-governed/gov-crypto", "moirai-governance/gov-crypto"]
