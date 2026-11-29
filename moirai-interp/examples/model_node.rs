@@ -118,13 +118,6 @@
 //! leaves it out, `/api/model/<G>/...` answers 404, and `/api/metrics` names
 //! it as `governance_log` (its `hosted_logs` counts it).
 //!
-//! Known limit, fixed in S4: G reports delivered >= 1 from the genesis, so the
-//! netstack node's adopt (siblings_hold) turns away a default-model-log
-//! snapshot whose member order differs, and a lite late joiner whose table
-//! opened as [self] falls back to a delta sync that cannot recover stable ops.
-//! S4 gives model logs their member table from the fold, in one order on every
-//! node.
-//!
 //! # Monitoring
 //!
 //! Set `DASHBOARD_URL` to have the replica post what it delivers, and what the
@@ -960,7 +953,13 @@ impl Plane {
         model_id: Option<LogId>,
         metamodel_id: Value,
     ) -> Result<(LogId, bool), Refused> {
-        let already = |log_id: &LogId| (409, format!("model {log_id} is already hosted here"));
+        let gov = self.governance.clone();
+        let already = |log_id: &LogId| match &gov {
+            Some(gov) if gov == log_id => {
+                (409, format!("{log_id} is the governance log, not a model"))
+            }
+            _ => (409, format!("model {log_id} is already hosted here")),
+        };
         if let (Some(log_id), Value::Null) = (&model_id, &metamodel_id) {
             let log_id = log_id.clone();
             node.host_log(log_id.clone())

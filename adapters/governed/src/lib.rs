@@ -4,6 +4,7 @@
 //! logs do not read the fold (S4).
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use moirai_governance::seam::hash::Hash;
 use moirai_governance::{
@@ -142,12 +143,9 @@ impl ReplicaPort for GovLog {
         Ok(json!({ "ops": self.beyond(&heads) }))
     }
 
-    /// Known limit, fixed in S4: delivered counts the genesis, so it is >= 1 from
-    /// the start and the netstack node's adopt (siblings_hold) turns away a
-    /// sibling model log's snapshot whose member order differs; a lite late
-    /// joiner whose model table opened as [self] then falls back to a delta
-    /// sync that cannot recover stable ops. S4 takes model logs' member table
-    /// from the fold, in one order on every node.
+    /// Delivered counts the genesis, so G always holds something; the model
+    /// logs' [`Governed::reorders_members`] leaves G out, as it shares no
+    /// member table with them.
     fn progress(&self) -> Progress {
         let plane = self.plane.read();
         Progress {
@@ -182,23 +180,30 @@ impl ReplicaPort for GovLog {
     }
 }
 
+/// The node's model logs that hold anything: they share one member table.
+type Holding = Arc<Mutex<BTreeSet<String>>>;
+
 /// A hosted log: a model log of the inner factory, or G.
 pub enum Governed<R> {
-    Model(R),
+    Model {
+        replica: R,
+        log: String,
+        holding: Holding,
+    },
     Gov(GovLog),
 }
 
 impl<R> Governed<R> {
     pub fn model(&self) -> Option<&R> {
         match self {
-            Self::Model(model) => Some(model),
+            Self::Model { replica, .. } => Some(replica),
             Self::Gov(_) => None,
         }
     }
 
     pub fn gov(&self) -> Option<&GovLog> {
         match self {
-            Self::Model(_) => None,
+            Self::Model { .. } => None,
             Self::Gov(gov) => Some(gov),
         }
     }
@@ -208,10 +213,31 @@ impl<R> Governed<R> {
 macro_rules! either {
     ($self:ident, $r:ident => $call:expr) => {
         match $self {
-            Governed::Model($r) => $call,
+            Governed::Model { replica: $r, .. } => $call,
             Governed::Gov($r) => $call,
         }
     };
+}
+
+impl<R: ReplicaPort> Governed<R> {
+    /// Records whether this model log holds anything, after a call that may
+    /// have changed it.
+    fn noted<T>(&self, result: T) -> T {
+        if let Self::Model {
+            replica,
+            log,
+            holding,
+        } = self
+        {
+            let mut holding = holding.lock().unwrap_or_else(PoisonError::into_inner);
+            if replica.progress() == Progress::default() {
+                holding.remove(log);
+            } else {
+                holding.insert(log.clone());
+            }
+        }
+        result
+    }
 }
 
 impl<R: ReplicaPort> ReplicaPort for Governed<R> {
@@ -219,10 +245,12 @@ impl<R: ReplicaPort> ReplicaPort for Governed<R> {
         either!(self, r => r.replica_id())
     }
     fn submit(&mut self, op: Value) -> Result<Opaque, String> {
-        either!(self, r => r.submit(op))
+        let result = either!(self, r => r.submit(op));
+        self.noted(result)
     }
     fn apply_remote(&mut self, from: &str, ops: Opaque) -> Result<(), String> {
-        either!(self, r => r.apply_remote(from, ops))
+        let result = either!(self, r => r.apply_remote(from, ops));
+        self.noted(result)
     }
     fn frontier(&self) -> Opaque {
         either!(self, r => r.frontier())
@@ -269,8 +297,24 @@ impl<R: ReplicaPort> ReplicaPort for Governed<R> {
     ) -> Option<Result<(Opaque, moirai_netstack::LogPayload), String>> {
         either!(self, r => r.state_transfer(requester))
     }
+    /// For a model log, only while another model log holds anything: the node
+    /// counts G among the siblings, but adopting reorders no table of G's.
     fn reorders_members(&self, snapshot: &Opaque) -> bool {
-        either!(self, r => r.reorders_members(snapshot))
+        match self {
+            Self::Model {
+                replica,
+                log,
+                holding,
+            } => {
+                let others_hold = holding
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .any(|held| held != log);
+                others_hold && replica.reorders_members(snapshot)
+            }
+            Self::Gov(gov) => gov.reorders_members(snapshot),
+        }
     }
     fn adopt_transfer(
         &mut self,
@@ -278,10 +322,12 @@ impl<R: ReplicaPort> ReplicaPort for Governed<R> {
         snapshot: Opaque,
         log: moirai_netstack::LogPayload,
     ) -> Result<(), String> {
-        either!(self, r => r.adopt_transfer(from, snapshot, log))
+        let result = either!(self, r => r.adopt_transfer(from, snapshot, log));
+        self.noted(result)
     }
     fn submit_batch(&mut self, ops: Vec<Value>) -> (usize, Option<String>, Vec<Opaque>) {
-        either!(self, r => r.submit_batch(ops))
+        let result = either!(self, r => r.submit_batch(ops));
+        self.noted(result)
     }
 }
 
@@ -290,6 +336,7 @@ impl<R: ReplicaPort> ReplicaPort for Governed<R> {
 pub struct GovernedFactory<F> {
     inner: F,
     governance: Option<(LogId, GenesisCertificate)>,
+    holding: Holding,
 }
 
 /// `inner`'s logs, and G when `genesis` is given (governance on).
@@ -297,6 +344,7 @@ pub fn governed<F>(inner: F, genesis: Option<GenesisCertificate>) -> GovernedFac
     GovernedFactory {
         inner,
         governance: genesis.map(|genesis| (log_id(&genesis.session_id()), genesis)),
+        holding: Holding::default(),
     }
 }
 
@@ -308,7 +356,15 @@ impl<F: ReplicaFactory> ReplicaFactory for GovernedFactory<F> {
             Some((id, genesis)) if id.as_str() == log => {
                 Governed::Gov(GovLog::new(genesis.clone(), self_id))
             }
-            _ => Governed::Model(self.inner.open(log, self_id, members)),
+            _ => {
+                let model = Governed::Model {
+                    replica: self.inner.open(log, self_id, members),
+                    log: log.to_string(),
+                    holding: self.holding.clone(),
+                };
+                model.noted(());
+                model
+            }
         }
     }
 }
