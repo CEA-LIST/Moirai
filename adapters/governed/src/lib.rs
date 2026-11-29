@@ -119,15 +119,24 @@ impl GovLog {
 
     /// Whether a model log still holds an op that is not fenced.
     pub fn awaiting(&self) -> bool {
+        self.forget_dropped();
         self.journal.borrow().awaiting()
+    }
+
+    /// Drops the logs no longer hosted and their admission entries, so a dropped
+    /// log's hold neither stays counted nor keeps G re-asked.
+    fn forget_dropped(&self) {
+        let mut models = self.models.borrow_mut();
+        models.retain(|(_, model)| model.strong_count() > 0);
+        self.journal
+            .borrow_mut()
+            .admission
+            .retain(|log, _| models.iter().any(|(live, _)| live == log));
     }
 
     /// After G moved: every model log rereads the fold and delivers what it admits.
     fn refold_models(&self) {
-        // A log no longer hosted leaves a dead entry: drop it.
-        self.models
-            .borrow_mut()
-            .retain(|(_, model)| model.strong_count() > 0);
+        self.forget_dropped();
         let models: Vec<(String, Rc<RefCell<dyn Gated>>)> = self
             .models
             .borrow()

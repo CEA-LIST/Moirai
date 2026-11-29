@@ -4,7 +4,7 @@
 //! Under governance (plan D3, S4) each event travels with its cut and every
 //! remote one passes the fold's gate before `receive`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use moirai_governance::seam::admission::AdmissionRequest;
 use moirai_governance::seam::gref::Gref;
@@ -132,19 +132,33 @@ struct Gate {
     /// the fold withdrew (a stranger the fold never decided about is counted).
     masked: BTreeSet<String>,
     refused: u64,
-    /// The names of the ops refused here, so a resent copy counts once (an op
-    /// without a name counts per copy), at most REFUSALS_KEPT of them.
-    refusals: HashSet<Hash>,
+    /// The ops refused here, oldest first, so a copy refused again counts once (an
+    /// op without a name counts per copy); pruned at delivery, at most REFUSALS_KEPT.
+    refusals: VecDeque<(String, Seq, Hash)>,
 }
 
-/// How many refused names a gate remembers: past it, a resent copy counts again.
+/// How many refusals a gate remembers: past it, the oldest is forgotten.
 const REFUSALS_KEPT: usize = 4096;
 
-/// Remembers a refused op's name while the bound allows.
-fn remember_refusal(refusals: &mut HashSet<Hash>, name: Option<Hash>) {
-    if let Some(name) = name.filter(|_| refusals.len() < REFUSALS_KEPT) {
-        refusals.insert(name);
+/// Whether this refusal of `origin`'s op `seq` is its first here, remembering it.
+fn first_refusal(
+    refusals: &mut VecDeque<(String, Seq, Hash)>,
+    origin: &str,
+    seq: Seq,
+    name: Option<Hash>,
+) -> bool {
+    let Some(name) = name else { return true };
+    if refusals
+        .iter()
+        .any(|(o, s, n)| o == origin && *s == seq && *n == name)
+    {
+        return false;
     }
+    if refusals.len() == REFUSALS_KEPT {
+        refusals.pop_front();
+    }
+    refusals.push_back((origin.to_string(), seq, name));
+    true
 }
 
 fn to_json(value: impl Serialize) -> Value {
@@ -299,6 +313,9 @@ impl InterpReplica {
         gate.cuts.retain(|key, _| {
             key.1 >= delivered.get(&key.0).copied().unwrap_or(0) || outbox.contains(key)
         });
+        // A delivered op is never judged again.
+        gate.refusals
+            .retain(|(origin, seq, _)| *seq > delivered.get(origin).copied().unwrap_or(0));
     }
 
     /// The names of the latest event per origin delivered here: what a write
@@ -348,9 +365,6 @@ impl InterpReplica {
             return;
         }
         let name = digest(&event, &cut);
-        if name.is_some_and(|name| gate.refusals.contains(&name)) {
-            return;
-        }
         {
             // A survivor's tie counts whatever becomes of the event that carries it.
             let request = request(&event, &cut, name);
@@ -364,9 +378,12 @@ impl InterpReplica {
                 Verdict::Admit | Verdict::Survived => {
                     return self.deliver(event, resolver, cut, name);
                 }
+                // Judged on every copy, since the fold may have re-admitted the origin since.
                 Verdict::Unauthorized => {
+                    if !first_refusal(&mut gate.refusals, &origin, seq, name) {
+                        return;
+                    }
                     gate.refused += 1;
-                    remember_refusal(&mut gate.refusals, name);
                     let cause = format!("{origin} is not a member of the governance fold");
                     gate.journal
                         .borrow_mut()
@@ -418,9 +435,11 @@ impl InterpReplica {
                         continue;
                     }
                     Verdict::Unauthorized => {
-                        let entry = first.remove();
+                        let (seq, entry) = first.remove_entry();
+                        if !first_refusal(&mut gate.refusals, origin, seq, entry.name) {
+                            continue;
+                        }
                         gate.refused += 1;
-                        remember_refusal(&mut gate.refusals, entry.name);
                         let cause = format!("{origin} is not a member of the governance fold");
                         gate.journal
                             .borrow_mut()
@@ -863,7 +882,7 @@ impl Gated for InterpReplica {
             cuts: HashMap::new(),
             masked: BTreeSet::new(),
             refused: 0,
-            refusals: HashSet::new(),
+            refusals: VecDeque::new(),
         });
         self.count();
     }
