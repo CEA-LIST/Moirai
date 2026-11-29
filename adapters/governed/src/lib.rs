@@ -142,6 +142,12 @@ impl ReplicaPort for GovLog {
         Ok(json!({ "ops": self.beyond(&heads) }))
     }
 
+    /// Known limit, fixed in S4: delivered counts the genesis, so it is >= 1 from
+    /// the start and the netstack node's adopt (siblings_hold) turns away a
+    /// sibling model log's snapshot whose member order differs; a lite late
+    /// joiner whose model table opened as [self] then falls back to a delta
+    /// sync that cannot recover stable ops. S4 takes model logs' member table
+    /// from the fold, in one order on every node.
     fn progress(&self) -> Progress {
         let plane = self.plane.read();
         Progress {

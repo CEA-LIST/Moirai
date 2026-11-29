@@ -113,7 +113,17 @@
 //! session is its hash (an explicit `SESSION_ID` must equal it), and the node
 //! hosts the governance log G beside its model logs: `GET /api/governance`,
 //! `POST /api/governance/admit` `{principal, role}` and `/revoke` `{principal}`.
-//! Model logs do not read the fold yet. A genesis set while off is refused.
+//! Model logs do not read the fold yet. A genesis set while off is refused,
+//! and so is a `LOG_ID` equal to G's. G is not a model: `GET /api/models`
+//! leaves it out, `/api/model/<G>/...` answers 404, and `/api/metrics` names
+//! it as `governance_log` (its `hosted_logs` counts it).
+//!
+//! Known limit, fixed in S4: G reports delivered >= 1 from the genesis, so the
+//! netstack node's adopt (siblings_hold) turns away a default-model-log
+//! snapshot whose member order differs, and a lite late joiner whose table
+//! opened as [self] falls back to a delta sync that cannot recover stable ops.
+//! S4 gives model logs their member table from the fold, in one order on every
+//! node.
 //!
 //! # Monitoring
 //!
@@ -1505,6 +1515,7 @@ impl Plane {
     fn models(&self, node: &Node) -> Value {
         let models: Vec<Value> = node
             .hosted_logs()
+            .filter(|log_id| self.governance.as_ref() != Some(*log_id))
             .map(|log_id| {
                 json!({
                     "model_id": log_id.as_str(),
@@ -1568,6 +1579,10 @@ impl Plane {
             fields.insert("peers_known".to_string(), json!(peers.len()));
             fields.insert("routes".to_string(), json!(routes));
             fields.insert("hosted_logs".to_string(), json!(node.hosted_logs().count()));
+            // Lite only: hosted_logs counts G, named here apart from the models.
+            if let Some(gov) = &self.governance {
+                fields.insert("governance_log".to_string(), json!(gov.as_str()));
+            }
             fields.insert(
                 "frames_not_hosted".to_string(),
                 json!(node.frames_not_hosted()),
@@ -1852,6 +1867,10 @@ impl Plane {
             Ok(log_id) => log_id,
             Err(e) => return Some(error(400, e)),
         };
+        // G is no model: its routes answer as for an unknown one.
+        if self.governance.as_ref() == Some(&log_id) {
+            return Some(not_found());
+        }
         Some(match (method, leaf) {
             ("GET", ["state"]) => match replica(node, &log_id) {
                 Some(hosted) => state_answer(hosted.read_state(), node.version_of(&log_id)),
@@ -2354,6 +2373,17 @@ fn main() {
             id
         }
     };
+    if let Some(genesis) = &genesis
+        && log_id == moirai_netstack_governed::log_id(&genesis.session_id())
+    {
+        refuse(
+            &replica_id,
+            format!(
+                "LOG_ID `{log_id}` is the governance log the genesis derives; give the model \
+                 log another id"
+            ),
+        );
+    }
 
     // Which transport the node runs on decides how its replication port is
     // bound; a variable the transport refuses ends the process here, naming
