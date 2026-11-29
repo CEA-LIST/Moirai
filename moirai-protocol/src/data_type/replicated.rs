@@ -122,6 +122,7 @@ pub enum Stabilization<S> {
 pub trait CausalStabilize<U>: ReplicatedDataType {
     const DISABLE_STABILIZE: bool = false;
 
+    /// Called when a tagged op is stabilized.
     fn on_stabilize(
         _tagged_op: &TaggedOp<Self::Update>,
         _stable: &mut Stable<Self>,
@@ -131,6 +132,7 @@ pub trait CausalStabilize<U>: ReplicatedDataType {
     {
     }
 
+    /// Return the stabilization strategy to use for this data type.
     fn causal_stabilize(
         _frontier: &CausalFrontier,
         _stable: &Stable<Self>,
@@ -143,6 +145,7 @@ pub trait CausalStabilize<U>: ReplicatedDataType {
         }
     }
 
+    /// Return the set of tagged ops that are candidates for stabilization.
     fn stabilization_candidates(
         frontier: &CausalFrontier,
         unstable: &U,

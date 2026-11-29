@@ -30,3 +30,6 @@ default = []
 serde = ["dep:serde", "dep:serde_json"]
 sink = []
 test_utils = ["dep:deepsize"]
+
+[lints]
+workspace = true

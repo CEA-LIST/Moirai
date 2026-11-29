@@ -56,6 +56,7 @@ Times use `Duration` internally and integer nanoseconds in JSON (`*_ns`). The te
 - Average effect time (per replica and across all replicas)
 - P99 effect time (per replica)
 - Total time spent in effect() (per replica, with exhaustive sampling)
+- Effect time throughput is the number of delivered events divided by their total `effect()` time in seconds. It is reported per replica with exhaustive effect sampling and a positive total duration.
 - Average response time (per replica and across all replicas)
 - P99 response time (per replica)
 - Total time spent in send(), receive(), and receive_batch() (per replica, with exhaustive sampling)
