@@ -260,10 +260,10 @@ mod causal_frontier {
 
     use super::*;
 
-    pub fn serialize<S: Serializer>(
-        frontier: &CausalFrontier,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S>(frontier: &CausalFrontier, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
         frontier
             .iter()
             .map(|(idx, seq)| (frontier.resolver().resolve(idx).unwrap().to_string(), seq))
@@ -271,9 +271,10 @@ mod causal_frontier {
             .serialize(serializer)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<CausalFrontier, D::Error> {
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<CausalFrontier, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
         let entries = BTreeMap::<String, usize>::deserialize(deserializer)?;
         let mut interner = Interner::new();
         let entries = entries

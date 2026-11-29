@@ -13,19 +13,20 @@
 //
 /////////////////////////////////////////////////////////////////////////////
 
+use std::{convert::Infallible, fmt::Debug, hash::Hash, marker::PhantomData};
+
 #[cfg(feature = "test_utils")]
 use deepsize::DeepSizeOf;
 #[cfg(feature = "fuzz")]
 use moirai_fuzz::generator::op_generator::OpGenerator;
 #[cfg(feature = "fuzz")]
 use moirai_fuzz::generator::value_generator::ValueGenerator;
-use moirai_protocol::data_type::reconciliation::Reconciliation;
 use moirai_protocol::{
     clock::causal_frontier::CausalFrontier,
     data_type::{
         policy::LwwPolicy,
         query::{Contains, QueryOperation, Read},
-        reconciliation::Reconciled,
+        reconciliation::{Reconciled, Reconciliation},
         replicated::{
             CausalCompaction, CausalReset, CausalStabilize, Eval, Precondition, ReplicatedDataType,
         },
@@ -34,7 +35,6 @@ use moirai_protocol::{
     event::tagged_op::TaggedOp,
     state::unstable_state::IsUnstableCore,
 };
-use std::{convert::Infallible, fmt::Debug, hash::Hash, marker::PhantomData};
 
 use crate::{FxHashSet, reconciled::reconciliation::Sorted, set::update::SetUpdate};
 
@@ -303,29 +303,28 @@ mod tests {
     #[test]
     fn fuzz_reconciled_set() {
         use moirai_fuzz::{
-            config::{ChurnConfig, FuzzerConfig, Predicate, RunConfig},
+            config::{
+                CallSampling, ChurnConfig, FuzzerConfig, MetricsSampling, Predicate,
+                ReplicaSampling, RunConfig,
+            },
             fuzzer::fuzzer,
         };
-        use moirai_protocol::{data_type::query::Read, state::po_log::VecLog};
-
-        use crate::FxHashSet;
 
         type Log = VecLog<ReconciledSet<u8>>;
 
-        let runs = vec![RunConfig::new(
-            ChurnConfig::new(0.4, 0.6),
-            8,
-            1_000,
-            None,
-            None,
-        )];
+        let replica_zero =
+            MetricsSampling::new(CallSampling::All, ReplicaSampling::Indices(vec![0]));
+
+        let runs = vec![
+            RunConfig::new(ChurnConfig::new(0.4, 0.6), 8, 100_000, None, None)
+                .with_effect_time(replica_zero.clone()),
+        ];
         let config = FuzzerConfig::<Log, Read<FxHashSet<u8>>>::new(
             "reconciled_set",
             runs,
             Predicate::new(Read::new(), |a, b| a == b),
         );
 
-        // The fuzzer reconnects replicas, delivers every update, and checks convergence.
         fuzzer(config);
     }
 }

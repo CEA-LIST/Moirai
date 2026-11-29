@@ -1,4 +1,4 @@
-use std::marker::PhantomData;
+use std::{cmp::Ordering, marker::PhantomData};
 
 use moirai_protocol::{
     data_type::{policy::Policy, reconciliation::Reconciliation},
@@ -12,6 +12,13 @@ use moirai_protocol::{
 /// `Sorted<LwwPolicy>` orders by increasing timestamp, then event identity.
 pub struct Sorted<P>(PhantomData<fn() -> P>);
 
+impl<P: Policy> Sorted<P> {
+    pub(crate) fn compare<O>(a: &TaggedOp<O>, b: &TaggedOp<O>) -> Ordering {
+        // Some policies tie on distinct events. Break those ties by event identity.
+        P::compare(a.tag(), b.tag()).then_with(|| a.id().cmp_identity(b.id()))
+    }
+}
+
 impl<O, U, P> Reconciliation<O, U> for Sorted<P>
 where
     U: IsUnstableCore<O>,
@@ -22,10 +29,7 @@ where
         O: 'a,
     {
         let mut events: Vec<_> = log.iter().collect();
-        events.sort_unstable_by(|a, b| {
-            // Some policies tie on distinct events. Break those ties by event identity.
-            P::compare(a.tag(), b.tag()).then_with(|| a.id().cmp_identity(b.id()))
-        });
+        events.sort_unstable_by(|a, b| Self::compare(a, b));
         events.into_iter()
     }
 }
