@@ -95,9 +95,9 @@ pub trait Gated: ReplicaPort {
     /// mask, then the held ops the fold now admits.
     fn refold(&mut self, others_hold: bool);
     /// Signs this log's writes and verifies its remote ops with `signer` (signed mode).
-    /// The default ignores `signer`, so this crate's gov-crypto feature stays additive.
+    /// Required, not defaulted: a model log that cannot sign must not build into a signed node.
     #[cfg(feature = "gov-crypto")]
-    fn sign_as(&mut self, _signer: ModelSigner) {}
+    fn sign_as(&mut self, signer: ModelSigner);
 }
 
 /// Every model log a factory opened, for G to refold.
@@ -280,7 +280,7 @@ impl ReplicaPort for GovLog {
         {
             return Err(format!(
                 "governance op refused at intake: {} holds no authority for it at its heads",
-                self.me
+                signed.author().display_id()
             ));
         }
         let settled = self

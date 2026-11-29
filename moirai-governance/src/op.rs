@@ -146,11 +146,11 @@ impl GovOp {
 
     /// Whether an author holding `role` at this operation's own cut may cast
     /// it: an invitation needs a writer, every other decision an admin. The
-    /// fold's rule, and the one a refusal at receive reads.
+    /// fold's rule, and the one a refusal at receive reads. A genesis answers
+    /// false: it is never judged by this rule, since the fold gives the root
+    /// no vote and the merge refuses every genesis but the root.
     pub const fn may_be_cast_by(&self, role: Option<Role>) -> bool {
         match self {
-            // The root is cast before any role exists; the fold gives it no vote.
-            Self::Genesis { .. } => true,
             Self::Invite { .. } => matches!(role, Some(Role::Admin | Role::Member)),
             _ => matches!(role, Some(Role::Admin)),
         }
