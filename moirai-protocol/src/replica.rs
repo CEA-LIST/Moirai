@@ -309,6 +309,15 @@ impl<L: IsLog> Replica<L, Tcsb<L::Update>> {
         self.tcsb.snapshot()
     }
 
+    /// Take a member's row out of (`true`) or back into (`false`) the stable minimum, then
+    /// stabilize at once.
+    pub fn set_masked(&mut self, member: &ReplicaId, masked: bool) {
+        self.tcsb.set_masked(member, masked);
+        if let Some(frontier) = self.tcsb.is_stable() {
+            self.state.stabilize(frontier);
+        }
+    }
+
     /// Replace the log and causal bookkeeping with a donor's state.
     pub fn adopt(&mut self, snapshot: StateSnapshot<L::Update>, mut state: L) {
         let donor = self.tcsb.adopt(snapshot, &self.id);
