@@ -1,13 +1,21 @@
 //! moirai-netstack's replica port over moirai-interp's `ModelLog` (NW.31
 //! design, step S9). Bodies are moirai-network's messages (payload, resolver,
 //! log id), so a node on the library sends the frames model_node's node sends.
+//! Under governance (plan D3, S4) each event travels with its cut and every
+//! remote one passes the fold's gate before `receive`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use moirai_governance::seam::admission::AdmissionRequest;
+use moirai_governance::seam::gref::Gref;
+use moirai_governance::seam::hash::Hash;
+use moirai_governance::seam::signature::{Envelope, EventAuthenticator};
+use moirai_governance::{Namer, Role, SharedPlane, Verdict};
 use moirai_interp::{ModelLog, ModelOp};
 use moirai_netstack::{
     LogId, LogPayload, Opaque, Progress, ReplicaFactory, ReplicaPort, decode_json,
 };
+use moirai_netstack_governed::{Gated, SharedJournal};
 use moirai_protocol::broadcast::{
     batch::Batch,
     internalizer::{Interner, Resolver, SharedInterner, lock_interner},
@@ -15,6 +23,7 @@ use moirai_protocol::broadcast::{
     since::Since,
     tcsb::{StateSnapshot, Tcsb},
 };
+use moirai_protocol::clock::version_vector::Seq;
 use moirai_protocol::event::Event;
 use moirai_protocol::replica::{IsReplica, Replica, ReplicaId, with_network_id_validation};
 use moirai_state_json::QueryableLog;
@@ -42,6 +51,78 @@ enum Payload {
     Event(Event<ModelOp>),
     Batch(Batch<ModelOp>),
     Since(Since),
+    /// Governance on: an event and the cut it was written under.
+    Governed(Event<ModelOp>, Cut),
+    /// Governance on: a batch, with each event's cut in order.
+    GovernedBatch(Batch<ModelOp>, Vec<Cut>),
+}
+
+/// The governance heads an event was written under and the model events it
+/// names as predecessors (the fence's ties). Empty for an event whose cut this
+/// replica never saw (one adopted in a snapshot).
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Cut {
+    gref: Gref,
+    predecessors: Vec<Hash>,
+}
+
+/// The fold's name for `event` under `cut`.
+fn digest(event: &Event<ModelOp>, cut: &Cut) -> Option<Hash> {
+    let envelope = Envelope::new(
+        event.id().clone(),
+        *event.lamport(),
+        event.op().clone(),
+        event.version().clone(),
+        cut.gref.clone(),
+        cut.predecessors.clone(),
+    );
+    EventAuthenticator::<ModelOp>::digest(&Namer, &envelope)
+}
+
+/// What the gate saw of one remote event.
+fn request<'a>(
+    event: &'a Event<ModelOp>,
+    cut: &'a Cut,
+    name: Option<Hash>,
+) -> AdmissionRequest<'a> {
+    AdmissionRequest::new(event.id(), &cut.gref, &cut.predecessors)
+        .with_lamport(*event.lamport())
+        .with_digest(name)
+}
+
+/// The fold's verdict on one remote event, its fence outcome recorded.
+fn judge(plane: &SharedPlane, event: &Event<ModelOp>, cut: &Cut, name: Option<Hash>) -> Verdict {
+    let request = request(event, cut, name);
+    let verdict = plane.read().verdict(&request);
+    if verdict.is_fence_outcome() {
+        plane.write().record_fence(&request, &verdict);
+    }
+    verdict
+}
+
+/// A remote event kept back from `receive` with why.
+struct Held {
+    event: Event<ModelOp>,
+    resolver: Resolver,
+    cut: Cut,
+    name: Option<Hash>,
+    fenced: bool,
+    cause: String,
+}
+
+/// One model log's admission gate (governance on).
+struct Gate {
+    plane: SharedPlane,
+    journal: SharedJournal,
+    /// Held events by origin and sequence: a suffix per origin, so that nothing
+    /// relayed from here has a gap.
+    held: BTreeMap<String, BTreeMap<Seq, Held>>,
+    /// The cut and name of every event sent or delivered here, for serving and naming.
+    cuts: HashMap<(String, Seq), (Cut, Option<Hash>)>,
+    /// Members whose rows this log leaves out of the stable minimum: the ones
+    /// the fold withdrew (a stranger the fold never decided about is counted).
+    masked: BTreeSet<String>,
+    refused: u64,
 }
 
 fn to_json(value: impl Serialize) -> Value {
@@ -53,6 +134,17 @@ fn to_json(value: impl Serialize) -> Value {
 fn decode_remote<T: DeserializeOwned>(body: &Value) -> Result<T, serde_json::Error> {
     let raw = serde_json::to_vec(body)?;
     with_network_id_validation(|| decode_json(&raw))
+}
+
+fn awaiting(missing: &[Hash]) -> String {
+    let missing: Vec<String> = missing.iter().map(ToString::to_string).collect();
+    format!("awaiting governance ops {}", missing.join(","))
+}
+
+fn fenced_cause(origin: &str) -> String {
+    format!(
+        "{origin} was revoked and this op is concurrent with the revoke; fenced until a survivor's op names it"
+    )
 }
 
 /// Opens model logs: empty ones whose replicas of one id share one member
@@ -89,6 +181,7 @@ impl ReplicaFactory for Factory {
             replica,
             log: log.to_string(),
             operations: Vec::new(),
+            gate: None,
         }
     }
 }
@@ -121,6 +214,8 @@ pub struct InterpReplica {
     log: String,
     /// Every operation submitted here or received, as model_node lists them.
     operations: Vec<ModelOp>,
+    /// The admission gate, when governance is on.
+    gate: Option<Gate>,
 }
 
 impl InterpReplica {
@@ -141,6 +236,199 @@ impl InterpReplica {
             resolver: resolver.clone(),
             log_id: self.log.clone(),
         })
+    }
+
+    /// The highest sequence of `origin` delivered here.
+    fn delivered(&self, origin: &str) -> Seq {
+        let since = self.replica.since();
+        let version = since.since().version();
+        version
+            .resolver()
+            .get(&ReplicaId::from(origin))
+            .map_or(0, |idx| version.seq_by_idx(idx))
+    }
+
+    /// The names of the latest event per origin delivered here: what a write
+    /// here follows, so a survivor's write ties a fenced event it delivered.
+    fn predecessors(&self, gate: &Gate) -> Vec<Hash> {
+        let since = self.replica.since();
+        let version = since.since().version();
+        version
+            .iter()
+            .filter(|(_, seq)| *seq > 0)
+            .filter_map(|(idx, seq)| {
+                let origin = version.resolver().resolve(idx)?.0.clone();
+                gate.cuts.get(&(origin, seq))?.1
+            })
+            .collect()
+    }
+
+    /// Hands an admitted event to the replica and keeps its cut.
+    fn deliver(&mut self, event: Event<ModelOp>, resolver: Resolver, cut: Cut, name: Option<Hash>) {
+        let key = (event.id().origin_id().0.clone(), event.id().seq());
+        self.operations.push(event.op().clone());
+        self.replica.receive(EventMessage::new(event, resolver));
+        if let Some(gate) = &mut self.gate {
+            gate.cuts.insert(key, (cut, name));
+        }
+    }
+
+    /// Admits, holds or refuses one remote event from `from`.
+    fn admit(&mut self, from: &str, event: Event<ModelOp>, cut: Cut, resolver: Resolver) {
+        let origin = event.id().origin_id().0.clone();
+        let seq = event.id().seq();
+        let me = self.replica_id().to_string();
+        let delivered = self.delivered(&origin);
+        let Some(gate) = &mut self.gate else { return };
+        let behind = gate
+            .held
+            .get(&origin)
+            .and_then(|held| held.keys().next().copied());
+        if seq <= delivered
+            || gate
+                .held
+                .get(&origin)
+                .is_some_and(|held| held.contains_key(&seq))
+        {
+            return;
+        }
+        let name = digest(&event, &cut);
+        {
+            // A survivor's tie counts whatever becomes of the event that carries it.
+            let request = request(&event, &cut, name);
+            if !request.predecessors().is_empty() && !gate.plane.read().knows_all_ties(&request) {
+                gate.plane.write().witness(&request);
+            }
+        }
+        let (fenced, cause) = match behind.filter(|first| *first < seq) {
+            Some(first) => (false, format!("behind {origin}'s held op {first}")),
+            None => match judge(&gate.plane, &event, &cut, name) {
+                Verdict::Admit | Verdict::Survived => {
+                    return self.deliver(event, resolver, cut, name);
+                }
+                Verdict::Unauthorized => {
+                    gate.refused += 1;
+                    let cause = format!("{origin} is not a member of the governance fold");
+                    gate.journal
+                        .borrow_mut()
+                        .record(&me, &self.log, &origin, "refused", &cause);
+                    return;
+                }
+                Verdict::AwaitingGovernance { missing } => {
+                    gate.journal.borrow_mut().want_sync(from);
+                    (false, awaiting(&missing))
+                }
+                Verdict::Fenced => (true, fenced_cause(&origin)),
+            },
+        };
+        let decision = if fenced { "fenced" } else { "held" };
+        gate.journal
+            .borrow_mut()
+            .record(&me, &self.log, &origin, decision, &cause);
+        gate.held.entry(origin).or_default().insert(
+            seq,
+            Held {
+                event,
+                resolver,
+                cut,
+                name,
+                fenced,
+                cause,
+            },
+        );
+    }
+
+    /// Delivers, origin by origin and in sequence, the held events the fold now
+    /// admits, and stops each origin at its first one still held.
+    fn drain(&mut self) {
+        let me = self.replica_id().to_string();
+        let mut released = Vec::new();
+        let Some(gate) = &mut self.gate else { return };
+        for (origin, held) in &mut gate.held {
+            while let Some(mut first) = held.first_entry() {
+                let entry = first.get_mut();
+                let (fenced, cause) = match judge(&gate.plane, &entry.event, &entry.cut, entry.name)
+                {
+                    Verdict::Admit | Verdict::Survived => {
+                        released.push(first.remove());
+                        continue;
+                    }
+                    Verdict::Unauthorized => {
+                        first.remove();
+                        gate.refused += 1;
+                        let cause = format!("{origin} is not a member of the governance fold");
+                        gate.journal
+                            .borrow_mut()
+                            .record(&me, &self.log, origin, "refused", &cause);
+                        continue;
+                    }
+                    Verdict::AwaitingGovernance { missing } => (false, awaiting(&missing)),
+                    Verdict::Fenced => (true, fenced_cause(origin)),
+                };
+                if cause != entry.cause {
+                    let decision = if fenced { "fenced" } else { "held" };
+                    gate.journal
+                        .borrow_mut()
+                        .record(&me, &self.log, origin, decision, &cause);
+                    (entry.fenced, entry.cause) = (fenced, cause);
+                }
+                break;
+            }
+        }
+        gate.held.retain(|_, held| !held.is_empty());
+        for Held {
+            event,
+            resolver,
+            cut,
+            name,
+            ..
+        } in released
+        {
+            self.deliver(event, resolver, cut, name);
+        }
+    }
+
+    /// Masks exactly the members of this log's table the fold withdrew, each
+    /// change re-stabilizing at once (Replica::set_masked).
+    fn remask(&mut self) {
+        let Some(gate) = &mut self.gate else { return };
+        let table = lock_interner(self.replica.tcsb().shared_interner())
+            .resolver()
+            .into_vec();
+        let changes: Vec<(ReplicaId, bool)> = {
+            let plane = gate.plane.read();
+            table
+                .into_iter()
+                .filter_map(|id| {
+                    let masked = plane.governs_principal(&id.0) && !plane.admits_principal(&id.0);
+                    (masked != gate.masked.contains(&id.0)).then_some((id, masked))
+                })
+                .collect()
+        };
+        for (id, masked) in changes {
+            if masked {
+                gate.masked.insert(id.0.clone());
+            } else {
+                gate.masked.remove(&id.0);
+            }
+            self.replica.set_masked(&id, masked);
+        }
+    }
+
+    /// Publishes this log's gate counts on G's read-out.
+    fn count(&self) {
+        if let Some(gate) = &self.gate {
+            let held = gate.held.values().map(BTreeMap::len).sum();
+            let fenced = gate
+                .held
+                .values()
+                .flat_map(BTreeMap::values)
+                .filter(|h| h.fenced)
+                .count();
+            gate.journal
+                .borrow_mut()
+                .count(&self.log, held, fenced, gate.refused);
+        }
     }
 
     /// A body of this log, or why not.
@@ -164,24 +452,87 @@ impl ReplicaPort for InterpReplica {
 
     fn submit(&mut self, op: Value) -> Result<Opaque, String> {
         let op: ModelOp = serde_json::from_value(op).map_err(|e| format!("op refused: {e}"))?;
+        let cut = match &self.gate {
+            None => None,
+            Some(gate) => {
+                let plane = gate.plane.read();
+                let me = self.replica_id();
+                if !plane.admits_principal(me) {
+                    let heads: Vec<String> = plane
+                        .gref()
+                        .heads()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    return Err(format!(
+                        "{me} is not a member of the governance fold at heads [{}]: only a member writes",
+                        heads.join(", ")
+                    ));
+                }
+                Some(Cut {
+                    gref: plane.gref(),
+                    predecessors: self.predecessors(gate),
+                })
+            }
+        };
         let message = self
             .replica
             .send(op.clone())
             .map_err(|refusal| format!("Operation not enabled: {refusal}"))?;
         self.operations.push(op);
-        Ok(self.message(Payload::Event(message.event().clone()), message.resolver()))
+        let event = message.event().clone();
+        let Some(cut) = cut else {
+            return Ok(self.message(Payload::Event(event), message.resolver()));
+        };
+        let name = digest(&event, &cut);
+        if let Some(gate) = &mut self.gate {
+            let key = (event.id().origin_id().0.clone(), event.id().seq());
+            gate.cuts.insert(key, (cut.clone(), name));
+        }
+        Ok(self.message(Payload::Governed(event, cut), message.resolver()))
     }
 
     fn apply_remote(&mut self, from: &str, ops: Opaque) -> Result<(), String> {
         let Message {
             payload, resolver, ..
         } = self.read(ops).map_err(|e| format!("from {from}: {e}"))?;
+        if self.gate.is_some() {
+            let events: Vec<(Event<ModelOp>, Cut)> = match payload {
+                Payload::Event(event) => vec![(event, Cut::default())],
+                Payload::Batch(batch) => batch
+                    .into_events()
+                    .into_iter()
+                    .map(|event| (event, Cut::default()))
+                    .collect(),
+                Payload::Governed(event, cut) => vec![(event, cut)],
+                Payload::GovernedBatch(batch, cuts) => {
+                    if cuts.len() != batch.events().len() {
+                        return Err(format!(
+                            "a batch from {from} with {} events and {} cuts",
+                            batch.events().len(),
+                            cuts.len()
+                        ));
+                    }
+                    batch.into_events().into_iter().zip(cuts).collect()
+                }
+                Payload::Since(_) => return Err(format!("a frontier from {from} is not an event")),
+            };
+            for (event, cut) in events {
+                self.admit(from, event, cut, resolver.clone());
+            }
+            // A survivor's tie in this frame may lift a fence.
+            self.drain();
+            self.remask();
+            self.count();
+            return Ok(());
+        }
+        // Off, a governed event's cut is not read: the event is taken as before.
         match payload {
-            Payload::Event(event) => {
+            Payload::Event(event) | Payload::Governed(event, _) => {
                 self.operations.push(event.op().clone());
                 self.replica.receive(EventMessage::new(event, resolver))
             }
-            Payload::Batch(batch) => {
+            Payload::Batch(batch) | Payload::GovernedBatch(batch, _) => {
                 self.operations
                     .extend(batch.events().iter().map(|event| event.op().clone()));
                 self.replica
@@ -207,7 +558,25 @@ impl ReplicaPort for InterpReplica {
             return Err("a frontier that is not a since".to_string());
         };
         let answer = self.replica.pull(SinceMessage::new(since, resolver));
-        Ok(self.message(Payload::Batch(answer.batch().clone()), answer.resolver()))
+        let batch = answer.batch().clone();
+        let payload = match &self.gate {
+            None => Payload::Batch(batch),
+            Some(gate) => {
+                let cuts = batch
+                    .events()
+                    .iter()
+                    .map(|event| {
+                        let key = (event.id().origin_id().0.clone(), event.id().seq());
+                        gate.cuts
+                            .get(&key)
+                            .map(|(cut, _)| cut.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                Payload::GovernedBatch(batch, cuts)
+            }
+        };
+        Ok(self.message(payload, answer.resolver()))
     }
 
     fn progress(&self) -> Progress {
@@ -242,9 +611,13 @@ impl ReplicaPort for InterpReplica {
     }
 
     /// Admits `requester` before the snapshot, as model_node does, so the
-    /// snapshot's member table and every later message name the joiner.
+    /// snapshot's member table and every later message name the joiner. Under
+    /// governance the table is the fold's, which names an admitted joiner.
     fn snapshot_for(&mut self, requester: &str) -> Option<Result<Opaque, String>> {
-        lock_interner(self.replica.tcsb().shared_interner()).intern(&ReplicaId::from(requester));
+        if self.gate.is_none() {
+            lock_interner(self.replica.tcsb().shared_interner())
+                .intern(&ReplicaId::from(requester));
+        }
         Some(
             serde_json::to_value(self.replica.snapshot())
                 .map_err(|e| format!("the snapshot does not serialize: {e}")),
@@ -270,19 +643,31 @@ impl ReplicaPort for InterpReplica {
         let since = self.replica.since();
         let mut last = (since.since().version().clone(), since.resolver().clone());
         let mut events = Vec::with_capacity(payloads.len());
+        let mut cuts = Vec::with_capacity(payloads.len());
         for payload in payloads {
-            if let Ok(Message {
-                payload: Payload::Event(event),
-                resolver,
-                ..
+            let Ok(Message {
+                payload, resolver, ..
             }) = serde_json::from_value(payload.clone())
-            {
-                last = (event.version().clone(), resolver);
-                events.push(event);
-            }
+            else {
+                continue;
+            };
+            let (event, cut) = match payload {
+                Payload::Event(event) => (event, None),
+                Payload::Governed(event, cut) => (event, Some(cut)),
+                _ => continue,
+            };
+            last = (event.version().clone(), resolver);
+            events.push(event);
+            cuts.extend(cut);
         }
         let (version, resolver) = last;
-        self.message(Payload::Batch(Batch::new(events, version)), &resolver)
+        let batch = Batch::new(events, version);
+        let payload = if self.gate.is_some() {
+            Payload::GovernedBatch(batch, cuts)
+        } else {
+            Payload::Batch(batch)
+        };
+        self.message(payload, &resolver)
     }
 
     fn batch_payloads(&self, batch: Opaque) -> Vec<Opaque> {
@@ -356,6 +741,70 @@ impl ReplicaPort for InterpReplica {
             .with_members(|| decode_remote(&value))
             .map_err(|e| refused(format!("does not decode: {e}")))?;
         self.replica.adopt(snapshot, state);
+        // Adopting drops the mask: the fold puts it back.
+        if let Some(gate) = &mut self.gate {
+            gate.masked.clear();
+            self.remask();
+        }
         Ok(())
+    }
+}
+
+impl Gated for InterpReplica {
+    fn govern(&mut self, plane: SharedPlane, journal: SharedJournal) {
+        self.gate = Some(Gate {
+            plane,
+            journal,
+            held: BTreeMap::new(),
+            cuts: HashMap::new(),
+            masked: BTreeSet::new(),
+            refused: 0,
+        });
+        self.count();
+    }
+
+    /// The table takes the fold's writers in the fold's order (self last when it
+    /// is not one) while nothing here could be reordered; once history exists
+    /// newly admitted writers are appended in that order.
+    fn refold(&mut self, others_hold: bool) {
+        let Some(gate) = &self.gate else { return };
+        let writers: Vec<ReplicaId> = gate
+            .plane
+            .read()
+            .view()
+            .members()
+            .iter()
+            .filter(|(_, membership)| matches!(membership.role(), Role::Admin | Role::Member))
+            .map(|(principal, _)| ReplicaId::from(principal.display_id()))
+            .collect();
+        let fresh = !others_hold && self.progress() == Progress::default();
+        let table = self.replica.tcsb().shared_interner().clone();
+        if fresh {
+            let mut order = writers;
+            if !order.contains(self.replica.id()) {
+                order.push(self.replica.id().clone());
+            }
+            let mut table = lock_interner(&table);
+            if table.resolver().into_vec() != order {
+                let mut fold = Interner::new();
+                for id in &order {
+                    fold.intern(id);
+                }
+                *table = fold;
+            }
+        } else {
+            let added = {
+                let mut table = lock_interner(&table);
+                writers.iter().filter(|id| table.intern(id).1).count()
+            };
+            if added > 0 {
+                // A pull syncs the replica's rows with its grown table.
+                let since = self.replica.since();
+                self.replica.pull(since);
+            }
+        }
+        self.remask();
+        self.drain();
+        self.count();
     }
 }

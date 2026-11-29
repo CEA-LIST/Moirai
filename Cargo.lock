@@ -2001,8 +2001,10 @@ dependencies = [
 name = "moirai-netstack-interp"
 version = "0.8.3"
 dependencies = [
+ "moirai-governance",
  "moirai-interp",
  "moirai-netstack",
+ "moirai-netstack-governed",
  "moirai-netstack-node",
  "moirai-netstack-testkit",
  "moirai-netstack-transport",

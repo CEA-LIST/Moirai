@@ -9,6 +9,9 @@ description = "moirai-netstack's replica port over moirai-interp's model logs"
 
 [dependencies]
 moirai-netstack = { path = "../../moirai-netstack" }
+# Governance on (plan D3, S4): the fold's gate, and the journal G reads it out of.
+moirai-governance = { path = "../../moirai-governance" }
+moirai-netstack-governed = { path = "../governed" }
 moirai-protocol = { path = "../../moirai-protocol", features = ["serde"] }
 # network: the reads are model_node's own (QueryableLog, moirai-state-json's trait).
 moirai-interp = { path = "../../moirai-interp", features = ["network"] }

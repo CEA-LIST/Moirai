@@ -676,7 +676,7 @@ struct Plane {
     governance: Option<LogId>,
 }
 
-fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<&'a InterpReplica> {
+fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<std::cell::Ref<'a, InterpReplica>> {
     node.hosted(log_id).and_then(Governed::model)
 }
 
@@ -692,6 +692,30 @@ impl Plane {
             dashboard: None,
             started_at: Instant::now(),
             governance: None,
+        }
+    }
+
+    /// Asks the sender of an op held for governance ops this node lacks for G,
+    /// so the hold lifts without more model traffic.
+    fn sync_governance(&self, node: &mut Node) {
+        let Some(gov) = &self.governance else {
+            return;
+        };
+        let Some(log) = node.hosted(gov) else {
+            return;
+        };
+        let wanted = log.gov().map(|g| g.take_wanted()).unwrap_or_default();
+        if wanted.is_empty() {
+            return;
+        }
+        let since = log.sync_body(gov);
+        for peer in wanted {
+            let ask = moirai_netstack::TransportMessage::SyncRequest {
+                since: since.clone(),
+            };
+            if let Err(e) = node.transport_mut().send(&peer, ask) {
+                eprintln!("[{}] could not ask {peer} for G: {e}", self.replica_id);
+            }
         }
     }
 
@@ -898,7 +922,8 @@ impl Plane {
             .iter()
             .filter(|(_, binding)| binding.confirmed && binding.state == BindingState::Held)
             .filter_map(|(log_id, binding)| {
-                let model = replica(node, log_id)?.model();
+                let hosted = replica(node, log_id)?;
+                let model = hosted.model();
                 let now = descriptor_generation(model);
                 (now != binding.generation)
                     .then(|| (log_id.clone(), now, descriptor_in_force(model)))
@@ -1242,6 +1267,7 @@ impl Plane {
             .ok_or_else(|| unknown_metamodel(metamodel_id))?;
         let op = rebase_model(hosted.model(), &held, drops)
             .map_err(|why| (422, format!("the migration was refused: {why}")))?;
+        drop(hosted);
         let event = self.apply_local(node, log_id, op).map_err(|reason| {
             (
                 422,
@@ -1593,10 +1619,14 @@ impl Plane {
     /// `GET /api/operations`: the default log's operations, display only.
     fn operations(node: &Node) -> Value {
         let operations: Vec<Value> = replica(node, node.log_id())
-            .into_iter()
-            .flat_map(|hosted| hosted.operations())
-            .filter_map(|op| serde_json::to_value(op).ok())
-            .collect();
+            .map(|hosted| {
+                hosted
+                    .operations()
+                    .iter()
+                    .filter_map(|op| serde_json::to_value(op).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         json!({ "operations": operations, "count": operations.len() })
     }
 
@@ -1714,7 +1744,7 @@ impl Plane {
             .last_state_render
             .is_none_or(|last| now.duration_since(last) >= dashboard.sink.state_interval());
         let state = render_due
-            .then(|| replica(node, node.log_id()).map(InterpReplica::read_state))
+            .then(|| replica(node, node.log_id()).map(|hosted| hosted.read_state()))
             .flatten();
         let snapshot = SnapshotRecord {
             uptime_ms: now.duration_since(self.started_at).as_millis() as u64,
@@ -2580,6 +2610,7 @@ fn main() {
         plane.reconcile_discovered_peers(&mut node);
         plane.resolve_bindings(&node);
         node.poll();
+        plane.sync_governance(&mut node);
         plane.collect_deliveries();
         plane.report_to_dashboard(&node);
         thread::sleep(Duration::from_millis(10));
