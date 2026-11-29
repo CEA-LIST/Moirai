@@ -132,8 +132,19 @@ struct Gate {
     /// the fold withdrew (a stranger the fold never decided about is counted).
     masked: BTreeSet<String>,
     refused: u64,
-    /// The ops refused here, by origin, sequence and name, so a resent copy counts once.
-    refusals: HashSet<(String, Seq, Option<Hash>)>,
+    /// The names of the ops refused here, so a resent copy counts once (an op
+    /// without a name counts per copy), at most REFUSALS_KEPT of them.
+    refusals: HashSet<Hash>,
+}
+
+/// How many refused names a gate remembers: past it, a resent copy counts again.
+const REFUSALS_KEPT: usize = 4096;
+
+/// Remembers a refused op's name while the bound allows.
+fn remember_refusal(refusals: &mut HashSet<Hash>, name: Option<Hash>) {
+    if let Some(name) = name.filter(|_| refusals.len() < REFUSALS_KEPT) {
+        refusals.insert(name);
+    }
 }
 
 fn to_json(value: impl Serialize) -> Value {
@@ -337,7 +348,7 @@ impl InterpReplica {
             return;
         }
         let name = digest(&event, &cut);
-        if gate.refusals.contains(&(origin.clone(), seq, name)) {
+        if name.is_some_and(|name| gate.refusals.contains(&name)) {
             return;
         }
         {
@@ -355,7 +366,7 @@ impl InterpReplica {
                 }
                 Verdict::Unauthorized => {
                     gate.refused += 1;
-                    gate.refusals.insert((origin.clone(), seq, name));
+                    remember_refusal(&mut gate.refusals, name);
                     let cause = format!("{origin} is not a member of the governance fold");
                     gate.journal
                         .borrow_mut()
@@ -409,8 +420,7 @@ impl InterpReplica {
                     Verdict::Unauthorized => {
                         let entry = first.remove();
                         gate.refused += 1;
-                        gate.refusals
-                            .insert((origin.clone(), entry.event.id().seq(), entry.name));
+                        remember_refusal(&mut gate.refusals, entry.name);
                         let cause = format!("{origin} is not a member of the governance fold");
                         gate.journal
                             .borrow_mut()
@@ -824,14 +834,13 @@ impl ReplicaPort for InterpReplica {
             .map_err(|e| refused(format!("does not decode: {e}")))?;
         self.replica.adopt(snapshot, state);
         // Adopting drops the mask and the Tcsb inbox: the fold puts the mask back, and
-        // the cuts of the inbox's events go, so their resent copies are admitted again.
+        // every cut past the adopted delivered frontier goes (the adopted outbox may hold
+        // the donor's pending events), so their resent copies are admitted again.
         let delivered = self.delivered_by_origin();
-        let outbox = self.outbox_keys();
         if let Some(gate) = &mut self.gate {
             gate.masked.clear();
-            gate.cuts.retain(|key, _| {
-                key.1 <= delivered.get(&key.0).copied().unwrap_or(0) || outbox.contains(key)
-            });
+            gate.cuts
+                .retain(|key, _| key.1 <= delivered.get(&key.0).copied().unwrap_or(0));
             gate.cuts.extend(
                 carried
                     .into_iter()

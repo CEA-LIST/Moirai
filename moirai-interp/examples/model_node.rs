@@ -446,6 +446,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// written; the rest of the loop is served between two steps.
 const COPY_STEP: Duration = Duration::from_millis(50);
 
+/// How long a peer an ask for G could not reach waits before it is asked again.
+const GOV_RETRY: Duration = Duration::from_secs(1);
+
 /// How many events of a copy go out in one frame.
 const COPY_BROADCAST_EVERY: usize = 512;
 
@@ -674,6 +677,8 @@ struct Plane {
     started_at: Instant,
     /// G's log id when governance is on.
     governance: Option<LogId>,
+    /// Peers an ask for G could not reach, with when to ask them again.
+    gov_retry: BTreeMap<String, Instant>,
 }
 
 fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<std::cell::Ref<'a, InterpReplica>> {
@@ -692,37 +697,48 @@ impl Plane {
             dashboard: None,
             started_at: Instant::now(),
             governance: None,
+            gov_retry: BTreeMap::new(),
         }
     }
 
     /// Asks the sender of an op held for governance ops this node lacks for G,
     /// so the hold lifts without more model traffic.
-    fn sync_governance(&self, node: &mut Node) {
+    /// A peer the ask could not reach is asked again after GOV_RETRY, while an
+    /// op here is still held unfenced.
+    fn sync_governance(&mut self, node: &mut Node) {
         let Some(gov) = &self.governance else {
             return;
         };
         let Some(log) = node.hosted(gov) else {
             return;
         };
-        let wanted = log.gov().map(|g| g.take_wanted()).unwrap_or_default();
+        let Some(g) = log.gov() else {
+            return;
+        };
+        let mut wanted = g.take_wanted();
+        let now = Instant::now();
+        if g.awaiting() {
+            self.gov_retry.retain(|peer, at| {
+                let due = *at <= now;
+                if due {
+                    wanted.push(peer.clone());
+                }
+                !due
+            });
+        } else {
+            self.gov_retry.clear();
+        }
         if wanted.is_empty() {
             return;
         }
         let since = log.sync_body(gov);
-        let mut unsent = Vec::new();
         for peer in wanted {
             let ask = moirai_netstack::TransportMessage::SyncRequest {
                 since: since.clone(),
             };
             if let Err(e) = node.transport_mut().send(&peer, ask) {
                 eprintln!("[{}] could not ask {peer} for G: {e}", self.replica_id);
-                unsent.push(peer);
-            }
-        }
-        // shortcut: an unreachable peer is re-asked every loop pass, throttle if that floods stderr.
-        if let Some(g) = node.hosted(gov).and_then(Governed::gov) {
-            for peer in unsent {
-                g.want_sync(&peer);
+                self.gov_retry.insert(peer, now + GOV_RETRY);
             }
         }
     }

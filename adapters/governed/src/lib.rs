@@ -74,6 +74,13 @@ impl Journal {
     pub fn want_sync(&mut self, peer: &str) {
         self.wanted.insert(peer.to_string());
     }
+
+    /// Whether a model log holds an op that is not fenced, which G may still lift.
+    fn awaiting(&self) -> bool {
+        self.admission
+            .values()
+            .any(|log| log["held"].as_u64() > log["fenced"].as_u64())
+    }
 }
 
 /// A model log the node gates by G's fold (governance on).
@@ -110,9 +117,9 @@ impl GovLog {
             .collect()
     }
 
-    /// Asks again for G from `peer`, whose ask was not sent.
-    pub fn want_sync(&self, peer: &str) {
-        self.journal.borrow_mut().want_sync(peer);
+    /// Whether a model log still holds an op that is not fenced.
+    pub fn awaiting(&self) -> bool {
+        self.journal.borrow().awaiting()
     }
 
     /// After G moved: every model log rereads the fold and delivers what it admits.
