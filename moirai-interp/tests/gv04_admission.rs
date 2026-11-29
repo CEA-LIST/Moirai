@@ -607,3 +607,180 @@ fn gv04_a_non_member_local_write_is_refused_with_its_cause() {
     took(&mut x, "a", &open);
     assert_refused_with_cause(&mut x, "x1");
 }
+
+/// The first `gref` in a body, wherever its envelope puts it.
+fn gref_in(v: &Value) -> Option<&Value> {
+    match v {
+        Value::Object(map) => map.get("gref").or_else(|| map.values().find_map(gref_in)),
+        Value::Array(items) => items.iter().find_map(gref_in),
+        _ => None,
+    }
+}
+
+fn set_gref(v: &mut Value, gref: &Value) -> bool {
+    match v {
+        Value::Object(map) => match map.get_mut("gref") {
+            Some(slot) => {
+                *slot = gref.clone();
+                true
+            }
+            None => map.values_mut().any(|x| set_gref(x, gref)),
+        },
+        Value::Array(items) => items.iter_mut().any(|x| set_gref(x, gref)),
+        _ => false,
+    }
+}
+
+/// Round 4 (A): j admits a5 while a2 to a4 are missing, so a5 waits in j's inbox, then j adopts
+/// b's snapshot, which stops at a4. The adopt discards that inbox: a's resent a5, and a6 after
+/// it, must deliver at j, and j converges with a and b.
+#[test]
+fn gv04_an_adopt_over_a_pending_inbox_delivers_the_resent_op() {
+    let g = genesis();
+    let (mut a, mut b, mut j) = (peer("a", &g), peer("b", &g), peer("j", &g));
+    for who in ["b", "j"] {
+        let op = admit(&mut a, who);
+        g_take(&mut b, "a", &op);
+        g_take(&mut j, "a", &op);
+    }
+    let open = install(&mut a);
+    took(&mut b, "a", &open);
+    for key in ["a2", "a3", "a4"] {
+        let x = write(&mut a, key);
+        took(&mut b, "a", &x);
+    }
+    let a5 = write(&mut a, "a5"); // b does not hear it yet
+    took(&mut j, "a", &a5);
+    assert_eq!(
+        keys(&j),
+        Vec::<String>::new(),
+        "set-up: j delivered a5 without a's earlier ops"
+    );
+    transfer(&mut j, &mut b);
+    assert_eq!(
+        keys(&j),
+        strings(&["a2", "a3", "a4"]),
+        "set-up: j's adopted state is not b's"
+    );
+    took(&mut j, "a", &a5); // a resends it
+    took(&mut b, "a", &a5);
+    let a6 = write(&mut a, "a6");
+    took(&mut j, "a", &a6);
+    took(&mut b, "a", &a6);
+    let all = strings(&["a2", "a3", "a4", "a5", "a6"]);
+    assert_eq!(keys(&a), all, "set-up: a's own state");
+    assert_eq!(keys(&b), all, "set-up: b did not deliver a5 and a6");
+    assert_eq!(
+        keys(&j),
+        all,
+        "j did not deliver the resent a5 (its inbox copy went with the adopt), so a6 waits behind it"
+    );
+    assert_eq!(progress(&j).1, 0, "j still has ops pending");
+    assert_eq!(admission(&j), [0, 0, 0], "j still holds or refused ops");
+}
+
+/// Round 4 (B): j holds b1 as fenced (b's revoke is in j's fold and nothing j saw ties b1), then
+/// adopts d's snapshot, which covers b1 and b2. The hold goes with the adopt; b3, which also raced
+/// the revoke and survived on a's a2, is then not held behind it. Nothing j receives names b1, so
+/// a hold kept past the adopt is never lifted.
+#[test]
+fn gv04_a_fenced_hold_the_adopted_snapshot_covers_is_dropped() {
+    let g = genesis();
+    let (mut a, mut b, mut d, mut j) = (peer("a", &g), peer("b", &g), peer("d", &g), peer("j", &g));
+    for who in ["b", "d", "j"] {
+        let op = admit(&mut a, who);
+        for p in [&mut b, &mut d, &mut j] {
+            g_take(p, "a", &op);
+        }
+    }
+    let open = install(&mut a);
+    took(&mut b, "a", &open);
+    took(&mut d, "a", &open);
+    let b1 = write(&mut b, "b1");
+    let b2 = write(&mut b, "b2"); // names b1
+    for body in [&b1, &b2] {
+        took(&mut d, "b", body);
+        took(&mut a, "b", body);
+    }
+    let b3 = write(&mut b, "b3"); // names b2
+    took(&mut a, "b", &b3);
+    let a2 = write(&mut a, "a2"); // names b3, before the revoke
+    let revocation = revoke(&mut a, "b");
+    g_take(&mut d, "a", &revocation);
+    g_take(&mut j, "a", &revocation);
+    assert_eq!(take(&mut j, "b", &b1), Ok(()), "a hold must answer Ok");
+    assert_eq!(
+        admission(&j),
+        [1, 1, 0],
+        "set-up: j does not hold b1 as fenced"
+    );
+    transfer(&mut j, &mut d);
+    assert_eq!(
+        keys(&j),
+        strings(&["b1", "b2"]),
+        "set-up: j's adopted state is not d's"
+    );
+    assert_eq!(
+        admission(&j),
+        [0, 0, 0],
+        "j still holds b1 (fenced), which the snapshot it adopted already covers"
+    );
+    for p in [&mut j, &mut d] {
+        assert_eq!(take(p, "b", &b3), Ok(()), "{}: a hold must answer Ok", p.id);
+        took(p, "a", &a2);
+    }
+    let all = strings(&["a2", "b1", "b2", "b3"]);
+    assert_eq!(keys(&a), all, "set-up: a's own state");
+    assert_eq!(keys(&d), all, "set-up: d did not deliver b3 on a2's tie");
+    assert_eq!(
+        keys(&j),
+        all,
+        "j did not deliver b3 on a2's tie: b3 is held behind the covered b1"
+    );
+    assert_eq!(admission(&j), [0, 0, 0], "j still holds or refused ops");
+}
+
+/// Round 4 (C): c1 as a writer outside the lite gate would send it after c's revoke, declared at a
+/// gref that holds the revoke, reaches b twice: one refusal, counted once, with one decision.
+#[test]
+fn gv04_an_unauthorized_op_received_twice_is_refused_once() {
+    let g = genesis();
+    let (mut a, mut b, mut c) = (peer("a", &g), peer("b", &g), peer("c", &g));
+    for who in ["b", "c"] {
+        let op = admit(&mut a, who);
+        g_take(&mut b, "a", &op);
+        g_take(&mut c, "a", &op);
+    }
+    let open = install(&mut a);
+    took(&mut b, "a", &open);
+    took(&mut c, "a", &open);
+    let c1 = write(&mut c, "c1");
+    let revocation = revoke(&mut a, "c");
+    g_take(&mut b, "a", &revocation);
+    let a1 = write(&mut a, "a1"); // declared after the revoke
+    took(&mut b, "a", &a1);
+    let after = gref_in(&a1)
+        .expect("set-up: a1's body carries no gref")
+        .clone();
+    let mut late = c1.clone();
+    assert!(
+        set_gref(&mut late, &after),
+        "set-up: c1's body carries no gref"
+    );
+    for _ in 0..2 {
+        let _ = take(&mut b, "c", &late);
+    }
+    assert!(
+        !keys(&b).contains(&"c1".to_string()),
+        "b delivered c's op declared after its revoke"
+    );
+    let refused = decisions(&b, "c")
+        .iter()
+        .filter(|(d, _)| d == "refused")
+        .count();
+    assert_eq!(
+        (admission(&b)[2], refused),
+        (1, 1),
+        "b's refusals of one op received twice (count, refused decisions)"
+    );
+}
