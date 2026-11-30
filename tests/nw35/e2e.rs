@@ -16,8 +16,9 @@
 //!   roster names a; c's writes 1.5 s and 3 s later are refused naming the
 //!   join; a continues (SIGCONT); a and c converge on a1 then a1, c1.
 //! - joiner_leaves_before_b_hears: a and b write; b leaves the bootnode
-//!   session and a and b pause each other; c joins through a, writes c1 and
-//!   goes offline while b still serves a1, b1; a and b resume and each write
+//!   session and a and b pause each other; c joins through a, writes c1 and,
+//!   once a lists c (10 s at most, else set-up), goes offline while b still
+//!   serves a1, b1; a and b resume and each write
 //!   twice; c returns; all three serve the seven keys within 30 s.
 //! - ungated_nodes_write_at_once: a node with PEERS (and BOOTNODE_URL at a
 //!   closed port) and a node with neither write at their first attempt.
@@ -412,6 +413,15 @@ fn peer_status(node: &Up, peer: &str) -> Result<Option<Value>, String> {
         .map(|p| p["status"].clone()))
 }
 
+/// Waits, 10 s at most, until `node` lists `peer` on GET /api/peers.
+fn listed(node: &Up, peer: &str) -> Result<(), String> {
+    until(Duration::from_secs(10), || match peer_status(node, peer)? {
+        Some(_) => Ok(()),
+        None => Err(format!("{} does not list {peer}", node.id)),
+    })
+    .map_err(|e| format!("set-up: waited 10 s for {} to list {peer}: {e}", node.id))
+}
+
 /// A refused write: its answer carries a cause naming the join ("join" in any
 /// case), and that cause is, verbatim, part of a line of the node's log.
 fn join_refusal(node: &Up, answer: &Value) -> Result<(), String> {
@@ -556,6 +566,8 @@ fn joiner_leaves_before_b_hears(run: &mut Run) -> Result<(), String> {
     if peer_status(&c, "b")?.is_some() {
         return Err("set-up: c reached b, so it did not join through a only".into());
     }
+    // a learns c's address from the roster at its next reconcile; pausing c before then fails.
+    listed(&a, "c")?;
     run.post(&c, "/api/pause-all")?;
     run.post(&a, "/api/pause/c")?;
     let b_then = run.keys(&b)?;
