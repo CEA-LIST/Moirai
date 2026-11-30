@@ -278,6 +278,19 @@ impl ReplicaFactory for Factory {
     }
 }
 
+/// The fold's writers (admins and members) in the fold's order: the replicas a
+/// model log's matrix clock tracks, so the stable frontier waits on each of them.
+pub fn fold_writers(plane: &SharedPlane) -> Vec<ReplicaId> {
+    plane
+        .read()
+        .view()
+        .members()
+        .iter()
+        .filter(|(_, membership)| matches!(membership.role(), Role::Admin | Role::Member))
+        .map(|(principal, _)| ReplicaId::from(principal.display_id()))
+        .collect()
+}
+
 /// Empty logs, as model_node hosts one before its `Install` arrives, with
 /// one member table for every log a replica id hosts (NW.31x).
 pub fn factory() -> Factory {
@@ -1037,15 +1050,7 @@ impl Gated for InterpReplica {
     /// the joiner adopts a snapshot (the Tcsb's resolvers cope with either order).
     fn refold(&mut self, others_hold: bool) {
         let Some(gate) = &self.gate else { return };
-        let writers: Vec<ReplicaId> = gate
-            .plane
-            .read()
-            .view()
-            .members()
-            .iter()
-            .filter(|(_, membership)| matches!(membership.role(), Role::Admin | Role::Member))
-            .map(|(principal, _)| ReplicaId::from(principal.display_id()))
-            .collect();
+        let writers = fold_writers(&gate.plane);
         let fresh = !others_hold && self.progress() == Progress::default();
         let table = self.replica.tcsb().shared_interner().clone();
         if fresh {

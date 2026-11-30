@@ -276,7 +276,7 @@ use moirai_netstack_http::{
     Answer, HttpApi, Routes, Takeover, batch_answer, error, json_answer, not_found, op_answer,
     state_answer,
 };
-use moirai_netstack_interp::{Factory, InterpReplica, Model, factory};
+use moirai_netstack_interp::{Factory, InterpReplica, Model, factory, fold_writers};
 use moirai_netstack_node::{BatchOutcome, BatchResult, OpResult};
 use moirai_netstack_start::dashboard::{DashboardConfig, DashboardSink, SnapshotRecord, now_ms};
 use moirai_netstack_transport::HashMap;
@@ -284,7 +284,7 @@ use moirai_netstack_transport::any_transport::AnyTransport;
 use moirai_netstack_transport::discovery::{Discovery, DiscoveryConfig};
 use moirai_netstack_transport::transport::{CrdtTransport, PeerStatus, TransportError};
 use moirai_netstack_transport::transport_config::{TransportConfig, TransportKind};
-use moirai_protocol::replica::{ReplicaId, with_network_id_validation};
+use moirai_protocol::replica::with_network_id_validation;
 use moirai_semantics::{from_descriptor, metamodel_digest};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -768,14 +768,7 @@ impl Plane {
     /// matrix-clock row lags this node's delivered version for some origin (a
     /// row never heard from is all zero): whom the stable frontier waits for.
     fn pinning(node: &Node, gov: &LogId, plane: &SharedPlane) -> Value {
-        let writers: Vec<String> = plane
-            .read()
-            .view()
-            .members()
-            .iter()
-            .filter(|(_, membership)| matches!(membership.role(), Role::Admin | Role::Member))
-            .map(|(principal, _)| principal.display_id())
-            .collect();
+        let writers = fold_writers(plane);
         let logs: serde_json::Map<String, Value> = node
             .hosted_logs()
             .filter(|log_id| *log_id != gov)
@@ -783,17 +776,18 @@ impl Plane {
                 let hosted = replica(node, log_id)?;
                 let clock = hosted.model().tcsb().matrix_clock();
                 let own = clock.origin_version();
-                let lagging: Vec<&String> = writers
+                let lagging: Vec<&str> = writers
                     .iter()
-                    .filter(|writer| writer.as_str() != own.origin_id().0)
+                    .filter(|writer| *writer != own.origin_id())
                     .filter(|writer| {
                         let row = own
                             .resolver()
-                            .get(&ReplicaId::from(writer.as_str()))
+                            .get(writer)
                             .and_then(|idx| clock.version_by_idx(idx));
                         own.iter()
                             .any(|(idx, seq)| row.map_or(0, |row| row.seq_by_idx(idx)) < seq)
                     })
+                    .map(|writer| writer.0.as_str())
                     .collect();
                 Some((log_id.as_str().to_string(), json!(lagging)))
             })
