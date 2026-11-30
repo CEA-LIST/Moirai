@@ -284,7 +284,7 @@ use moirai_netstack_transport::any_transport::AnyTransport;
 use moirai_netstack_transport::discovery::{Discovery, DiscoveryConfig};
 use moirai_netstack_transport::transport::{CrdtTransport, PeerStatus, TransportError};
 use moirai_netstack_transport::transport_config::{TransportConfig, TransportKind};
-use moirai_protocol::replica::with_network_id_validation;
+use moirai_protocol::replica::{ReplicaId, with_network_id_validation};
 use moirai_semantics::{from_descriptor, metamodel_digest};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -757,10 +757,48 @@ impl Plane {
             Some(log) => {
                 let mut view = log.describe();
                 view["mode"] = json!(MODE);
+                view["pinning"] = Self::pinning(node, gov, log.plane());
                 json_answer(200, &view)
             }
             None => not_found(),
         }
+    }
+
+    /// Per hosted model log, the writers of the fold besides this node whose
+    /// matrix-clock row lags this node's delivered version for some origin (a
+    /// row never heard from is all zero): whom the stable frontier waits for.
+    fn pinning(node: &Node, gov: &LogId, plane: &SharedPlane) -> Value {
+        let writers: Vec<String> = plane
+            .read()
+            .view()
+            .members()
+            .iter()
+            .filter(|(_, membership)| matches!(membership.role(), Role::Admin | Role::Member))
+            .map(|(principal, _)| principal.display_id())
+            .collect();
+        let logs: serde_json::Map<String, Value> = node
+            .hosted_logs()
+            .filter(|log_id| *log_id != gov)
+            .filter_map(|log_id| {
+                let hosted = replica(node, log_id)?;
+                let clock = hosted.model().tcsb().matrix_clock();
+                let own = clock.origin_version();
+                let lagging: Vec<&String> = writers
+                    .iter()
+                    .filter(|writer| writer.as_str() != own.origin_id().0)
+                    .filter(|writer| {
+                        let row = own
+                            .resolver()
+                            .get(&ReplicaId::from(writer.as_str()))
+                            .and_then(|idx| clock.version_by_idx(idx));
+                        own.iter()
+                            .any(|(idx, seq)| row.map_or(0, |row| row.seq_by_idx(idx)) < seq)
+                    })
+                    .collect();
+                Some((log_id.as_str().to_string(), json!(lagging)))
+            })
+            .collect();
+        Value::Object(logs)
     }
 
     /// `POST /api/governance/admit` or `/revoke`: this replica's op on its heads.
