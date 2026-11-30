@@ -18,6 +18,8 @@
 #  6 gv04 (full run only): GV04_SPEC=188e5b8 bash tests/gv04/gate.sh --subset ends SUBSET PASS, or
 #    exits 1 with PASS oracle_unchanged, admission, nodes and gv02_nodes and its only FAIL change_set.
 #  7 g0 (full run only): GV00_SPEC=4146aec bash tests/gv00/gate.sh, exit 0 with GATE PASS.
+# A node's governance is read only once the PEERS_FILE it waits for exists (6bca68c's fix to the
+# watcher in tests/gv07/session.py; before it, the HTTP port is reserved and never answers).
 # Writes $OUT/facts.json. --subset runs 0 to 5 and ends "SUBSET PASS", exit 3, when they pass (the
 # executor's proof). The full run exits 0 only when 0 to 7 pass. Exit 1 when a check fails (or, in
 # the full run, is not run), 2 on a set-up error. Takes cargo.lock and nodes.lock itself, and runs
