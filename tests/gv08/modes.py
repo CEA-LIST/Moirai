@@ -18,6 +18,10 @@ within GV.06's END seconds) with a line holding every listed word (GV.06's refus
   signed_no_seed           signed, its genesis, MOIRAI_GOV_SEED unset: MOIRAI_GOV_SEED
   signed_empty_seed        the same with MOIRAI_GOV_SEED empty: MOIRAI_GOV_SEED
   signed_wrong_id          signed, seed a, REPLICA_ID a (not its key id): REPLICA_ID
+  lite_genesis_on_signed_no_seed
+                           GV.02's signed_without_gov_crypto configuration (signed, the lite
+                           genesis, REPLICA_ID a, MOIRAI_GOV_SEED unset), retired there by the
+                           round 2 ruling: MOIRAI_GOVERNANCE_GENESIS, signed
 
 Prints "GV08 modes <case> PASS" or "... FAIL: <why>", then "GV08 MODES OK|FAIL"; exit 0 when all
 pass, 1 when one fails, 2 on a set-up error. Run it in a network namespace with only loopback.
@@ -105,6 +109,7 @@ def main():
         "signed_no_seed": lambda f: gv06.refused(n, f, "node", env("signed", g("signed")[0], g("signed")[1], None), ["MOIRAI_GOV_SEED"]),
         "signed_empty_seed": lambda f: gv06.refused(n, f, "node", env("signed", g("signed")[0], g("signed")[1], ""), ["MOIRAI_GOV_SEED"]),
         "signed_wrong_id": lambda f: gv06.refused(n, f, "node", env("signed", g("signed")[0], "a"), ["REPLICA_ID"]),
+        "lite_genesis_on_signed_no_seed": lambda f: gv06.refused(n, f, "node", env("signed", g("lite")[0], "a", None), ["MOIRAI_GOVERNANCE_GENESIS", "signed"]),
     }
     failed = False
     for name, case in cases.items():

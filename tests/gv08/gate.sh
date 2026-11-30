@@ -16,13 +16,16 @@
 #  3 signed: GV.06's gv06_signed on the default build (--features network only), its 16 names ok
 #    and its malformed-signature stderr line; GV.06's signed_nodes.py (both schedules) on the default
 #    model_node with the default gov_bootstrap under --mode signed.
-#  4 modes: tests/gv08/modes.py, eleven cases, in a network namespace with only loopback.
+#  4 modes: tests/gv08/modes.py, twelve cases, in a network namespace with only loopback.
 #  5 fail_closed: tests/gv08/fail_closed.py, five cases, in a network namespace with only loopback.
 #  6 governance_lib: cargo test -p moirai-governance --no-default-features: every name of
 #    tests/gv01/base-eab1c73-lite-names.txt ok as GV.01's lite_suite reads it, nothing FAILED, and
 #    that tree has no ed25519-dalek, curve25519-dalek or getrandom (the lite library stays).
 #  7 lite: GV04_SPEC=188e5b8 bash tests/gv04/gate.sh --subset on this target ends SUBSET PASS, or
 #    exits 1 with PASS oracle_unchanged, admission, nodes, gv02_nodes and its only FAIL change_set;
+#    gv02_nodes also counts when GV.02's gv02.log has 10 PASS verdicts and its one FAIL is config
+#    signed_without_gov_crypto (retired, orchestrator ruling of GV.08 round 2: no build lacks gov-crypto;
+#    modes' lite_genesis_on_signed_no_seed covers that configuration);
 #    its model_node and gov_bootstrap are this gate's (sha256).
 #  8 gv07 (full run only): GV07_SPEC=44e963c bash tests/gv07/gate.sh --subset on this target, the
 #    same reading (PASS oracle_unchanged, second_genesis, nodes, readout, editor_lite; only FAIL
@@ -59,7 +62,7 @@ NAMES=(gv06_signed_a_held_op_is_delivered_by_the_governance_arrival_alone gv06_s
   gv06_an_unauthorized_g_op_is_refused_once_and_the_frame_goes_on gv06_a_non_admin_local_g_submit_is_refused_at_intake)
 MALFORMED=gv06_a_malformed_signature_in_a_batch_refuses_that_event_alone
 MODES=(off_starts off_genesis unknown_mode lite_starts lite_with_seed signed_starts signed_genesis_on_lite lite_genesis_on_signed
-  signed_no_seed signed_empty_seed signed_wrong_id)
+  signed_no_seed signed_empty_seed signed_wrong_id lite_genesis_on_signed_no_seed)
 CASES=(signed_emits_signed signed_refuses_unsigned_model signed_refuses_unsigned_g lite_emits_unsigned lite_refuses_signed_g)
 SCHEDULES=(online_then_paused revoke_silent)
 COST=gv05_lite_receive_cost_within_the_registered_bound
@@ -168,13 +171,18 @@ if [ -z "$why" ]; then echo "PASS governance_lib ($(wc -l < tests/gv01/base-eab1
 else bad governance_lib "$why"; fi
 
 # 7, 8: another gate on this target, change_set its only allowed FAIL, our binaries
+retired() { # GV.02's signed_without_gov_crypto its gv02.log's only FAIL, the other 10 verdicts PASS
+  [ "$(grep -cE '^GV02 .* PASS$' "$1/gv02.log")" = 10 ] && [ "$(grep -cE '^GV02 [a-z]+ [a-z_]+ FAIL' "$1/gv02.log")" = 1 ] \
+    && grep -q '^GV02 config signed_without_gov_crypto FAIL: ' "$1/gv02.log"; }
 other() { # $1 name, $2 log, $3 its out folder, $4 its exit, $5.. checks that must PASS
   local name=$1 log=$2 o=$3 code=$4; shift 4
-  local others held=1 c
+  local others held=1 c ret=""
+  [ "$name" = lite ] && retired "$o" && ret=1
   others=$(grep -E '^(FAIL|SETUP|NOT RUN)' "$log" | grep -vE '^FAIL change_set: |^NOT RUN (g0|gv04, g0): subset')
-  for c in "$@"; do grep -q "^PASS $c " "$log" || held=0; done
+  [ -n "$ret" ] && others=$(grep -v '^FAIL gv02_nodes: ' <<<"$others")
+  for c in "$@"; do grep -q "^PASS $c " "$log" || { [ -n "$ret" ] && [ "$c" = gv02_nodes ]; } || held=0; done
   if { { [ "$code" = 3 ] && grep -qx 'SUBSET PASS' "$log"; } || { [ "$code" = 1 ] && [ $held = 1 ] && [ -z "$others" ]; }; } && same "$o/binaries.sha256"; then
-    echo "PASS $name ($(grep -E '^PASS' "$log" | cut -d' ' -f2 | tr '\n' ' ')same model_node)"
+    echo "PASS $name ($(grep -E '^PASS' "$log" | cut -d' ' -f2 | tr '\n' ' ')${ret:+gv02_nodes with signed_without_gov_crypto retired; }same model_node)"
   else bad "$name" "exit $code; same binaries: $(same "$o/binaries.sha256" && echo yes || echo no); $(grep -E '^(FAIL|SETUP|NOT RUN)' "$log" | grep -v '^FAIL change_set' | head -n 4 | cut -c1-300 | tr '\n' ' ')"; fi; }
 GV04_SPEC=188e5b8 GV04_OUT="$OUT/gv04" bash tests/gv04/gate.sh --subset > "$OUT/gv04.log" 2>&1; code=$?
 other lite "$OUT/gv04.log" "$OUT/gv04" $code oracle_unchanged admission nodes gv02_nodes
