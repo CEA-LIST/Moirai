@@ -47,15 +47,15 @@
 //! writer and fail at every receiver. No operation type in this workspace does,
 //! and this paragraph is where a log type that starts to would be caught.
 
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use crate::seam::signature::AUTHOR_LEN;
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use ed25519_dalek::SIGNATURE_LENGTH;
 use moirai_protocol::clock::version_vector::Version;
 use serde::Serialize;
 
 use crate::encoding::{CanonicalWriter, MODEL_DOMAIN, digest};
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use crate::key::{PublicKey, ReplicaKeypair, Signature};
 use crate::seam::{
     hash::Hash,
@@ -74,13 +74,13 @@ use crate::seam::{
 /// which is the only asymmetry that makes sense: checking a signature needs no
 /// secret, so a replica without a key of its own still holds every peer to the
 /// same standard.
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 #[derive(Clone, Debug)]
 pub struct ModelSigner {
     keypair: Option<ReplicaKeypair>,
 }
 
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 impl ModelSigner {
     /// The signer a replica that has an identity runs with.
     pub const fn new(keypair: ReplicaKeypair) -> Self {
@@ -103,11 +103,11 @@ impl ModelSigner {
 
     /// The identity this signer signs as, if it has one.
     pub fn public(&self) -> Option<PublicKey> {
-        self.keypair.as_ref().map(ReplicaKeypair::public)
+        self.keypair.as_ref().map(ReplicaKeypair::key)
     }
 }
 
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 impl<O> EventAuthenticator<O> for ModelSigner
 where
     O: Serialize,
@@ -120,7 +120,7 @@ where
         // is louder than a signature that silently covers nothing.
         let preimage = model_preimage(event)?;
         Some(EventSignature::from_parts(
-            *keypair.public().as_bytes(),
+            *keypair.key().as_bytes(),
             keypair.sign(&preimage).to_bytes(),
         ))
     }
@@ -313,7 +313,7 @@ where
 /// The setup the batch pays for — a transcript over every claim and one
 /// multiscalar multiplication — is per batch, so the crossover is where two
 /// signatures share it.
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 pub const BATCH_FLOOR: usize = 2;
 
 /// What the cheap checks leave to decide about one claim.
@@ -322,7 +322,7 @@ pub const BATCH_FLOOR: usize = 2;
 /// the batch path apply the same refusals in the same order rather than two
 /// copies of them, which is how a batch path ends up more permissive than the
 /// path it replaces.
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 #[expect(
     clippy::large_enum_variant,
     reason = "the large half is a decompressed public key, and it is large \
@@ -349,7 +349,7 @@ enum Claim {
 /// an absent claim, then an author that is not a point, then an author that does
 /// not spell the origin id — a string comparison against a curve operation — and
 /// only then the bytes.
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 fn claim<O>(event: &Envelope<O>, preimage: Option<&[u8]>) -> Claim {
     let Some(signature) = event.signature() else {
         // No claim was made. Not an accusation — see `Authorship::Unproven`.
@@ -373,7 +373,7 @@ fn claim<O>(event: &Envelope<O>, preimage: Option<&[u8]>) -> Claim {
 }
 
 /// One claim, decided on its own.
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 fn settle<O>(event: &Envelope<O>, preimage: Option<&[u8]>) -> Authorship {
     match claim(event, preimage) {
         Claim::Settled(authorship) => authorship,
@@ -392,7 +392,7 @@ fn settle<O>(event: &Envelope<O>, preimage: Option<&[u8]>) -> Authorship {
 /// A string comparison against the author's display form rather than a parse of
 /// the origin id, because parsing ends in a curve decompression — measured at
 /// 4.06 µs — and this answers the same question by formatting thirty-two bytes.
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 fn spells<O>(author: &PublicKey, event: &Envelope<O>) -> bool {
     event
         .id()
@@ -407,7 +407,7 @@ fn spells<O>(author: &PublicKey, event: &Envelope<O>) -> bool {
 
 /// The public key behind a signature envelope, or `None` if those bytes are not
 /// one.
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 fn author_of(signature: &EventSignature) -> Option<PublicKey> {
     let bytes: &[u8; AUTHOR_LEN] = signature.author();
     PublicKey::from_bytes(bytes, "model operation signature").ok()
@@ -484,7 +484,7 @@ fn canonical(predecessors: &[Hash]) -> Vec<Hash> {
 
 /// A signature is sixty-four bytes here and sixty-four bytes in the protocol
 /// crate's envelope; asserting it means the two cannot drift apart silently.
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 const _: () = assert!(SIGNATURE_LENGTH == crate::seam::signature::EVENT_SIGNATURE_LEN);
 
 #[cfg(test)]

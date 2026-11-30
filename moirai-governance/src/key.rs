@@ -488,7 +488,21 @@ impl ReplicaKeypair {
     }
 
     /// This replica's identity.
+    #[cfg(feature = "gov-crypto")]
     pub fn public(&self) -> PublicKey {
+        self.key()
+    }
+
+    /// This replica's identity: the principal its key's display id names (the
+    /// lite principal type, which the runtime-signed build shares with lite).
+    #[cfg(not(feature = "gov-crypto"))]
+    pub fn public(&self) -> crate::Principal {
+        crate::Principal::new(self.key().display_id())
+            .unwrap_or_else(|| unreachable!("a key's display id is non-empty"))
+    }
+
+    /// The public half of this keypair.
+    pub fn key(&self) -> PublicKey {
         PublicKey(self.signing.verifying_key())
     }
 
@@ -501,7 +515,7 @@ impl ReplicaKeypair {
 
 impl Debug for ReplicaKeypair {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(f, "ReplicaKeypair({}…)", self.public().short())
+        write!(f, "ReplicaKeypair({}…)", self.key().short())
     }
 }
 

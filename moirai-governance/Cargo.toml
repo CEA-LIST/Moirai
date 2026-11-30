@@ -71,8 +71,17 @@ base64 = "0.22"
 # of the curve crates, as `cargo tree` checks in one line. `gov-crypto` is full
 # D2: Ed25519 identity, per-operation governance signing, batch-verified model
 # signing, the equivocation void rule and the signed membership head.
-default = []
-gov-crypto = ["dep:ed25519-dalek", "dep:curve25519-dalek", "dep:getrandom"]
+#
+# `signing`, the default since GV.08 (Cam 2026-11-30, one binary): the lite
+# definitions above plus Ed25519 signing chosen at run time, per session: a
+# session whose genesis is signed takes only signed operations, a lite one only
+# unsigned ones. `--no-default-features` is still GV.01's lite library. The
+# crate's own unit tests stay the lite build (the signed path is compiled only
+# outside `cfg(test)`, where `key_lite` stands in for `key`); `gov-crypto`
+# remains the signed-only build its inline signed tests run under.
+default = ["signing"]
+signing = ["dep:ed25519-dalek", "dep:curve25519-dalek", "dep:getrandom"]
+gov-crypto = ["signing"]
 
 # The bootstrap tool mints in the mode it is built in: unsigned lite operations
 # by default, signed ones under `gov-crypto`, one command either way, because

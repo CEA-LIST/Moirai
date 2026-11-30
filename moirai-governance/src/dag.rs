@@ -98,6 +98,14 @@ impl GovDag {
         &self.session_id
     }
 
+    /// Whether this is a signed session: its genesis is signed (runtime-signed build).
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    pub fn is_signed(&self) -> bool {
+        self.ops
+            .get(self.session_id.as_hash())
+            .is_some_and(SignedGovOp::is_signed)
+    }
+
     /// Append an operation.
     ///
     /// Three refusals, and each is a different kind of wrong. A second genesis
@@ -114,6 +122,10 @@ impl GovDag {
         let hash = *op.hash();
         if self.ops.contains_key(&hash) {
             return Ok(hash);
+        }
+        #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+        if op.is_signed() != self.is_signed() {
+            return Err(GovernanceError::MixedModes { hash });
         }
         if op.op().is_genesis() {
             return Err(GovernanceError::MisplacedGenesis(
@@ -417,7 +429,7 @@ impl Ancestry {
     ///
     /// Crypto only in fact as well as in gate: its one caller is the
     /// equivocation detector's chain sort, which the lite build strips.
-    #[cfg(feature = "gov-crypto")]
+    #[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
     pub(crate) fn position(&self, hash: &Hash) -> Option<usize> {
         self.position.get(hash).copied()
     }

@@ -2,9 +2,9 @@
 
 use crate::seam::hash::Hash;
 
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use crate::error::GovernanceError;
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use crate::key::{ReplicaKeypair, SIGNATURE_LEN, Signature};
 use crate::{
     encoding::{Canonical, CanonicalWriter, digest},
@@ -267,6 +267,9 @@ pub struct SignedGovOp {
     author: Principal,
     #[cfg(feature = "gov-crypto")]
     signature: Signature,
+    /// The runtime-signed build: `Some` in a signed session, `None` in a lite one.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    signature: Option<Signature>,
     hash: Hash,
 }
 
@@ -375,14 +378,20 @@ impl SignedGovOp {
     /// Rebuilds the preimage, so it allocates. Called once per governance apply
     /// — the rare path — and never per model operation.
     pub fn wire_len(&self) -> usize {
-        let preimage = preimage(&self.op, &self.predecessors, &self.author).len();
         #[cfg(feature = "gov-crypto")]
         {
-            preimage + SIGNATURE_LEN
+            preimage(&self.op, &self.predecessors, &self.author).len() + SIGNATURE_LEN
         }
-        #[cfg(not(feature = "gov-crypto"))]
+        #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
         {
-            preimage
+            match self.signature {
+                Some(_) => self.signed_preimage().len() + SIGNATURE_LEN,
+                None => preimage(&self.op, &self.predecessors, &self.author).len(),
+            }
+        }
+        #[cfg(not(any(feature = "gov-crypto", all(feature = "signing", not(test)))))]
+        {
+            preimage(&self.op, &self.predecessors, &self.author).len()
         }
     }
 
@@ -407,8 +416,78 @@ impl SignedGovOp {
             op,
             predecessors,
             author,
+            #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+            signature: None,
             hash,
         }
+    }
+}
+
+/// The runtime-signed build (GV.08): one type for both modes, the mode carried by
+/// the value. A signed operation's preimage is under the signed domain, so it never
+/// shares a hash with an unsigned one; a session takes only operations of its
+/// genesis's mode (`GovDag::insert`, `GovPlane::merge`).
+#[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+impl SignedGovOp {
+    /// Author and sign an operation, as the signed build's `sign`.
+    pub fn sign(op: GovOp, predecessors: Vec<Hash>, keypair: &ReplicaKeypair) -> Self {
+        let predecessors = canonical_predecessors(predecessors);
+        let author = keypair.public();
+        let preimage = preimage_in(CanonicalWriter::signed(), &op, &predecessors, &author);
+        Self {
+            op,
+            predecessors,
+            author,
+            signature: Some(keypair.sign(&preimage)),
+            hash: digest(&preimage),
+        }
+    }
+
+    /// Rebuild a signed operation from the wire, checking the signature under the
+    /// key its author's display id names before the value exists.
+    pub fn from_parts(
+        op: GovOp,
+        predecessors: Vec<Hash>,
+        author: Principal,
+        signature: Signature,
+    ) -> Result<Self, GovernanceError> {
+        let predecessors = canonical_predecessors(predecessors);
+        let preimage = preimage_in(CanonicalWriter::signed(), &op, &predecessors, &author);
+        let hash = digest(&preimage);
+        let key = crate::PublicKey::from_display_id(&author.display_id()).ok_or(
+            GovernanceError::MalformedPublicKey {
+                context: "a signed governance operation's author",
+            },
+        )?;
+        if !key.verify(&preimage, &signature) {
+            return Err(GovernanceError::InvalidSignature { hash });
+        }
+        Ok(Self {
+            op,
+            predecessors,
+            author,
+            signature: Some(signature),
+            hash,
+        })
+    }
+
+    /// The signature over the signed preimage, `None` for a lite operation.
+    pub const fn signature(&self) -> Option<&Signature> {
+        self.signature.as_ref()
+    }
+
+    /// Whether this operation is signed, which is its session's mode.
+    pub const fn is_signed(&self) -> bool {
+        self.signature.is_some()
+    }
+
+    fn signed_preimage(&self) -> Vec<u8> {
+        preimage_in(
+            CanonicalWriter::signed(),
+            &self.op,
+            &self.predecessors,
+            &self.author,
+        )
     }
 }
 
@@ -438,7 +517,16 @@ fn canonical_predecessors(mut predecessors: Vec<Hash>) -> Vec<Hash> {
 /// Field order is fixed here and nowhere else, which is what makes the encoding
 /// checkable in one reading.
 fn preimage(op: &GovOp, predecessors: &[Hash], author: &Principal) -> Vec<u8> {
-    let mut out = CanonicalWriter::new();
+    preimage_in(CanonicalWriter::new(), op, predecessors, author)
+}
+
+/// [`preimage`] under the domain `out` was started with.
+fn preimage_in(
+    mut out: CanonicalWriter,
+    op: &GovOp,
+    predecessors: &[Hash],
+    author: &Principal,
+) -> Vec<u8> {
     author.write_canonical(&mut out);
     out.hashes(predecessors);
     op.write_canonical(&mut out);

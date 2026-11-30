@@ -106,7 +106,7 @@ mod encoding;
 /// but because running the void rule on unsigned evidence is unsound: any
 /// peer could forge a "fork" and void an honest member's quorum contributions,
 /// which makes the machinery a weapon rather than a guarantee.
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 mod equivocation;
 pub mod error;
 /// The tentative fence: the operational tie predicate that decides a revoked
@@ -119,7 +119,7 @@ mod fold;
 #[cfg(feature = "gov-crypto")]
 pub mod head;
 pub mod host;
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 pub mod key;
 /// Test-only stand-ins for the stripped identity layer, so the retained suite
 /// runs under the lite build with its text untouched. See the module doc.
@@ -150,10 +150,10 @@ pub use fence::{FenceEntry, FenceLedger, MAX_TIES, Tie};
 #[cfg(feature = "gov-crypto")]
 pub use head::MembershipHead;
 pub use host::{GovSubscriber, PlaneHost};
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 pub use key::{PublicKey, ReplicaKeypair, Signature};
 pub use merge::Merged;
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 pub use model::ModelSigner;
 pub use model::Namer;
 pub use op::{GovOp, SignedGovOp};

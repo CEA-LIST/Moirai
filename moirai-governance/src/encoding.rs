@@ -43,6 +43,11 @@ pub(crate) const DOMAIN: &[u8] = b"moirai/governance/v1\0";
 #[cfg(not(feature = "gov-crypto"))]
 pub(crate) const DOMAIN: &[u8] = b"moirai/governance-lite/v1\0";
 
+/// Domain separator and version of a signed preimage in the runtime-signed
+/// build: the signed build's, so a signed operation never hashes like a lite one.
+#[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+const SIGNED_DOMAIN: &[u8] = b"moirai/governance/v1\0";
+
 /// Domain separator for model-operation preimages.
 ///
 /// The other half of the insurance the paragraph above promised, now that model
@@ -78,6 +83,15 @@ impl CanonicalWriter {
     /// version, always first and always in this order.
     pub(crate) fn new() -> Self {
         Self::for_domain(DOMAIN)
+    }
+
+    /// Start a signed governance preimage (runtime-signed build).
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    pub(crate) fn signed() -> Self {
+        let mut writer = Self::default();
+        writer.raw(SIGNED_DOMAIN);
+        writer.u8(1); // the signed build's ENCODING_VERSION
+        writer
     }
 
     /// Start a preimage under an explicit domain separator.

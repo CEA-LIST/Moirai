@@ -6,7 +6,7 @@ use crate::seam::hash::Hash;
 
 use crate::{
     dag::{Ancestry, GovDag},
-    key::PublicKey,
+    principal::Principal,
 };
 
 /// Whether one author's operations are totally ordered by causality — that is,
@@ -98,11 +98,14 @@ pub(crate) fn detect(
     dag: &GovDag,
     cut: &BTreeSet<Hash>,
     ancestry: &Ancestry,
-) -> (BTreeSet<PublicKey>, BTreeSet<Hash>) {
-    let mut by_author: BTreeMap<PublicKey, Vec<Hash>> = BTreeMap::new();
+) -> (BTreeSet<Principal>, BTreeSet<Hash>) {
+    let mut by_author: BTreeMap<Principal, Vec<Hash>> = BTreeMap::new();
     for hash in cut {
         if let Some(op) = dag.get(hash) {
-            by_author.entry(*op.author()).or_default().push(*hash);
+            by_author
+                .entry(op.author().to_owned())
+                .or_default()
+                .push(*hash);
         }
     }
 
@@ -128,7 +131,7 @@ pub(crate) fn detect(
             .copied()
             .collect();
         if !forked.is_empty() {
-            equivocators.insert(*author);
+            equivocators.insert(author.to_owned());
             voids.extend(forked);
         }
     }

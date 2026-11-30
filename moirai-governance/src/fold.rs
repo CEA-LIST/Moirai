@@ -68,7 +68,7 @@ use std::{
 
 use crate::seam::hash::Hash;
 
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use crate::equivocation::detect;
 use crate::{
     dag::{Ancestry, GovDag},
@@ -414,7 +414,14 @@ impl GovDag {
         // design's stated second limit.
         #[cfg(feature = "gov-crypto")]
         let (equivocators, voids) = detect(self, cut, &ancestry);
-        #[cfg(not(feature = "gov-crypto"))]
+        // The runtime-signed build runs the void rule in a signed session only.
+        #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+        let (equivocators, voids) = if self.is_signed() {
+            detect(self, cut, &ancestry)
+        } else {
+            (BTreeSet::<Principal>::new(), BTreeSet::<Hash>::new())
+        };
+        #[cfg(not(any(feature = "gov-crypto", all(feature = "signing", not(test)))))]
         let (equivocators, voids) = (BTreeSet::<Principal>::new(), BTreeSet::<Hash>::new());
 
         let (claims, invitations) = self.gather(cut, &voids, memo)?;

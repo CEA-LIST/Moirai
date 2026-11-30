@@ -331,6 +331,12 @@ impl GovPlane {
                 // make the buffer a function of the gossip topology.
                 continue;
             }
+            #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+            if op.is_signed() != self.dag.is_signed() {
+                // Of the other mode: it never becomes placeable either.
+                refused.push(*op.hash());
+                continue;
+            }
             if op.op().is_genesis() || op.predecessors().is_empty() {
                 // A second root, in one of its two spellings. Neither becomes
                 // valid with time, so parking it would be a leak that reads as
@@ -622,8 +628,13 @@ impl GovPlane {
             // word. The exemption reaches the folded admitted set and nothing
             // wider (`lm5`); the bootstrap-and-not-withdrawn clause carries
             // over unchanged.
-            #[cfg(not(feature = "gov-crypto"))]
+            #[cfg(not(any(feature = "gov-crypto", all(feature = "signing", not(test)))))]
             Authorship::Unproven => admitted || (request.is_bootstrap() && !withdrawn),
+            // The runtime-signed build: the lite widening in a lite session only.
+            #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+            Authorship::Unproven => {
+                (admitted && !self.dag.is_signed()) || (request.is_bootstrap() && !withdrawn)
+            }
         };
         if allowed {
             return Verdict::Admit;

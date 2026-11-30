@@ -34,7 +34,7 @@ pub enum GovernanceError {
 
     /// The signature over an operation's canonical bytes does not verify
     /// against the author's public key.
-    #[cfg(feature = "gov-crypto")]
+    #[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
     #[error("operation {hash} does not verify under the key it names as its author")]
     InvalidSignature {
         /// The operation, by its content hash.
@@ -42,7 +42,7 @@ pub enum GovernanceError {
     },
 
     /// A public key is not a point on the curve.
-    #[cfg(feature = "gov-crypto")]
+    #[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
     #[error("{context}: not a valid Ed25519 public key")]
     MalformedPublicKey {
         /// Where the bytes came from, so the message names something a reader
@@ -93,13 +93,24 @@ pub enum GovernanceError {
         hash: Hash,
     },
 
+    /// An operation whose mode is not its session's (runtime-signed build): a
+    /// signed session takes only signed operations, a lite one only unsigned ones.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    #[error(
+        "operation {hash} is not of its session's mode: a signed session takes only signed operations, a lite one only unsigned"
+    )]
+    MixedModes {
+        /// The operation, by its content hash.
+        hash: Hash,
+    },
+
     /// The operating system refused to produce entropy for a fresh keypair.
     ///
     /// Fatal by construction: a replica with no key has no identity, and D2's
     /// identity *is* the key. There is no degraded mode to fall back to, which
     /// is why this is returned rather than papered over with a clock-derived
     /// seed.
-    #[cfg(feature = "gov-crypto")]
+    #[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
     #[error("could not obtain operating-system entropy for a signing key: {source}")]
     Entropy {
         /// The underlying failure.

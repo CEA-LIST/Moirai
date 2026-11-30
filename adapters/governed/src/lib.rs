@@ -12,7 +12,6 @@ use moirai_governance::seam::hash::Hash;
 use moirai_governance::{
     GenesisCertificate, GovOp, Principal, SessionId, SharedPlane, SignedGovOp,
 };
-#[cfg(feature = "gov-crypto")]
 use moirai_governance::{ModelSigner, ReplicaKeypair};
 use moirai_netstack::{LogId, Opaque, Progress, ReplicaFactory, ReplicaPort};
 use serde::Deserialize;
@@ -96,7 +95,6 @@ pub trait Gated: ReplicaPort {
     fn refold(&mut self, others_hold: bool);
     /// Signs this log's writes and verifies its remote ops with `signer` (signed mode).
     /// Required, not defaulted: a model log that cannot sign must not build into a signed node.
-    #[cfg(feature = "gov-crypto")]
     fn sign_as(&mut self, signer: ModelSigner);
 }
 
@@ -114,7 +112,6 @@ pub struct GovLog {
     /// Governance ops refused at receive since start.
     refused: u64,
     /// Boxed: a signing key would make every hosted log as large as G.
-    #[cfg(feature = "gov-crypto")]
     keypair: Option<Box<ReplicaKeypair>>,
 }
 
@@ -263,16 +260,16 @@ impl ReplicaPort for GovLog {
         let op: GovOp =
             serde_json::from_value(op).map_err(|e| format!("not a governance op: {e}"))?;
         let heads = self.plane.gref().heads().to_vec();
-        #[cfg(not(feature = "gov-crypto"))]
-        let signed = {
+        // The session's mode decides: a signed G never writes an unsigned op.
+        let signed = if self.plane.read().dag().is_signed() {
+            match &self.keypair {
+                Some(keypair) => SignedGovOp::sign(op, heads, keypair),
+                None => return Err("this replica holds no signing key".to_string()),
+            }
+        } else {
             let author = Principal::new(self.me.clone())
                 .ok_or_else(|| "an empty replica id is not a principal".to_string())?;
             SignedGovOp::from_parts_unsigned(op, heads, author)
-        };
-        #[cfg(feature = "gov-crypto")]
-        let signed = match &self.keypair {
-            Some(keypair) => SignedGovOp::sign(op, heads, keypair),
-            None => return Err("this replica holds no signing key".to_string()),
         };
         if !signed
             .op()
@@ -569,7 +566,6 @@ struct Governance {
     plane: SharedPlane,
     journal: SharedJournal,
     models: Models,
-    #[cfg(feature = "gov-crypto")]
     keypair: Option<ReplicaKeypair>,
 }
 
@@ -579,9 +575,9 @@ pub struct GovernedFactory<F> {
     inner: F,
     governance: Option<Governance>,
     holding: Holding,
-    /// The model logs' signer (signed mode): the node's key, or none to verify only.
-    #[cfg(feature = "gov-crypto")]
-    signer: ModelSigner,
+    /// The model logs' signer, in a signed session only: the node's key, or none
+    /// to verify only. `None` under lite and off.
+    signer: Option<ModelSigner>,
 }
 
 impl<F> GovernedFactory<F> {
@@ -591,9 +587,12 @@ impl<F> GovernedFactory<F> {
     }
 }
 
-/// `inner`'s logs, and G when `genesis` is given (governance on; on the
-/// gov-crypto build, with no key: G ops are not written, model ops verified only).
+/// `inner`'s logs, and G when `genesis` is given (governance on; for a signed
+/// genesis, with no key: G ops are not written, model ops verified only).
 pub fn governed<F>(inner: F, genesis: Option<GenesisCertificate>) -> GovernedFactory<F> {
+    let signed = genesis
+        .as_ref()
+        .is_some_and(|genesis| genesis.signed().is_signed());
     GovernedFactory {
         inner,
         governance: genesis.map(|genesis| Governance {
@@ -601,25 +600,23 @@ pub fn governed<F>(inner: F, genesis: Option<GenesisCertificate>) -> GovernedFac
             plane: SharedPlane::from_genesis(genesis),
             journal: SharedJournal::default(),
             models: Models::default(),
-            #[cfg(feature = "gov-crypto")]
             keypair: None,
         }),
         holding: Holding::default(),
-        #[cfg(feature = "gov-crypto")]
-        signer: ModelSigner::verifier(),
+        signer: signed.then(ModelSigner::verifier),
     }
 }
 
 /// `inner`'s logs and G under signed mode: G ops and model ops signed with
 /// `keypair`, whose display id is the replica id, and every remote one verified.
-#[cfg(feature = "gov-crypto")]
+/// `genesis` must be signed (model_node refuses any other).
 pub fn signed<F>(
     inner: F,
     genesis: GenesisCertificate,
     keypair: ReplicaKeypair,
 ) -> GovernedFactory<F> {
     let mut factory = governed(inner, Some(genesis));
-    factory.signer = ModelSigner::new(keypair.clone());
+    factory.signer = Some(ModelSigner::new(keypair.clone()));
     if let Some(governance) = &mut factory.governance {
         governance.keypair = Some(keypair);
     }
@@ -642,7 +639,6 @@ where
                 models: governance.models.clone(),
                 holding: self.holding.clone(),
                 refused: 0,
-                #[cfg(feature = "gov-crypto")]
                 keypair: governance.keypair.clone().map(Box::new),
             }),
             _ => {
@@ -650,8 +646,9 @@ where
                 if let Some(governance) = &self.governance {
                     let mut gated = replica.borrow_mut();
                     gated.govern(governance.plane.clone(), governance.journal.clone());
-                    #[cfg(feature = "gov-crypto")]
-                    gated.sign_as(self.signer.clone());
+                    if let Some(signer) = &self.signer {
+                        gated.sign_as(signer.clone());
+                    }
                     gated.refold(lock(&self.holding).iter().any(|held| held != log));
                     let model: Weak<RefCell<dyn Gated>> = Rc::downgrade(&replica) as _;
                     governance

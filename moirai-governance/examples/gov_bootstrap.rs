@@ -28,9 +28,15 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run -p moirai-governance --example gov_bootstrap -- \
+//! cargo run -p moirai-governance --example gov_bootstrap -- [--mode lite|signed] \
 //!     --label cea-crdt --founder founder --member node-a --member node-b
 //! ```
+//!
+//! `--mode` picks the session's mode at run time (GV.08): `lite`, the default,
+//! mints unsigned operations whose principals are the seed words themselves;
+//! `signed` mints operations signed by the founder's key, whose principals are
+//! the keys' display ids. A build without the `signing` feature mints lite only,
+//! the `gov-crypto` build signed only (and defaults to it).
 //!
 //! Which prints one JSON object:
 //!
@@ -59,19 +65,20 @@
 
 use std::process::ExitCode;
 
-#[cfg(not(feature = "gov-crypto"))]
-use moirai_governance::Principal;
-#[cfg(feature = "gov-crypto")]
-use moirai_governance::key::ReplicaKeypair;
+#[cfg(feature = "signing")]
+use moirai_governance::ReplicaKeypair;
 use moirai_governance::{
-    GovOp, SignedGovOp,
+    GovOp, Principal, SignedGovOp,
     policy::{Credential, Policy, Role},
+    seam::hash::Hash,
     session::GenesisCertificate,
 };
 use serde_json::{Value, json};
 
 /// What the command line asked for.
 struct Request {
+    /// `signed` when `--mode signed`, the session's mode.
+    signed: bool,
     label: String,
     founder: String,
     /// Admissions and withdrawals, in the order the flags named them.
@@ -112,8 +119,10 @@ fn main() -> ExitCode {
 }
 
 const USAGE: &str = "\
-usage: gov_bootstrap --founder <seed> [--label <name>] [--member <seed>]...
-                     [--admin <seed>]... [--observer <seed>]...
+usage: gov_bootstrap --founder <seed> [--mode lite|signed] [--label <name>]
+                     [--member <seed>]... [--admin <seed>]... [--observer <seed>]...
+
+  --mode      lite (unsigned, the default) or signed (Ed25519)
 
   --founder   the seed of the key that founds the cluster; an admin by
               construction, and the signer of every admission below
@@ -131,8 +140,8 @@ fn run() -> Result<String, String> {
     // arguments mint the same cluster — which is what makes an experiment
     // re-runnable and a level-3 test able to name the principal it asserts
     // about before the replica exists.
-    let founder = seeded(&request.founder)?;
-    let genesis = mint_genesis(&founder, &request.label);
+    let founder = Founder::new(request.signed, &request.founder)?;
+    let genesis = founder.genesis(&request.label);
 
     // Chained and not fanned out, and that is a correctness requirement rather
     // than a style: two operations by one author that are concurrent *with each
@@ -146,8 +155,8 @@ fn run() -> Result<String, String> {
     for decision in &request.decisions {
         let op = match decision {
             Decision::Approve(seed, role) => {
-                let principal = principal_of(seed)?;
-                members.push(row(seed, &display_id(&principal), ops.len()));
+                let principal = founder.principal_of(seed)?;
+                members.push(row(seed, &principal.display_id(), ops.len()));
                 GovOp::Approve {
                     principal,
                     role: *role,
@@ -155,12 +164,12 @@ fn run() -> Result<String, String> {
                 }
             }
             Decision::Revoke(seed) => {
-                let principal = principal_of(seed)?;
-                revocations.push(row(seed, &display_id(&principal), ops.len()));
+                let principal = founder.principal_of(seed)?;
+                revocations.push(row(seed, &principal.display_id(), ops.len()));
                 GovOp::Revoke { principal }
             }
         };
-        let signed = mint_op(op, heads.clone(), &founder);
+        let signed = founder.op(op, heads.clone());
         heads = vec![*signed.hash()];
         ops.push(signed);
     }
@@ -173,7 +182,7 @@ fn run() -> Result<String, String> {
     // propagation of.
     let document = json!({
         "session": genesis.session_id().short(),
-        "founder": founder_id(&founder),
+        "founder": founder.id(),
         "genesis": genesis.signed(),
         "ops": ops,
         "members": Value::Array(members),
@@ -189,15 +198,75 @@ fn row(seed: &str, id: &str, index: usize) -> Value {
     json!({ "seed": seed, "id": id, "index": index })
 }
 
-/// The keypair a seed word names, exactly as `MOIRAI_GOV_SEED` derives it.
-///
-/// The same public constructor the environment path goes through, so that a
-/// replica started with `MOIRAI_GOV_SEED=node-a` is the principal this program
-/// admitted under `--member node-a`. A second derivation here that drifted from
-/// that one would mint a roster for replicas that never start.
-#[cfg(feature = "gov-crypto")]
-fn seeded(word: &str) -> Result<ReplicaKeypair, String> {
-    Ok(ReplicaKeypair::from_phrase(word))
+/// The founder in the session's mode: the author of the genesis and of every
+/// operation minted after it.
+enum Founder {
+    /// D2-lite: the seed word is the principal; there is no key.
+    #[cfg(not(feature = "gov-crypto"))]
+    Lite(Principal),
+    /// Signed: the keypair a seed word names, exactly as `MOIRAI_GOV_SEED`
+    /// derives it, so a replica started with `MOIRAI_GOV_SEED=node-a` is the
+    /// principal minted under `--member node-a`.
+    #[cfg(feature = "signing")]
+    Signed(ReplicaKeypair),
+}
+
+impl Founder {
+    fn new(signed: bool, word: &str) -> Result<Self, String> {
+        match signed {
+            #[cfg(feature = "signing")]
+            true => Ok(Self::Signed(ReplicaKeypair::from_phrase(word))),
+            #[cfg(not(feature = "signing"))]
+            true => Err(
+                "--mode signed needs the feature signing (moirai-governance's default)".to_owned(),
+            ),
+            #[cfg(not(feature = "gov-crypto"))]
+            false => Ok(Self::Lite(lite(word)?)),
+            #[cfg(feature = "gov-crypto")]
+            false => Err("--mode lite needs a build without the feature gov-crypto".to_owned()),
+        }
+    }
+
+    /// The identity `seed` will answer to on the wire, in this founder's mode.
+    fn principal_of(&self, seed: &str) -> Result<Principal, String> {
+        match self {
+            #[cfg(not(feature = "gov-crypto"))]
+            Self::Lite(_) => lite(seed),
+            #[cfg(feature = "signing")]
+            Self::Signed(_) => Ok(ReplicaKeypair::from_phrase(seed).public()),
+        }
+    }
+
+    fn id(&self) -> String {
+        match self {
+            #[cfg(not(feature = "gov-crypto"))]
+            Self::Lite(founder) => founder.display_id(),
+            #[cfg(feature = "signing")]
+            Self::Signed(founder) => founder.public().display_id(),
+        }
+    }
+
+    /// A genesis certificate over the founder's identity, signed in signed mode.
+    fn genesis(&self, label: &str) -> GenesisCertificate {
+        match self {
+            #[cfg(not(feature = "gov-crypto"))]
+            Self::Lite(founder) => {
+                GenesisCertificate::create_unsigned(founder.clone(), label, Policy::default())
+            }
+            #[cfg(feature = "signing")]
+            Self::Signed(founder) => GenesisCertificate::create(founder, label, Policy::default()),
+        }
+    }
+
+    /// One chained governance decision, in the mode's one authoring form.
+    fn op(&self, op: GovOp, heads: Vec<Hash>) -> SignedGovOp {
+        match self {
+            #[cfg(not(feature = "gov-crypto"))]
+            Self::Lite(founder) => SignedGovOp::from_parts_unsigned(op, heads, founder.clone()),
+            #[cfg(feature = "signing")]
+            Self::Signed(founder) => SignedGovOp::sign(op, heads, founder),
+        }
+    }
 }
 
 /// The principal a seed word names under D2-lite: the word itself.
@@ -209,71 +278,8 @@ fn seeded(word: &str) -> Result<ReplicaKeypair, String> {
 /// under lite the string is the whole identity, and a blank one would hand
 /// every misconfigured replica one shared principal.
 #[cfg(not(feature = "gov-crypto"))]
-fn seeded(word: &str) -> Result<Principal, String> {
+fn lite(word: &str) -> Result<Principal, String> {
     Principal::new(word).ok_or_else(|| "the empty string names no principal".to_owned())
-}
-
-/// The public identity `seed` will answer to on the wire.
-#[cfg(feature = "gov-crypto")]
-fn principal_of(seed: &str) -> Result<moirai_governance::key::PublicKey, String> {
-    Ok(ReplicaKeypair::from_phrase(seed).public())
-}
-
-/// Under lite the identity *is* the string.
-#[cfg(not(feature = "gov-crypto"))]
-fn principal_of(seed: &str) -> Result<Principal, String> {
-    seeded(seed)
-}
-
-#[cfg(feature = "gov-crypto")]
-fn display_id(principal: &moirai_governance::key::PublicKey) -> String {
-    principal.display_id()
-}
-
-#[cfg(not(feature = "gov-crypto"))]
-fn display_id(principal: &Principal) -> String {
-    principal.display_id()
-}
-
-#[cfg(feature = "gov-crypto")]
-fn founder_id(founder: &ReplicaKeypair) -> String {
-    founder.public().display_id()
-}
-
-#[cfg(not(feature = "gov-crypto"))]
-fn founder_id(founder: &Principal) -> String {
-    founder.display_id()
-}
-
-/// A genesis certificate over the founder's identity — signed where a key
-/// exists, unsigned where the lite build has none to sign with.
-#[cfg(feature = "gov-crypto")]
-fn mint_genesis(founder: &ReplicaKeypair, label: &str) -> GenesisCertificate {
-    GenesisCertificate::create(founder, label, Policy::default())
-}
-
-#[cfg(not(feature = "gov-crypto"))]
-fn mint_genesis(founder: &Principal, label: &str) -> GenesisCertificate {
-    GenesisCertificate::create_unsigned(founder.clone(), label, Policy::default())
-}
-
-/// One chained governance decision, in the mode's one authoring form.
-#[cfg(feature = "gov-crypto")]
-fn mint_op(
-    op: GovOp,
-    heads: Vec<moirai_governance::seam::hash::Hash>,
-    founder: &ReplicaKeypair,
-) -> SignedGovOp {
-    SignedGovOp::sign(op, heads, founder)
-}
-
-#[cfg(not(feature = "gov-crypto"))]
-fn mint_op(
-    op: GovOp,
-    heads: Vec<moirai_governance::seam::hash::Hash>,
-    founder: &Principal,
-) -> SignedGovOp {
-    SignedGovOp::from_parts_unsigned(op, heads, founder.clone())
 }
 
 /// The value a flag takes, or the error naming the flag that was left bare.
@@ -282,6 +288,7 @@ fn value_of<I: Iterator<Item = String>>(args: &mut I, flag: &str) -> Result<Stri
 }
 
 fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Request, String> {
+    let mut signed = cfg!(feature = "gov-crypto");
     let mut label = "moirai".to_owned();
     let mut founder = None;
     let mut decisions = Vec::new();
@@ -296,6 +303,14 @@ fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Request, String> {
                 founder = Some(value_of(&mut args, &flag)?);
                 continue;
             }
+            "--mode" => {
+                signed = match value_of(&mut args, &flag)?.as_str() {
+                    "lite" => false,
+                    "signed" => true,
+                    other => return Err(format!("unknown mode `{other}`: lite or signed")),
+                };
+                continue;
+            }
             "--member" => Decision::Approve(value_of(&mut args, &flag)?, Role::Member),
             "--admin" => Decision::Approve(value_of(&mut args, &flag)?, Role::Admin),
             "--observer" => Decision::Approve(value_of(&mut args, &flag)?, Role::Observer),
@@ -307,6 +322,7 @@ fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Request, String> {
     }
 
     Ok(Request {
+        signed,
         label,
         founder: founder.ok_or("a cluster needs a founder: pass --founder <seed>")?,
         decisions,

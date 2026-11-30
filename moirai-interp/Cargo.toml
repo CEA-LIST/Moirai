@@ -130,7 +130,7 @@ required-features = ["network"]
 # because the PO-Log lengths of `ip11` are read through `IsLogTest`. Neither
 # widens the workspace build: `moirai-network` already turns `serde` on and
 # `moirai-crdt`'s own default turns `test_utils` on.
-default = ["serde", "test_utils"]
+default = ["serde", "test_utils", "gov-crypto"]
 serde = ["moirai-protocol/serde", "moirai-crdt/serde"]
 # Forwarded to both crates at once: `IsLog::effect`'s arity is gated on each
 # crate's own `sink` feature, so turning it on for one and not the other does
@@ -139,7 +139,8 @@ sink = ["moirai-protocol/sink", "moirai-crdt/sink"]
 fuzz = ["dep:moirai-fuzz", "dep:rand", "test_utils", "moirai-semantics/deepsize"]
 network = ["dep:moirai-state-json", "serde"]
 test_utils = ["dep:deepsize", "moirai-protocol/test_utils", "moirai-crdt/test_utils"]
-# model_node under MOIRAI_GOVERNANCE=signed (plan D3, S6): a second build, the
-# default one stays free of every curve crate. Forwards to dev-dependencies,
-# which only model_node and the tests use.
-gov-crypto = ["moirai-netstack-interp/gov-crypto", "moirai-netstack-governed/gov-crypto", "moirai-governance/gov-crypto"]
+# On by default and with no effect of its own since GV.08 (Cam 2026-11-30, one
+# binary): model_node runs off, lite or signed at run time, the signing coming
+# from moirai-governance's default `signing` feature. Kept so GV.06's signed
+# tests (`#![cfg(feature = "gov-crypto")]`) build in the default build.
+gov-crypto = []

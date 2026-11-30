@@ -107,9 +107,9 @@
 //!
 //! # Governance
 //!
-//! `MOIRAI_GOVERNANCE` is `off` (unset or empty), `lite` or `signed`: the
-//! default build takes off and lite, the build with the feature `gov-crypto`
-//! takes off and signed, and either ends the process on the other's mode.
+//! `MOIRAI_GOVERNANCE` is `off` (unset or empty), `lite` or `signed`, chosen
+//! at run time by the one build (GV.08); the genesis must be of the same mode
+//! (gov_bootstrap `--mode`), else the process ends naming both.
 //! Under `signed` the node's key is `MOIRAI_GOV_SEED`'s, `REPLICA_ID` must be
 //! its display id, G ops and model ops are signed with it and every remote one
 //! is verified, and admit and revoke name a principal by its display id.
@@ -266,8 +266,7 @@ use std::time::{Duration, Instant};
 
 use moirai_governance::policy::{Credential, Role};
 use moirai_governance::{GenesisCertificate, GovOp, Principal, SharedPlane, SignedGovOp};
-#[cfg(feature = "gov-crypto")]
-use moirai_governance::{ReplicaKeypair, key::SEED_ENV};
+use moirai_governance::{PublicKey, ReplicaKeypair, key::SEED_ENV};
 use moirai_interp::ModelOp;
 use moirai_interp::migrate::{adapter_refusal, migrate, rebase};
 use moirai_netstack::{LogId, ReplicaPort, decode_json};
@@ -751,12 +750,20 @@ impl Plane {
         }
     }
 
+    /// Whether G is a signed session (its genesis is signed).
+    fn signed(node: &Node, gov: &LogId) -> bool {
+        node.hosted(gov)
+            .and_then(Governed::gov)
+            .is_some_and(|log| log.plane().read().dag().is_signed())
+    }
+
     /// `GET /api/governance`: G as this node holds it.
     fn governance_view(node: &Node, gov: &LogId) -> Answer {
         match node.hosted(gov).and_then(Governed::gov) {
             Some(log) => {
                 let mut view = log.describe();
-                view["mode"] = json!(MODE);
+                let signed = log.plane().read().dag().is_signed();
+                view["mode"] = json!(if signed { "signed" } else { "lite" });
                 view["pinning"] = Self::pinning(node, gov, log.plane());
                 json_answer(200, &view)
             }
@@ -806,16 +813,14 @@ impl Plane {
             Ok(body) => body,
             Err(e) => return error(400, format!("expected {{principal, role}}: {e}")),
         };
-        #[cfg(not(feature = "gov-crypto"))]
-        let Some(principal) = Principal::new(principal) else {
-            return error(400, "an empty principal");
-        };
-        #[cfg(feature = "gov-crypto")]
-        let Some(principal) = Principal::from_display_id(&principal) else {
+        if Self::signed(node, gov) && PublicKey::from_display_id(&principal).is_none() {
             return error(
                 400,
                 format!("principal `{principal}` is not a key's display id"),
             );
+        }
+        let Some(principal) = Principal::new(principal) else {
+            return error(400, "an empty principal");
         };
         let op = match (
             verb,
@@ -2217,11 +2222,9 @@ fn open_node(
             panic!("{error}");
         }
     }
-    #[cfg(not(feature = "gov-crypto"))]
-    let logs = governed(factory(), genesis.cloned());
-    #[cfg(feature = "gov-crypto")]
+    // governance() refused a signed genesis without a key, so only lite and off reach governed().
     let logs = match (genesis, node_key()) {
-        (Some(genesis), Some(key)) => {
+        (Some(genesis), Some(key)) if genesis.signed().is_signed() => {
             moirai_netstack_governed::signed(factory(), genesis.clone(), key)
         }
         (genesis, _) => governed(factory(), genesis.cloned()),
@@ -2382,15 +2385,7 @@ fn refuse(replica_id: &str, why: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-/// The governance mode this build runs besides off (plan D3 section 4).
-const MODE: &str = if cfg!(feature = "gov-crypto") {
-    "signed"
-} else {
-    "lite"
-};
-
 /// The key `MOIRAI_GOV_SEED` derives, empty counting as unset.
-#[cfg(feature = "gov-crypto")]
 fn node_key() -> Option<ReplicaKeypair> {
     env::var(SEED_ENV)
         .ok()
@@ -2406,8 +2401,8 @@ struct Minted {
 }
 
 /// `MOIRAI_GOVERNANCE` and its genesis, read before anything binds: the
-/// genesis and the ops minted with it when lite (signed on the gov-crypto
-/// build), `None` when off, and the end of the process on any configuration
+/// genesis and the ops minted with it when lite or signed (the genesis of the
+/// same mode), `None` when off, and the end of the process on any configuration
 /// error (plan D3 section 4).
 fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)> {
     let genesis = env::var_os("MOIRAI_GOVERNANCE_GENESIS").filter(|path| !path.is_empty());
@@ -2419,19 +2414,20 @@ fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)
                     replica_id,
                     format!(
                         "MOIRAI_GOVERNANCE_GENESIS is set ({}) while MOIRAI_GOVERNANCE is off; \
-                         set MOIRAI_GOVERNANCE={MODE} to govern, or unset the genesis",
+                         set MOIRAI_GOVERNANCE=lite or signed to govern, or unset the genesis",
                         Path::new(&path).display()
                     ),
                 );
             }
             None
         }
-        Some(mode) if mode == MODE => {
+        Some(mode @ ("lite" | "signed")) => {
+            let signed = mode == "signed";
             let Some(path) = genesis.map(PathBuf::from) else {
                 refuse(
                     replica_id,
                     format!(
-                        "MOIRAI_GOVERNANCE={MODE} needs MOIRAI_GOVERNANCE_GENESIS, the path of a \
+                        "MOIRAI_GOVERNANCE={mode} needs MOIRAI_GOVERNANCE_GENESIS, the path of a \
                          genesis minted by gov_bootstrap"
                     ),
                 );
@@ -2448,6 +2444,12 @@ fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)
                     .map_err(|e| e.to_string())
                 })
                 .and_then(|(op, ops)| {
+                    if op.is_signed() != signed {
+                        let other = if signed { "lite" } else { "signed" };
+                        return Err(format!(
+                            "it is a {other} genesis (gov_bootstrap --mode {mode} mints a {mode} one)"
+                        ));
+                    }
                     let genesis = GenesisCertificate::from_signed(op).map_err(|e| e.to_string())?;
                     let merged = SharedPlane::from_genesis(genesis.clone()).merge(ops.clone());
                     if merged.refused().is_empty() && merged.is_complete() {
@@ -2464,7 +2466,7 @@ fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)
                     refuse(
                         replica_id,
                         format!(
-                            "MOIRAI_GOVERNANCE_GENESIS `{}` is not a {MODE} genesis: {why}",
+                            "MOIRAI_GOVERNANCE_GENESIS `{}` is not a {mode} genesis: {why}",
                             path.display()
                         ),
                     )
@@ -2481,37 +2483,27 @@ fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)
                     ),
                 );
             }
-            #[cfg(feature = "gov-crypto")]
-            match node_key().map(|key| key.public().display_id()) {
-                Some(id) if id == replica_id => {}
-                Some(id) => refuse(
-                    replica_id,
-                    format!(
-                        "REPLICA_ID `{replica_id}` is not the id of the key MOIRAI_GOV_SEED \
+            // A signed node never runs without its key (GV.08, fail closed); a lite one ignores it.
+            if signed {
+                match node_key().map(|key| key.public().display_id()) {
+                    Some(id) if id == replica_id => {}
+                    Some(id) => refuse(
+                        replica_id,
+                        format!(
+                            "REPLICA_ID `{replica_id}` is not the id of the key MOIRAI_GOV_SEED \
                          derives, {id}: under signed a replica answers to its key's id"
+                        ),
                     ),
-                ),
-                None => refuse(
-                    replica_id,
-                    "MOIRAI_GOVERNANCE=signed needs MOIRAI_GOV_SEED, the seed of this replica's \
+                    None => refuse(
+                        replica_id,
+                        "MOIRAI_GOVERNANCE=signed needs MOIRAI_GOV_SEED, the seed of this replica's \
                      key, and REPLICA_ID its display id",
-                ),
+                    ),
+                }
             }
-            eprintln!("[{replica_id}] governance {MODE}, session {session}");
+            eprintln!("[{replica_id}] governance {mode}, session {session}");
             Some((genesis, ops))
         }
-        #[cfg(feature = "gov-crypto")]
-        Some("lite") => refuse(
-            replica_id,
-            "MOIRAI_GOVERNANCE=lite needs model_node built without the feature gov-crypto; \
-             this is the gov-crypto build, which takes off and signed",
-        ),
-        #[cfg(not(feature = "gov-crypto"))]
-        Some("signed") => refuse(
-            replica_id,
-            "MOIRAI_GOVERNANCE=signed needs model_node built with the feature gov-crypto; \
-             this is the default build, which takes off and lite",
-        ),
         Some(other) => refuse(
             replica_id,
             format!("MOIRAI_GOVERNANCE `{other}` is not one of off, lite, signed"),

@@ -4,7 +4,7 @@ use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 
 use crate::seam::hash::Hash;
 
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use crate::key::ReplicaKeypair;
 #[cfg(not(feature = "gov-crypto"))]
 use crate::principal::Principal;
@@ -81,7 +81,7 @@ impl GenesisCertificate {
     /// The founder is an administrator by construction: there is nobody to
     /// approve them, and a cluster whose first operation could not be written
     /// would have no second one.
-    #[cfg(feature = "gov-crypto")]
+    #[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
     pub fn create(founder: &ReplicaKeypair, label: &str, policy: Policy) -> Self {
         let op = GovOp::Genesis {
             founder: founder.public(),

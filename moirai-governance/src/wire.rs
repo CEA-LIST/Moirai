@@ -34,11 +34,11 @@
 //! applies to the gref.
 
 use crate::seam::hash::Hash;
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
-#[cfg(feature = "gov-crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use crate::key::{SIGNATURE_LEN, Signature};
 use crate::{
     op::{GovOp, SignedGovOp},
@@ -78,9 +78,14 @@ struct SignedGovOpWire {
     /// cross-mode interoperation the encoding-domain bump exists to prevent.
     /// (The domain bump already guarantees the hashes disagree; this refusal
     /// makes the failure a parse error instead of a hash mismatch later.)
-    #[cfg(not(feature = "gov-crypto"))]
+    #[cfg(not(any(feature = "gov-crypto", all(feature = "signing", not(test)))))]
     #[serde(default, skip_serializing, rename = "signature")]
     refused_signature: Option<serde::de::IgnoredAny>,
+    /// The runtime-signed build: present on a signed operation, absent (or null)
+    /// on a lite one; which of the two a session takes is the session's rule.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
 }
 
 impl Serialize for SignedGovOp {
@@ -91,8 +96,10 @@ impl Serialize for SignedGovOp {
             author: self.author().to_owned(),
             #[cfg(feature = "gov-crypto")]
             signature: STANDARD.encode(self.signature().to_bytes()),
-            #[cfg(not(feature = "gov-crypto"))]
+            #[cfg(not(any(feature = "gov-crypto", all(feature = "signing", not(test)))))]
             refused_signature: None,
+            #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+            signature: self.signature().map(|s| STANDARD.encode(s.to_bytes())),
         }
         .serialize(serializer)
     }
@@ -109,25 +116,31 @@ impl<'de> Deserialize<'de> for SignedGovOp {
         }
         #[cfg(feature = "gov-crypto")]
         {
-            let signature = STANDARD.decode(&wire.signature).map_err(D::Error::custom)?;
-            let signature: [u8; SIGNATURE_LEN] = signature.try_into().map_err(|v: Vec<u8>| {
-                D::Error::custom(format!(
-                    "expected {SIGNATURE_LEN} signature bytes, got {}",
-                    v.len()
-                ))
-            })?;
+            let signature = decode_signature(&wire.signature).map_err(D::Error::custom)?;
             // The one door. `from_parts` rebuilds the preimage, recomputes the
             // hash and checks the signature, so a value of this type still means
             // what its own documentation says it means.
-            Self::from_parts(
-                wire.op,
-                wire.predecessors,
-                wire.author,
-                Signature::from_bytes(&signature),
-            )
-            .map_err(D::Error::custom)
+            Self::from_parts(wire.op, wire.predecessors, wire.author, signature)
+                .map_err(D::Error::custom)
         }
-        #[cfg(not(feature = "gov-crypto"))]
+        #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+        {
+            match wire.signature {
+                Some(signature) => Self::from_parts(
+                    wire.op,
+                    wire.predecessors,
+                    wire.author,
+                    decode_signature(&signature).map_err(D::Error::custom)?,
+                )
+                .map_err(D::Error::custom),
+                None => Ok(Self::from_parts_unsigned(
+                    wire.op,
+                    wire.predecessors,
+                    wire.author,
+                )),
+            }
+        }
+        #[cfg(not(any(feature = "gov-crypto", all(feature = "signing", not(test)))))]
         {
             if wire.refused_signature.is_some() {
                 return Err(D::Error::custom(
@@ -143,6 +156,16 @@ impl<'de> Deserialize<'de> for SignedGovOp {
             ))
         }
     }
+}
+
+/// A signature from its base64 wire form, of exactly the signature's width.
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
+fn decode_signature(text: &str) -> Result<Signature, String> {
+    let bytes = STANDARD.decode(text).map_err(|e| e.to_string())?;
+    let bytes: [u8; SIGNATURE_LEN] = bytes.try_into().map_err(|v: Vec<u8>| {
+        format!("expected {SIGNATURE_LEN} signature bytes, got {}", v.len())
+    })?;
+    Ok(Signature::from_bytes(&bytes))
 }
 
 #[cfg(test)]

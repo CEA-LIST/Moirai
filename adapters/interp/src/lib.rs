@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-#[cfg(feature = "gov-crypto")]
 use moirai_governance::ModelSigner;
 use moirai_governance::seam::admission::AdmissionRequest;
 use moirai_governance::seam::gref::Gref;
@@ -185,8 +184,9 @@ struct Gate {
     /// reason (a bad signature, or not a member) counts once (an op without a
     /// name counts per copy); pruned at delivery, at most REFUSALS_KEPT.
     refusals: VecDeque<(String, Seq, Hash, bool)>,
+    /// Signed mode (`sign_as` was called): only a proven signature is admissible.
+    signed: bool,
     /// Whether this log's authenticator can sign its writes (signed mode).
-    #[cfg(feature = "gov-crypto")]
     signs: bool,
 }
 
@@ -448,7 +448,7 @@ impl InterpReplica {
         } = attestation;
         // Signed, only a writer's proven signature is admissible: a missing or
         // forged one is refused visibly, never delivered or held.
-        if cfg!(feature = "gov-crypto") && !authorship.is_proven() {
+        if gate.signed && !authorship.is_proven() {
             if first_refusal(&mut gate.refusals, &origin, seq, name, true) {
                 gate.refused += 1;
                 let cause = match (cut.signature, &cut.malformed) {
@@ -677,8 +677,7 @@ impl ReplicaPort for InterpReplica {
                         heads.join(", ")
                     ));
                 }
-                #[cfg(feature = "gov-crypto")]
-                if !gate.signs {
+                if gate.signed && !gate.signs {
                     return Err(format!(
                         "{me} holds no signing key: a write it cannot sign is refused here, as every peer would refuse it"
                     ));
@@ -1027,15 +1026,15 @@ impl Gated for InterpReplica {
             masked: BTreeSet::new(),
             refused: 0,
             refusals: VecDeque::new(),
-            #[cfg(feature = "gov-crypto")]
+            signed: false,
             signs: false,
         });
         self.count();
     }
 
-    #[cfg(feature = "gov-crypto")]
     fn sign_as(&mut self, signer: ModelSigner) {
         if let Some(gate) = &mut self.gate {
+            gate.signed = true;
             gate.signs = signer.public().is_some();
             gate.authenticator = Box::new(signer);
         }
