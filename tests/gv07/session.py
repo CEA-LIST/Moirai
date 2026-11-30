@@ -195,21 +195,24 @@ def watch(pid, me, ports, real_ports, peers, node_peers):
     """While the node lives, under $GV07_RUN/nodes/<id>.<pid>: a copy of the harness's PEERS_FILE
     (.peers), its last GET /api/governance (.json, .code; every 0.1 s once it names a port), about once
     a second the counters of each log that answer lists (.metrics.<log>.json), and the epoch ms at
-    which it saw the node gone (.end). No read before the PEERS_FILE the node reads exists: until then its
-    HTTP port is only reserved, and a request there is never answered. For a lite joiner (real_ports given): the epoch ms at which its
+    which it saw the node gone (.end). The first read waits up to 10 s (later ones 1 s), sent once the
+    PEERS_FILE the node reads exists: the node reports its HTTP port before it serves, and a request
+    queued there is answered the moment it serves, ahead of the harness's own health check, so a node
+    the harness stops right after that check is still read once. For a lite joiner (real_ports given): the epoch ms at which its
     own answer listed it (.admitted), then its ports file renamed into the harness's path; after
     ADMIT_WAIT without that, .admit_timeout and the release all the same, so the test goes on and
     check editor_lite fails it."""
     base = Path(os.environ["GV07_RUN"]) / "nodes" / f"{me}.{pid}"
     out = lambda ext: base.with_name(base.name + ext)
-    released, born, n = not real_ports, time.monotonic(), 0
+    released, born, n, answered = not real_ports, time.monotonic(), 0, False
     while alive(pid):
         if peers and Path(peers).is_file() and not out(".peers").exists():
             out(".peers").write_text(Path(peers).read_text())
         port = (ports_of(ports) or {}).get("http_port")
         if port and (not node_peers or Path(node_peers).is_file()):
             try:
-                code, text = http(port, "GET", "/api/governance", timeout=1)
+                code, text = http(port, "GET", "/api/governance", timeout=1 if answered else 10)
+                answered = True
                 out(".tmp").write_text(text)
                 out(".tmp").rename(out(".json"))
                 out(".code").write_text(str(code))
