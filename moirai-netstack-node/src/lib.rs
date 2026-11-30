@@ -25,6 +25,11 @@ const MAX_STATE_TRANSFER_BYTES: usize = 768 * 1024;
 /// round once every connected peer has been asked.
 const STATE_TRANSFER_RETRY: Duration = Duration::from_secs(2);
 
+/// The refusal of a local write on the default log before the node has joined.
+const NOT_JOINED: &str = "this node has not joined its session yet: a node that knows its peers \
+     only from discovery accepts writes once its first roster names no other peer or it has \
+     exchanged state with a peer; nothing was applied";
+
 /// The answer to one operation.
 #[derive(Debug, Clone, Serialize)]
 pub struct OpResult {
@@ -125,6 +130,9 @@ pub struct Node<F: ReplicaFactory, T: CrdtTransport> {
     /// Event, Batch and SyncRequest frames with no usable log id.
     frames_malformed: u64,
     seen_not_hosted: BTreeSet<LogId>,
+    /// `Some` until the node has joined (see [`Self::await_join`]): the peers
+    /// asked for a delta of the default log meanwhile.
+    awaiting_join: Option<BTreeSet<PeerId>>,
 }
 
 impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
@@ -149,7 +157,29 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             frames_not_hosted: 0,
             frames_malformed: 0,
             seen_not_hosted: BTreeSet::new(),
+            awaiting_join: None,
         }
+    }
+
+    /// Refuse local writes on the default log until [`Self::join`], or until
+    /// this node adopts a peer's state or has a delta request answered.
+    pub fn await_join(&mut self) {
+        self.awaiting_join = Some(BTreeSet::new());
+    }
+
+    /// End the wait [`Self::await_join`] started; `how` goes to the log.
+    pub fn join(&mut self, how: &str) {
+        if self.awaiting_join.take().is_some() {
+            eprintln!("[{}] joined: {how}; local writes accepted", self.replica_id);
+        }
+    }
+
+    /// The refusal of a local write on `log_id` while this node has not joined, logged.
+    fn join_refusal(&self, log_id: &LogId) -> Option<String> {
+        (self.awaiting_join.is_some() && *log_id == self.default_log).then(|| {
+            eprintln!("[{}] {NOT_JOINED}", self.replica_id);
+            NOT_JOINED.to_string()
+        })
     }
 
     /// Host one more log, with no history. A node hosts a log only through this
@@ -305,6 +335,9 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                 Some(version),
             );
         }
+        if let Some(why) = self.join_refusal(&log_id) {
+            return answer(BatchOutcome::Refused, 0, Some(0), why, Some(version));
+        }
         let log = self
             .logs
             .get_mut(&log_id)
@@ -341,6 +374,9 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
     /// the log id the library owns added to it, for [`Self::broadcast_events`];
     /// or the reason it was refused. Broadcasts nothing.
     pub fn apply_local(&mut self, log_id: &LogId, op: Value) -> Result<Value, String> {
+        if let Some(why) = self.join_refusal(log_id) {
+            return Err(why);
+        }
         let Some(log) = self.logs.get_mut(log_id) else {
             return Err(format!("log {log_id} is not hosted here"));
         };
@@ -397,6 +433,14 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                         .get(&log_id)
                         .map_or_else(Vec::new, |log| log.replica.batch_payloads(batch));
                     self.deliver(&from, &log_id, payloads);
+                    if log_id == self.default_log
+                        && self
+                            .awaiting_join
+                            .as_ref()
+                            .is_some_and(|asked| asked.contains(&from))
+                    {
+                        self.join(&format!("{from} answered a delta request"));
+                    }
                 }
                 None => self.note_malformed(&from, "Batch"),
             },
@@ -559,6 +603,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             .logs
             .iter()
             .any(|(id, log)| id != log_id && log.replica.progress() != Progress::default());
+        let mut adopted = false;
         if let Some(log) = self.logs.get_mut(log_id)
             && log.has_no_history()
         {
@@ -573,12 +618,18 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                 return;
             }
             match log.replica.adopt_transfer(from, snapshot, payload) {
-                Ok(()) => eprintln!(
-                    "[{}] adopted state from {from} for log {log_id}",
-                    self.replica_id
-                ),
+                Ok(()) => {
+                    eprintln!(
+                        "[{}] adopted state from {from} for log {log_id}",
+                        self.replica_id
+                    );
+                    adopted = true;
+                }
                 Err(reason) => refused(&self.replica_id, log_id, log, reason),
             }
+        }
+        if adopted && *log_id == self.default_log {
+            self.join(&format!("adopted {from}'s state"));
         }
         self.request_delta(log_id, from);
     }
@@ -603,6 +654,11 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             return;
         };
         let since = log.replica.sync_body(log_id);
+        if *log_id == self.default_log
+            && let Some(asked) = &mut self.awaiting_join
+        {
+            asked.insert(peer.clone());
+        }
         self.send(peer, TransportMessage::SyncRequest { since });
     }
 

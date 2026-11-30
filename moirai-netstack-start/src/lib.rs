@@ -56,7 +56,6 @@ fn missing_feature() -> Option<String> {
 }
 
 /// `BOOTNODE_URL`, unset when absent or empty.
-#[cfg(feature = "bootnode")]
 fn bootnode_url() -> Option<String> {
     env::var("BOOTNODE_URL").ok().filter(|url| !url.is_empty())
 }
@@ -251,6 +250,9 @@ where
     let mut routes = routes;
 
     #[cfg(feature = "bootnode")]
+    let mut first_roster = true;
+
+    #[cfg(feature = "bootnode")]
     let mut routes = LauncherRoutes {
         app: routes,
         discovery,
@@ -266,6 +268,11 @@ where
         if let Some(discovery) = &routes.discovery
             && let Some(roster) = discovery.latest_roster()
         {
+            if std::mem::take(&mut first_roster)
+                && roster.peers.iter().all(|peer| peer.id == replica_id)
+            {
+                node.join("its first roster names no other peer");
+            }
             if let Some(relay) = &roster.relay {
                 node.transport_mut().set_relay(discovery.session(), relay);
             }
@@ -345,13 +352,17 @@ fn start_tcp<F: ReplicaFactory>(
                 );
                 std::process::exit(1);
             });
-    let node = Node::new(
+    let mut node = Node::new(
         factory,
         replica_id.to_string(),
         &member_refs(&members),
         transport,
         log_id,
     );
+    // Discovery names no member, so a node with no PEERS writes only once joined (NW.35).
+    if members.len() == 1 && bootnode_url().is_some() {
+        node.await_join();
+    }
     (node, http_listener, http_port, listen_port)
 }
 
