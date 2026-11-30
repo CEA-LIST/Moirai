@@ -14,6 +14,14 @@ tests/gv07/session.py and no excuse but GV.05's known race:
      exempt only if it lived under 2 s and every test of its file passed at off and at lite.
   3. every joiner was listed by its own G before its ports file was released (.admitted, no
      .admit_timeout), and the lite arm saw at least one joiner (ED.20 E1's b).
+  Round 2 paired-rerun rule (orchestrator ruling, 2026-11-30T14:04:10+01:00; no test is excused by
+  name): a test of rule 1 that passed at off and failed at lite is rerun with its file alone,
+  RERUN_PAIRS pairs alternating off then lite (tests/gv07/editor_arm.sh, GV07_FILES, the same
+  model_node and gov_bootstrap, --node and --bootstrap). It is a regression if any pair is not
+  "passed at off and at lite" (a lite failure beside an off pass, or mixed outcomes; a pair whose
+  off fails is no result for that pair, so it cannot make a flake), and a recorded flake (file,
+  test, first message, rerun outcomes, in facts) if all pairs passed in both arms. Rule 2 holds
+  for every rerun lite node too. ED20_E1's own check (passed in both main arms) is not relaxed.
 readout (--readout): the lite arm of ED.20's file alone with b put back into the genesis of a and c
 (GV07_EXTRA=a,c:b): ED20_E1 fails with its compaction premise, b never started, and on each of E1's a
 and c the last GET /api/governance answer lists b as a member and its "pinning" names b for some
@@ -22,7 +30,7 @@ Set-up errors (exit 2): an arm folder without its json, a lite start session.py 
 lite node whose PEERS_FILE names an id outside its session. Prints "GV07 editor ..." lines, then
 "GV07 EDITOR OK|FAIL" (or "GV07 READOUT OK|FAIL"); exit 0 or 1. --facts writes the table as JSON.
 """
-import argparse, json, sys
+import argparse, json, os, subprocess, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -36,6 +44,54 @@ ED20 = "e2e/ed20SeenOpen.e2e.ts"
 ED20_E1 = (ED20, "ED.20: a seen model opens in one click "
            "ed20_e1_a_seen_model_opens_in_one_click_bound_to_the_language_its_history_carries")
 PREMISE = "waiting for a and c to compact M1's prefix (premise)"
+RERUN_PAIRS = 3
+
+
+def pair_outcome(off_status, lite_status):
+    return "no result" if off_status != "passed" else "pass" if lite_status == "passed" else "regression"
+
+
+def is_flake(outcomes):
+    return len(outcomes) == RERUN_PAIRS and all(o == "pass" for o in outcomes)
+
+
+def rerun(args, candidates, fails, exempt):
+    """The paired-rerun rule on candidates [(key, status, msg)]; returns the recorded flakes."""
+    if not (args.node and args.bootstrap):
+        raise SetUp("a test passed at off and failed at lite, and the paired rerun needs --node and --bootstrap")
+    flakes, by_file = [], {}
+    for key, status, msg in candidates:
+        by_file.setdefault(key[0], []).append((key, status, msg))
+    for f, rows in sorted(by_file.items()):
+        stem = f.replace("e2e/", "", 1).removesuffix(".e2e.ts")  # e2e/x.e2e.ts -> x, agent/e2e/x.e2e.ts -> agent/x
+        seen = {key: [] for key, _, _ in rows}
+        for i in range(1, RERUN_PAIRS + 1):
+            arms = {}
+            for mode in ("off", "lite"):
+                out = args.lite.parent / "rerun" / f"{stem.replace('/', '-')}-{i}-{mode}"
+                env = {**os.environ, "GV07_FILES": stem, "GV07_EXTRA": "", "GV07_AGENT": "1"}
+                r = subprocess.run(["bash", str(HERE / "editor_arm.sh"), mode, str(out), str(args.node), str(args.bootstrap)],
+                                   env=env, capture_output=True, text=True)
+                if r.returncode:
+                    raise SetUp(f"editor_arm.sh {mode}, rerun {i} of {f}: {r.stdout[-300:]}")
+                arms[mode] = (out, *tests(out))
+            (_, off, _), (lite_dir, lite, windows) = arms["off"], arms["lite"]
+            node_fails = []
+            node_checks(lite_dir, off, lite, windows, node_fails, exempt)
+            fails.extend(f"rerun {i} of {f}: {line}" for line in node_fails)
+            for key in seen:
+                o, l = off.get(key, ("missing", ""))[0], lite.get(key, ("missing", ""))[0]
+                seen[key].append((o, l, pair_outcome(o, l)))
+        for key, status, msg in rows:
+            outcomes = [p[2] for p in seen[key]]
+            entry = {"file": key[0], "test": key[1], "first_message": msg[:400], "first_lite_status": status,
+                     "reruns": [{"off": o, "lite": l, "outcome": x} for o, l, x in seen[key]]}
+            if is_flake(outcomes):
+                flakes.append(entry)
+            else:
+                fails.append(f"{key[0]} > {key[1]}: passed at off, {status} at lite: {msg} (paired reruns off/lite: "
+                             f"{', '.join(f'{o}/{l}' for o, l, _ in seen[key])})")
+    return flakes
 
 
 def sessions(arm):
@@ -126,7 +182,7 @@ def editor(args):
         if results.get(ED20_E1, ("missing",))[0] != "passed":
             fails.append(f"{ED20_E1[0]} > {ED20_E1[1]}: {results.get(ED20_E1, ('missing',))[0]} at {arm}")
     excused = {(f, n) for f, n, _ in REGISTERED_REFUSALS}
-    races = []
+    races, candidates = [], []
     for key in green:
         status, msg = lite.get(key, ("missing", ""))
         if status == "passed" or key in excused:
@@ -135,7 +191,8 @@ def editor(args):
         if any(key == (f, n) and cue in msg for f, n, cue in KNOWN_RACES):
             races.append(line)
         else:
-            fails.append(line)
+            candidates.append((key, status, msg))
+    flakes = rerun(args, candidates, fails, exempt) if candidates else []
     table = {}
     for arm, results in (("off", off), ("lite", lite)):
         for (f, _), (s, _) in results.items():
@@ -150,6 +207,9 @@ def editor(args):
         print(f"GV07 editor EXEMPT: lite node {e['node']} (pid {e['pid']}) never answered, lived {e['lifetime_s']:.3f} s in {e['file']}, whose tests passed at off and lite")
     for j in joiners_seen:
         print(f"GV07 editor JOINER: {j} admitted before its ports were released")
+    for fl in flakes:
+        print(f"GV07 editor FLAKE: {fl['file']} > {fl['test']}: {fl['first_lite_status']} at lite, then passed in both arms "
+              f"of {RERUN_PAIRS} paired reruns: {fl['first_message'][:400]}")
     for line in fails:
         print(f"GV07 editor FAIL: {line[:900]}")
     if args.facts:
@@ -158,6 +218,7 @@ def editor(args):
             "registered_by_design": BY_DESIGN, "green_at_off": len(green),
             "not_green_at_off": sorted(f"{f} > {n}: {s}" for (f, n), (s, _) in off.items() if s != "passed"),
             "regressions": fails, "known_races_seen": races, "exempt_nodes": exempt, "joiners": joiners_seen,
+            "rerun_rule": {"pairs": RERUN_PAIRS, "candidates": [f"{k[0]} > {k[1]}" for k, _, _ in candidates], "flakes": flakes},
             "sessions": {"lite": len(sess)}, "nodes": {"lite": n_lite, "off": n_off, "lite_governance_totals": totals},
         }, indent=2))
     print("GV07 EDITOR " + ("FAIL" if fails else "OK"))
@@ -203,7 +264,7 @@ def readout(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    for flag in ("--off", "--lite", "--readout", "--facts"):
+    for flag in ("--off", "--lite", "--readout", "--facts", "--node", "--bootstrap"):
         ap.add_argument(flag, type=Path)
     args = ap.parse_args()
     try:

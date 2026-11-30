@@ -14,7 +14,8 @@
 #  4 readout: tests/gv07/editor_arm.sh lite on e2e/ed20SeenOpen alone with b put back into a and c's
 #    genesis (GV07_EXTRA=a,c:b), judged by tests/gv07/compare.py --readout.
 #  5 editor_lite: tests/gv07/editor_arm.sh off, then lite, on GV.05's 45 files, the editor at 9542ab6
-#    with a clean tracked tree; judged by tests/gv07/compare.py.
+#    with a clean tracked tree; judged by tests/gv07/compare.py, which reruns a test that passed at
+#    off and failed at lite in 3 off/lite pairs of its file alone (round 2's paired-rerun rule).
 #  6 gv04 (full run only): GV04_SPEC=188e5b8 bash tests/gv04/gate.sh --subset ends SUBSET PASS, or
 #    exits 1 with PASS oracle_unchanged, admission, nodes and gv02_nodes and its only FAIL change_set.
 #  7 g0 (full run only): GV00_SPEC=4146aec bash tests/gv00/gate.sh, exit 0 with GATE PASS.
@@ -107,9 +108,10 @@ for mode in off lite; do
   bash "$HERE/editor_arm.sh" "$mode" "$OUT/$mode" "$T/examples/model_node" "$T/examples/gov_bootstrap" > "$OUT/arm-$mode.log" 2>&1 \
     || { echo "SETUP: editor_arm.sh $mode: $(tail -n 2 "$OUT/arm-$mode.log")"; exit 2; }
 done
-python3 -I -B "$HERE/compare.py" --off "$OUT/off" --lite "$OUT/lite" --facts "$OUT/editor-facts.json" > "$OUT/editor.log" 2>&1; code=$?
+python3 -I -B "$HERE/compare.py" --off "$OUT/off" --lite "$OUT/lite" --facts "$OUT/editor-facts.json" \
+  --node "$T/examples/model_node" --bootstrap "$T/examples/gov_bootstrap" > "$OUT/editor.log" 2>&1; code=$?
 [ $code = 2 ] && { echo "SETUP: compare.py: $(grep -E 'SETUP|Error' "$OUT/editor.log" | head -n 3 | cut -c1-600)"; exit 2; }
-if [ $code = 0 ] && grep -qx 'GV07 EDITOR OK' "$OUT/editor.log"; then echo "PASS editor_lite ($(grep -c '^GV07 editor .* off ' "$OUT/editor.log") files; $(grep -c '^GV07 editor JOINER' "$OUT/editor.log") joiners, $(grep -c '^GV07 editor EXEMPT' "$OUT/editor.log") exempt nodes; $(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["green_at_off"], "tests green at off,", d["nodes"]["lite"], "lite nodes")' "$OUT/editor-facts.json"))"
+if [ $code = 0 ] && grep -qx 'GV07 EDITOR OK' "$OUT/editor.log"; then echo "PASS editor_lite ($(grep -c '^GV07 editor .* off ' "$OUT/editor.log") files; $(grep -c '^GV07 editor JOINER' "$OUT/editor.log") joiners, $(grep -c '^GV07 editor EXEMPT' "$OUT/editor.log") exempt nodes, $(grep -c '^GV07 editor FLAKE' "$OUT/editor.log") recorded flakes; $(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["green_at_off"], "tests green at off,", d["nodes"]["lite"], "lite nodes")' "$OUT/editor-facts.json"))"
 else bad editor_lite "exit $code; $(grep -c '^GV07 editor FAIL' "$OUT/editor.log") failures: $(grep '^GV07 editor FAIL' "$OUT/editor.log" | head -n 4 | cut -c1-400 | tr '\n' ' ')"; fi
 
 facts() {

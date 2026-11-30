@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # GV.07, one arm (vault spec/items/GV.07.md): GV.05's file list (tests/gv05/editor_arm.sh), each node
 # through tests/gv07/node.sh in mode $1 (off or lite), into folder $2, against the model_node $3, with
-# gov_bootstrap $4. GV07_FILES (editor e2e file stems) and GV07_AGENT=0 narrow the run (check
-# readout); GV07_EXTRA passes to session.py. Writes $2/editor.json and, unless GV07_AGENT=0,
+# gov_bootstrap $4. GV07_FILES (e2e file stems, an agent file as agent/<stem>) runs those files only,
+# skipping a suite it names none of (check readout, compare.py's paired reruns); GV07_AGENT=0 skips
+# the agent suite; GV07_EXTRA passes to session.py. Writes $2/editor.json and, unless GV07_AGENT=0,
 # $2/agent.json (vitest's json reporter), $2/*.log and $2/run/{starts.txt,sessions/,nodes/}. Exit 0
 # when the vitest runs ended (whatever their result), 2 on a set-up error. Takes nodes.lock itself:
 # never wrap it in it.
@@ -18,7 +19,10 @@ E2E=(ar04Registers ar05aSettle chatPanel classDiagram diagramEdge diagramPanel e
   ed36Round2 ed44CrossModel ed51SampleModel ed54RequirementCase ed56InterconnectionLines ed57BehaviorRows lateRead
   mp26 notationSync nw02Ports nw02SqueezeRelease nw07NamedModelIds peerOverlay refusalRepaint si05References)
 AGENT=(ag01CanvasPlacement ag02OwningEnd ag03Diagrams ag05OwningOpposite agent keyed nw02Ports)
-[ -n "${GV07_FILES:-}" ] && read -ra E2E <<<"$GV07_FILES"
+if [ -n "${GV07_FILES:-}" ]; then
+  E2E=(); AGENT=()
+  for f in $GV07_FILES; do case $f in agent/*) AGENT+=("${f#agent/}") ;; *) E2E+=("$f") ;; esac; done
+fi
 case "$MODE" in off|lite) ;; *) echo "SETUP: mode '$MODE' is not off or lite"; exit 2 ;; esac
 [ -n "$OUT" ] && [ -x "$NODE" ] && [ -x "$BOOT" ] || { echo "SETUP: usage: editor_arm.sh off|lite <out> <model_node> <gov_bootstrap>"; exit 2; }
 VITEST=$EDITOR/node_modules/.bin/vitest
@@ -32,10 +36,12 @@ run() {
     GV07_MODE="$MODE" GV07_RUN="$OUT/run" GV07_NODE="$NODE" GV07_BOOTSTRAP="$BOOT" GV07_EXTRA="${GV07_EXTRA:-}" \
     GV05_ENVDIR="$OUT/envdir" MOIRAI_E2E_NODE_BIN="$HERE/node.sh" flock "$LOCKS/nodes.lock" timeout "$@"
 }
-(cd "$EDITOR" && run 3600 "$VITEST" run --config vitest.e2e.config.ts --reporter=verbose --reporter=json \
-  --outputFile.json="$OUT/editor.json" "${files[@]}") > "$OUT/editor.log" 2>&1
-echo "editor vitest exit $?" > "$OUT/exits.txt"
-if [ "${GV07_AGENT:-1}" != 0 ]; then
+if [ ${#files[@]} -gt 0 ]; then
+  (cd "$EDITOR" && run 3600 "$VITEST" run --config vitest.e2e.config.ts --reporter=verbose --reporter=json \
+    --outputFile.json="$OUT/editor.json" "${files[@]}") > "$OUT/editor.log" 2>&1
+  echo "editor vitest exit $?" > "$OUT/exits.txt"
+else echo '{"testResults": []}' > "$OUT/editor.json"; echo "editor not run" > "$OUT/exits.txt"; fi
+if [ "${GV07_AGENT:-1}" != 0 ] && [ ${#afiles[@]} -gt 0 ]; then
   (cd "$EDITOR/agent" && run 900 "$VITEST" run --root . --config "$HERE/../gv05/agent-e2e.config.mjs" --reporter=verbose \
     --reporter=json --outputFile.json="$OUT/agent.json" "${afiles[@]}") > "$OUT/agent.log" 2>&1
   echo "agent vitest exit $?" >> "$OUT/exits.txt"
