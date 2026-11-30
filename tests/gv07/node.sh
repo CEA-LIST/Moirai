@@ -10,7 +10,7 @@ unset MOIRAI_GOVERNANCE MOIRAI_GOVERNANCE_GENESIS GV07_REAL_PORTS
 real_peers=${PEERS_FILE:-}
 exports=$(python3 -I -B "$here/session.py" prepare $$) || exit $?
 eval "$exports"
-python3 -I -B "$here/session.py" watch $$ "$REPLICA_ID" "${PORTS_FILE:-}" "${GV07_REAL_PORTS:-}" "$real_peers" \
+python3 -I -B "$here/session.py" watch $$ "$REPLICA_ID" "${PORTS_FILE:-}" "${GV07_REAL_PORTS:-}" "$real_peers" "${PEERS_FILE:-}" \
   < /dev/null > /dev/null 2>&1 &
 unset GV07_REAL_PORTS
 exec "$GV07_NODE"
