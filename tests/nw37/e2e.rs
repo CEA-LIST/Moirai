@@ -10,7 +10,7 @@
 //!
 //! Schedules, each trial printed "NW37 <schedule> trial <i> PASS|FAIL: <why>",
 //! then "NW37 <schedule> PASS|FAIL <passed>/<trials>":
-//! - race_first (10 trials): a and b start at the same moment against a fresh
+//! - race_first (30 trials): a and b start at the same moment against a fresh
 //!   bootnode; each writes once accepted; both serve a1, b1 within 30 s.
 //! - race_first_forced (3): a, alone, writes a1; the bootnode restarts empty
 //!   and a is held (SIGSTOP) just before its next re-registration; b starts,
@@ -168,7 +168,7 @@ fn main() {
         var("NW37_FACTS"),
     );
     let schedules: [(&str, Schedule, usize); 4] = [
-        ("race_first", race_first, 10),
+        ("race_first", race_first, 30),
         ("race_first_forced", race_first_forced, 3),
         ("bootnode_restart", bootnode_restart, 3),
         ("lone_first", lone_first_node, 1),
