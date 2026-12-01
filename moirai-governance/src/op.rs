@@ -487,6 +487,15 @@ impl SignedGovOp {
         self.signature.is_some()
     }
 
+    /// The first principal of a signed operation that is no key's 64-hex display
+    /// id: `sign` writes it as a string, which no peer's `from_parts` takes.
+    pub(crate) fn not_a_key(&self) -> Option<String> {
+        self.signature?;
+        let mut out = CanonicalWriter::signed();
+        write_preimage(&mut out, &self.op, &self.predecessors, &self.author);
+        out.not_a_key().map(str::to_owned)
+    }
+
     fn signed_preimage(&self) -> Vec<u8> {
         preimage_in(
             CanonicalWriter::signed(),

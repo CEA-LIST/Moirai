@@ -272,7 +272,7 @@ use std::time::{Duration, Instant};
 
 use moirai_governance::policy::{Credential, Role};
 use moirai_governance::{GenesisCertificate, GovOp, Principal, SharedPlane, SignedGovOp};
-use moirai_governance::{PublicKey, ReplicaKeypair, key::SEED_ENV};
+use moirai_governance::{GovernanceError, PublicKey, ReplicaKeypair, Signature, key::SEED_ENV};
 use moirai_interp::ModelOp;
 use moirai_interp::migrate::{adapter_refusal, migrate, rebase};
 use moirai_netstack::{LogId, ReplicaPort, decode_json};
@@ -2493,13 +2493,14 @@ fn minted(path: &Path, mode: &str) -> Result<(GenesisCertificate, Vec<SignedGovO
     };
     let op = decode_op(genesis)
         .map_err(|(step, why)| foreign(format!("genesis fails at {step}: {why}")))?;
+    let hash = *op.hash();
     if op.is_signed() != (mode == "signed") {
         let other = if mode == "signed" { "lite" } else { "signed" };
         return Err(foreign(format!(
-            "it is a {other} genesis (gov_bootstrap --mode {mode} mints a {mode} one)"
+            "genesis {hash} fails at fold: it is a {other} genesis (gov_bootstrap --mode {mode} \
+             mints a {mode} one)"
         )));
     }
-    let hash = *op.hash();
     let genesis = GenesisCertificate::from_signed(op)
         .map_err(|e| foreign(format!("genesis {hash} fails at fold: {e}")))?;
     let in_ops = |why: String| format!("is refused under MOIRAI_GOVERNANCE={mode}: {why}");
@@ -2534,17 +2535,27 @@ fn minted(path: &Path, mode: &str) -> Result<(GenesisCertificate, Vec<SignedGovO
 }
 
 /// One governance op of a genesis file, or the step that refused it and why.
-fn decode_op(op: Value) -> Result<SignedGovOp, (&'static str, String)> {
-    serde_json::from_value(op).map_err(|e| {
-        let why = e.to_string();
-        // shortcut: the codec reports through serde, so a signature that fails is told by
-        // GovernanceError::InvalidSignature's text; a typed codec error if a second reader needs it.
-        let step = if why.contains("does not verify") {
-            "signature"
-        } else {
-            "decode"
-        };
-        (step, why)
+fn decode_op(mut op: Value) -> Result<SignedGovOp, (&'static str, String)> {
+    let decode = |e: &dyn std::fmt::Display| ("decode", e.to_string());
+    // The shape first, unsigned; then the signature, whose failure is typed.
+    let signature = op
+        .as_object_mut()
+        .and_then(|fields| fields.remove("signature"))
+        .filter(|signature| !signature.is_null());
+    let shape: SignedGovOp = serde_json::from_value(op).map_err(|e| decode(&e))?;
+    let Some(signature) = signature else {
+        return Ok(shape);
+    };
+    let signature: Signature = serde_json::from_value(signature).map_err(|e| decode(&e))?;
+    SignedGovOp::from_parts(
+        shape.op().clone(),
+        shape.predecessors().to_vec(),
+        shape.author().clone(),
+        signature,
+    )
+    .map_err(|e| match e {
+        GovernanceError::InvalidSignature { .. } => ("signature", e.to_string()),
+        e => decode(&e),
     })
 }
 

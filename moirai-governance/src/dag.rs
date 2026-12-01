@@ -127,6 +127,11 @@ impl GovDag {
         if op.is_signed() != self.is_signed() {
             return Err(GovernanceError::MixedModes { hash });
         }
+        // A signed op every peer would refuse is refused here too (GV.09).
+        #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+        if let Some(id) = op.not_a_key() {
+            return Err(GovernanceError::NotAKeyId { id });
+        }
         if op.op().is_genesis() {
             return Err(GovernanceError::MisplacedGenesis(
                 "a governance log has exactly one genesis, fixed when it was opened",
