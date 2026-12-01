@@ -123,7 +123,6 @@ pub const PAGE: &str = r##"<!doctype html>
   <h2 class="bar">Network
     <span class="legend">
       <span><i class="origin"></i>originated here</span>
-      <span><i class="relayed"></i>relayed edge</span>
       <span><i class="diverged"></i>diverged</span>
       <span><i class="stale"></i>stale</span>
     </span>
@@ -165,8 +164,7 @@ pub const PAGE: &str = r##"<!doctype html>
   running from the replica that originated the operation to the replica that
   just delivered it; a ring opening out of a replica is an operation it
   originated itself. Edges are what the replicas report as their peers, dashed
-  when only one end still claims the link, and drawn in a long teal dash when
-  the pair has no direct connection and is talking through a relay.
+  when only one end still claims the link.
 </footer>
 
 <script>

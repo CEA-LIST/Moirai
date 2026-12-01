@@ -7,12 +7,13 @@
 //! The frame carried is [`moirai_netstack::TransportMessage`] itself, so the
 //! trait has no operation type and stays object safe.
 
-use std::io::{self, Write};
-use std::net::TcpStream;
-
-use serde::Serialize;
+use std::{
+    io::{self, Write},
+    net::TcpStream,
+};
 
 pub use moirai_netstack::TransportMessage;
+use serde::Serialize;
 
 /// Peer identifier type
 pub type PeerId = String;

@@ -9,10 +9,10 @@ description = "Network core for replicated logs: replica and extension traits, w
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-# unbounded_depth: a state transfer's log may nest past serde_json's 128, as 601c887 allowed.
+# unbounded_depth: a state transfer's log may nest past serde_json's 128.
 serde_json = { version = "1.0", features = ["unbounded_depth"] }
-# The state transfer's log field is zlib-deflated and base64-encoded, as 601c887.
+# The state transfer's log field is zlib-deflated and base64-encoded.
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 base64 = "0.22"
-# Stack room for the 1024-deep log decode, as 601c887's json_decode.
+# Stack room for the 1024-deep log decode.
 stacker = "0.1.25"

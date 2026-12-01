@@ -55,13 +55,17 @@
 //! [`DirectTransport`]: crate::direct_transport::DirectTransport
 //! [`RelayTransport`]: crate::relay_transport::RelayTransport
 
-use std::net::TcpListener;
-use std::time::{Duration, Instant};
+use std::{
+    net::TcpListener,
+    time::{Duration, Instant},
+};
 
-use crate::HashMap;
-use crate::direct_transport::DirectTransport;
-use crate::relay_transport::RelayTransport;
-use crate::transport::{CrdtTransport, PeerId, PeerInfo, TransportMessage, TransportResult};
+use crate::{
+    HashMap,
+    direct_transport::DirectTransport,
+    relay_transport::RelayTransport,
+    transport::{CrdtTransport, PeerId, PeerInfo, TransportMessage, TransportResult},
+};
 
 /// Shortest gap between two direct attempts on the same peer.
 ///

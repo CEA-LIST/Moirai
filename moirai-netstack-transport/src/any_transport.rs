@@ -1,5 +1,5 @@
 //! The transport a node is built with: TCP or Zenoh, chosen at run time by
-//! `MOIRAI_TRANSPORT` (NW.14 note, section 4).
+//! `MOIRAI_TRANSPORT`.
 //!
 //! An enum rather than a type parameter, so that a caller that reaches the
 //! transport only through a node's constructor needs no change, and one binary
@@ -7,12 +7,14 @@
 
 use std::net::TcpListener;
 
-use crate::HashMap;
-use crate::composite::CompositeTransport;
-use crate::transport::{CrdtTransport, PeerId, PeerInfo, TransportMessage, TransportResult};
-use crate::transport_config::{TransportConfig, TransportKind};
 #[cfg(feature = "zenoh")]
 use crate::zenoh_transport::ZenohTransport;
+use crate::{
+    HashMap,
+    composite::CompositeTransport,
+    transport::{CrdtTransport, PeerId, PeerInfo, TransportMessage, TransportResult},
+    transport_config::{TransportConfig, TransportKind},
+};
 
 /// TCP or Zenoh, delegating every call of [`CrdtTransport`] to the one it is.
 // One per node, built once and never moved around: the difference in size

@@ -1,5 +1,5 @@
 //! What the library needs from a replica, and the application's hooks
-//! (NW.31 design, sections 2 and 4). No Moirai type appears here.
+//! No Moirai type appears here.
 
 use serde_json::{Value, json};
 

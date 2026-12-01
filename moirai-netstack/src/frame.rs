@@ -1,13 +1,15 @@
-//! Wire v1: 601c887's frames, with the replica's payloads opaque.
+//! Wire v1: the frames, with the replica's payloads opaque.
 //!
-//! Tags and field names are 601c887's, so a frame encodes to the bytes a
-//! 601c887 node writes. Key order inside opaque payloads is not part of
+//! Tags and field names are fixed, so a frame encodes to the same bytes on
+//! every node. Key order inside opaque payloads is not part of
 //! wire v1: serde_json writes their keys sorted.
 
 use std::fmt;
 
-use serde::de::{DeserializeOwned, Error as _, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{DeserializeOwned, Error as _, MapAccess, Visitor},
+};
 use serde_json::{Map, Value};
 
 use crate::{LogId, LogPayload, Opaque, json};
@@ -150,7 +152,7 @@ impl<'de> Deserialize<'de> for TransportMessage {
     }
 }
 
-/// A frame's top-level object, refusing a repeated key as 601c887's derive
+/// A frame's top-level object, refusing a repeated key as a serde derive
 /// does, where building a `Value` would keep only the last one.
 struct FrameObject;
 
@@ -174,7 +176,7 @@ impl<'de> Visitor<'de> for FrameObject {
     }
 }
 
-/// 601c887's replica-id rule: nonempty ASCII letters, digits, `.`, `_`, `-`.
+/// The replica-id rule: nonempty ASCII letters, digits, `.`, `_`, `-`.
 fn replica_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let id = String::deserialize(deserializer)?;
     if !id.is_empty()
@@ -190,10 +192,10 @@ fn replica_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::E
     }
 }
 
-/// Decode one frame under 601c887's 1024-deep rule, on a grown stack, and
+/// Decode one frame under the 1024-deep rule, on a grown stack, and
 /// refuse trailing content. The transports use this instead of
 /// `serde_json::from_slice`, whose 128-deep recursion limit refuses frames
-/// 601c887 delivered.
+/// a node may send.
 pub fn decode_frame(input: &[u8]) -> Result<TransportMessage, serde_json::Error> {
     json::decode(input)
 }

@@ -1,7 +1,6 @@
-//! One Zenoh session per node: the transport of the NW.14 note (vault
-//! `spec/Zenoh transport, peer-to-peer and router.md`, section 5). A node
+//! One Zenoh session per node. A node
 //! that must hold a kernel's port before its peers are known adds a second,
-//! listening-less session once it reads them (NW.30, `dial_peers`).
+//! listening-less session once it reads them (`dial_peers`).
 //!
 //! Keys, under `<session>` = `SESSION_ID`:
 //!
@@ -25,7 +24,7 @@
 //!   `Session::put`. A declared Publisher asks the router which subscribers
 //!   it has for the key; once answered, a peer linked directly to the
 //!   subscriber sends its frames there alone, where a `Session::put` also
-//!   sends the router a copy (NW.16c Q5, NW.16d). The `all` Publisher is
+//!   sends the router a copy. The `all` Publisher is
 //!   declared when the session opens; a peer's own one on the first frame
 //!   for it, kept until the peer's last token goes.
 //! - Samples go from the subscribers' callbacks into one unbounded channel
@@ -49,25 +48,32 @@
 //!   successor, and yields a `Hello` again.
 //! - Every put carries a tag attachment, a nonce drawn at open and a
 //!   sequence number, the same on each copy of that put (both sessions of
-//!   NW.30's `dial_peers` put every frame). `try_recv` hands on the first
+//!   `dial_peers` put every frame). `try_recv` hands on the first
 //!   copy of a sender's tag and drops the others while that pair is among
 //!   the last `SEEN_TAGS` it received; an untagged frame is always handed on,
 //!   so a mixed fleet still works. The frame payload (wire v1) is unchanged.
 
-use std::collections::{BTreeSet, VecDeque};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-
-use zenoh::bytes::ZBytes;
-use zenoh::liveliness::LivelinessToken;
-use zenoh::pubsub::{Publisher, Subscriber};
-use zenoh::qos::{CongestionControl, Priority};
-use zenoh::sample::{Locality, Sample, SampleKind};
-use zenoh::{Config, Session, Wait};
-
-use crate::transport::{
-    CrdtTransport, PeerId, PeerInfo, PeerStatus, TransportError, TransportMessage, TransportResult,
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
 };
-use crate::{HashMap, HashSet};
+
+use zenoh::{
+    Config, Session, Wait,
+    bytes::ZBytes,
+    liveliness::LivelinessToken,
+    pubsub::{Publisher, Subscriber},
+    qos::{CongestionControl, Priority},
+    sample::{Locality, Sample, SampleKind},
+};
+
+use crate::{
+    HashMap, HashSet,
+    transport::{
+        CrdtTransport, PeerId, PeerInfo, PeerStatus, TransportError, TransportMessage,
+        TransportResult,
+    },
+};
 
 /// How many frame tags `try_recv` remembers. The copies of one put arrive
 /// close together, one per path; a copy that arrives later is let through, as
@@ -93,7 +99,7 @@ pub struct ZenohTransport {
     session_id: String,
     session: Session,
     /// The listening-less session that dials the peers named after this one
-    /// opened, when there is one (NW.30): it carries frames both ways, so a
+    /// opened, when there is one: it carries frames both ways, so a
     /// peer this session never dialled is reached and reaches back.
     dialer: Option<Session>,
     /// Held so the declarations live as long as the transport, on both
@@ -142,8 +148,8 @@ pub struct ZenohTransport {
     next_tag: u64,
     /// The sender and tag of the last [`SEEN_TAGS`] frames received, oldest
     /// first, so that a put that reached this node on both sessions, or from
-    /// both sessions of a peer, is handed on once (NW.30's second session
-    /// doubled every frame). Keyed on the sender too, so two peers' equal tags
+    /// both sessions of a peer, is handed on once (the second session
+    /// doubles every frame). Keyed on the sender too, so two peers' equal tags
     /// never hide each other's frames.
     seen_tags: HashSet<(PeerId, Vec<u8>)>,
     seen_order: VecDeque<(PeerId, Vec<u8>)>,
@@ -178,11 +184,13 @@ fn zenoh_error(what: &str, e: zenoh::Error) -> TransportError {
 
 /// A nonce for this transport's put tags, drawn at open. `RandomState` seeds
 /// each instance from the standard library's per-thread randomness and a
-/// counter, which is as much as a peer needs here (DT.164a7 used `getrandom`,
-/// which this crate does not declare); it is not a secret.
+/// counter, which is as much as a peer needs here (this crate does not
+/// declare `getrandom`); it is not a secret.
 fn draw_tag_nonce() -> u64 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
+    use std::{
+        collections::hash_map::RandomState,
+        hash::{BuildHasher, Hasher},
+    };
     RandomState::new().build_hasher().finish()
 }
 
@@ -384,7 +392,7 @@ impl ZenohTransport {
     /// Dial the peers named after [`open`] returned, in a second,
     /// listening-less session: Zenoh 1.10.1 dials no peer after a session
     /// opens, and the node may have to report the kernel's port before its
-    /// peers are known (NW.30).
+    /// peers are known.
     ///
     /// Both sessions feed the one inbound channel and both put every frame, so
     /// a frame is seen at the reported port and reaches a peer whose session

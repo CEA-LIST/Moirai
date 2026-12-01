@@ -1,4 +1,4 @@
-//! The in-tree Zenoh router (NW.31h; ported from our line's `moirai-router`).
+//! The in-tree Zenoh router.
 //!
 //! A router introduces peer-mode nodes to each other: each node is told only
 //! the router (`ZENOH_ROUTER`), the router gossips every peer it holds to the

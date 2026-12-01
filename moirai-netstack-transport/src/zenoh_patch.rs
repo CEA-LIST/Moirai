@@ -18,7 +18,7 @@
 /// `Ok(())` when this build links `vendor/zenoh-1.10.1`; `Err` naming the
 /// `[patch.crates-io]` line to add when it links stock zenoh instead.
 pub fn check() -> Result<(), String> {
-    match option_env!("NW31B_ZENOH_VENDORED") {
+    match option_env!("MOIRAI_ZENOH_VENDORED") {
         Some("1") => Ok(()),
         _ => Err(
             "the zenoh this build links is not vendor/zenoh-1.10.1: add \

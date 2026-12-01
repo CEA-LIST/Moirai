@@ -21,11 +21,7 @@
 //! It reads no other variable: no `ZENOH_*`, no configuration file, so
 //! nothing in its environment can turn multicast scouting back on.
 
-use std::env;
-use std::ffi::OsString;
-use std::path::Path;
-use std::process::exit;
-use std::thread;
+use std::{env, ffi::OsString, path::Path, process::exit, thread};
 
 use zenoh::Wait;
 

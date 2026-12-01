@@ -261,9 +261,11 @@ fn random_bytes() -> [u8; LOG_ID_BYTES] {
 }
 
 fn fallback_bytes() -> [u8; LOG_ID_BYTES] {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        collections::hash_map::RandomState,
+        hash::{BuildHasher, Hasher},
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

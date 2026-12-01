@@ -5,7 +5,7 @@ version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Starts a moirai-netstack node from the environment as 601c887's model_node does: ports and peers files, early HTTP bind, Zenoh with the NW.30 port-0 hold"
+description = "Starts a moirai-netstack node from the environment: ports and peers files, early HTTP bind, Zenoh holding the kernel's port"
 
 [dependencies]
 moirai-netstack = { path = "../moirai-netstack" }

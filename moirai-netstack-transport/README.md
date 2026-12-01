@@ -31,8 +31,8 @@ so build from the consuming workspace: `cargo --manifest-path` run from another
 directory reads that directory's lock instead, and any path-patched zenoh counts
 as the vendored copy.
 
-The frame decode below the transports keeps 601c887's 1024-deep rule, and it
-runs on a stack `stacker` grows for it, as 601c887's did; `stacker` is a
+The frame decode below the transports accepts JSON nested up to 1024 deep, and it
+runs on a stack `stacker` grows for it; `stacker` is a
 dependency of `moirai-netstack` that builds a small C shim through `cc`, so a
 build of a consuming workspace needs a C compiler, as Zenoh's own dependencies
 already do.

@@ -13,18 +13,24 @@
 //! cannot live here: its frames are multiplexed over a session shared with
 //! every other relayed peer.
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::thread;
-
-use crate::transport::{
-    CrdtTransport, PeerId, PeerInfo, PeerStatus, TransportError, TransportMessage, TransportResult,
-    dial, write_frame,
+use std::{
+    collections::VecDeque,
+    io::{BufRead, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
+    thread,
 };
-use crate::{HashMap, HashSet};
+
+use crate::{
+    HashMap, HashSet,
+    transport::{
+        CrdtTransport, PeerId, PeerInfo, PeerStatus, TransportError, TransportMessage,
+        TransportResult, dial, write_frame,
+    },
+};
 
 /// How long one direct dial may take.
 ///

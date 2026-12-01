@@ -1,6 +1,6 @@
 //! Record which source tree the compiler takes `zenoh` from, so that
 //! [`zenoh_patch::check`] can refuse a build that linked stock zenoh instead of
-//! the vendored, patched copy (NW.31b, spec section 4).
+//! the vendored, patched copy.
 //!
 //! The answer is read from the lock of the directory cargo is started in: cargo
 //! writes the invoking workspace's `Cargo.lock` before it compiles anything, and
@@ -35,7 +35,7 @@ fn main() {
         .and_then(|lock| std::fs::read_to_string(lock).ok())
         .is_some_and(|text| zenoh_is_path(&text));
     println!(
-        "cargo:rustc-env=NW31B_ZENOH_VENDORED={}",
+        "cargo:rustc-env=MOIRAI_ZENOH_VENDORED={}",
         if vendored { 1 } else { 0 }
     );
 }

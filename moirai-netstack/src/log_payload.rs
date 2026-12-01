@@ -1,4 +1,4 @@
-//! The state transfer's `log` field, ported from 601c887's `state_transfer.rs`.
+//! The state transfer's `log` field.
 
 /// The exported log as it travels: compressed, unless compressing it does not
 /// help.
@@ -100,7 +100,7 @@ impl LogPayload {
     }
 }
 
-// Depth rule ported from 601c887's `json_decode.rs`, now shared with the frame
+// Depth rule shared with the frame
 // decoder in `json.rs`: a log may nest up to 1024 deep, past serde_json's
 // default 128, on a grown stack.
 

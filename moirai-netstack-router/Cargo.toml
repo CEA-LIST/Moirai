@@ -9,7 +9,7 @@ description = "The in-tree Zenoh router that introduces moirai-netstack nodes to
 
 [dependencies]
 # The same pin and features as `moirai-netstack-transport`'s, so router and
-# nodes run one Zenoh build and the lock gains no Zenoh crate (NW.31h).
+# nodes run one Zenoh build and the lock gains no Zenoh crate.
 # Default features off: they bring QUIC, UDP, WebSocket, TLS and public-key
 # authentication, none of which Moirai uses; `transport_tcp` is the one link.
 # `unstable` for one call, `session.info().locators()`, the port the session

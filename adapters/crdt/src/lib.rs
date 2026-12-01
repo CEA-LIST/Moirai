@@ -1,13 +1,11 @@
-//! moirai-netstack's replica port over Moirai's own replicas (NW.31
-//! design, step S4). Payloads are JSON carrying the log, the sender's replica
+//! moirai-netstack's replica port over Moirai's own replicas.
+//! Payloads are JSON carrying the log, the sender's replica
 //! id list and events indexed through it, so the receiver translates indices
 //! the way upstream's own messages do.
 
 use std::{collections::HashMap, fmt::Debug};
 
 use moirai_netstack::{Opaque, Progress, ReplicaFactory, ReplicaPort};
-use moirai_protocol::data_type::query::Read;
-use moirai_protocol::state::log::EvalNested;
 use moirai_protocol::{
     broadcast::{
         batch::Batch,
@@ -17,9 +15,10 @@ use moirai_protocol::{
         tcsb::Tcsb,
     },
     clock::version_vector::Version,
+    data_type::query::Read,
     event::{Event, id::EventId, lamport::Lamport},
     replica::{IsReplica, Replica, ReplicaId, ReplicaIdx, ReplicaSnapshot},
-    state::log::IsLog,
+    state::log::{EvalNested, IsLog},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;

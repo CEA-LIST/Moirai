@@ -1551,6 +1551,7 @@ dependencies = [
  "moirai-crdt",
  "moirai-netstack",
  "moirai-netstack-node",
+ "moirai-netstack-start",
  "moirai-netstack-testkit",
  "moirai-netstack-transport",
  "moirai-protocol",

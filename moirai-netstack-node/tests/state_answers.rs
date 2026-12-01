@@ -11,14 +11,15 @@
 //! Each case runs in a child copy of this test binary, so that the parent can
 //! read the node's log lines (stderr) and check the refusal is logged.
 //!
-//!   flock ~/.cache/cea-crdt-scratch/cargo.lock \
-//!     nice -n 10 cargo test -j 2 -p moirai-netstack-node --locked --test state_answers
+//!   cargo test -p moirai-netstack-node --locked --test state_answers
 
-#[path = "../../tests/nw31f/common.rs"]
+#[path = "../../tests/support/catch_up.rs"]
 mod common;
 
-use std::collections::{BTreeSet, VecDeque};
-use std::process::Command;
+use std::{
+    collections::{BTreeSet, VecDeque},
+    process::Command,
+};
 
 use common::OfferingFactory;
 use moirai_netstack::{LogId, ReplicaFactory, ReplicaPort, TransportMessage};

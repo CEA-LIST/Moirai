@@ -1,39 +1,42 @@
-//! Starts a node from the environment, as 601c887's `model_node` does
-//! (NW.31 design row S7): the variables name the replication and HTTP ports,
+//! Starts a node from the environment: the variables name the replication and HTTP ports,
 //! `PORTS_FILE` receives the ports the kernel chose, `PEERS_FILE` is waited
 //! for once they are reported, and Zenoh binds the kernel's port before the
-//! peers are known and keeps it (NW.30).
+//! peers are known and keeps it.
 //!
-//! Release the replication port only where 601c887 did: under
+//! Release the replication port only under
 //! `ZENOH_MODE=client`, which listens on no port at all.
 //!
 //! [`run`] returns an error, before anything is bound or reported, when the
 //! environment asks for what this launcher does not support yet. Otherwise it
 //! serves the node until the process ends.
 
-use std::env;
-use std::ffi::OsString;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::{
+    env,
+    ffi::OsString,
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
 
 #[cfg(feature = "dashboard")]
 use moirai_netstack::ReplicaPort;
 use moirai_netstack::{LogId, ReplicaFactory};
 use moirai_netstack_http::{HttpApi, Routes};
 use moirai_netstack_node::Node;
-use moirai_netstack_transport::HashMap;
-use moirai_netstack_transport::any_transport::AnyTransport;
 #[cfg(any(feature = "bootnode", feature = "dashboard"))]
 use moirai_netstack_transport::transport::CrdtTransport;
-use moirai_netstack_transport::transport_config::{TransportConfig, TransportKind};
+use moirai_netstack_transport::{
+    HashMap,
+    any_transport::AnyTransport,
+    transport_config::{TransportConfig, TransportKind},
+};
 use serde_json::json;
 
 #[cfg(feature = "dashboard")]
 pub mod dashboard;
 
-/// The variables 601c887's launcher reads and this one only reads when the
+/// The variables this launcher only reads when the
 /// feature that implements them is built in. Set but not built in, each is a
 /// start error naming the variable and its feature, never dropped silently.
 fn missing_feature() -> Option<String> {
@@ -60,8 +63,7 @@ fn bootnode_url() -> Option<String> {
     env::var("BOOTNODE_URL").ok().filter(|url| !url.is_empty())
 }
 
-/// How other replicas reach this one's replication listener, as model_node at
-/// 853b46f computes it.
+/// How other replicas reach this one's replication listener.
 #[cfg(feature = "bootnode")]
 fn advertise_addr(listen_port: u16) -> String {
     env::var("ADVERTISE_ADDR").unwrap_or_else(|_| {
@@ -111,13 +113,13 @@ where
 /// How long a node told `PEERS_FILE` waits for the file to appear.
 const PEERS_FILE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long an HTTP request waits for the event loop, 601c887's `REPLY_TIMEOUT`.
+/// How long an HTTP request waits for the event loop.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// `LISTEN_PORT` when it is unset, as 601c887 defaults it.
+/// `LISTEN_PORT` when it is unset.
 const DEFAULT_LISTEN_PORT: u16 = 9001;
 
-/// 601c887's `validate_replica_id` (moirai-protocol is not a dependency here).
+/// The replica-id rule of moirai-protocol's `validate_replica_id` (moirai-protocol is not a dependency here).
 fn valid_replica_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -249,10 +251,10 @@ where
     #[cfg(not(feature = "bootnode"))]
     let mut routes = routes;
 
-    // J1 counts this node's first rosters while they name no other peer; None once one does.
+    // Counts this node's first rosters while they name no other peer; None once one does.
     // Three span two re-registration intervals: a peer that re-registers within one interval
     // (a restarted bootnode, a node started beside this one) is named by the second at the
-    // latest, so this node joins through it (J2) and never alone with history (NW.37).
+    // latest, so this node joins through it and never alone with history.
     #[cfg(feature = "bootnode")]
     let mut self_only_rosters = Some(0u32);
 
@@ -365,18 +367,18 @@ fn start_tcp<F: ReplicaFactory>(
         transport,
         log_id,
     );
-    // Discovery names no member, so a node with no PEERS writes only once joined (NW.35).
+    // Discovery names no member, so a node with no PEERS writes only once joined.
     if members.len() == 1 && bootnode_url().is_some() {
         node.await_join();
     }
     (node, http_listener, http_port, listen_port)
 }
 
-/// The Zenoh path, 601c887's `start_zenoh` arm for arm. `LISTEN_PORT=0` with
+/// The Zenoh path. `LISTEN_PORT=0` with
 /// `PEERS_FILE` opens the session before the peers are known, so the session
 /// binds and keeps the kernel's port; a second, listening-less session dials
 /// the peers once they are read, because Zenoh 1.10.1 dials no peer after a
-/// session opens (NW.30).
+/// session opens.
 #[allow(clippy::too_many_arguments)]
 fn start_zenoh<F: ReplicaFactory>(
     factory: F,
@@ -434,8 +436,8 @@ fn start_zenoh<F: ReplicaFactory>(
             (transport, members, http_listener, http_port, listen_port)
         }
         Some(path) => {
-            // A client listens on no port: reserve one only to report it, as
-            // 601c887 does, and release it for the session.
+            // A client listens on no port: reserve one only to report it,
+            // and release it for the session.
             let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
                 .unwrap_or_else(|err| {
                     eprintln!("[{replica_id}] cannot reserve a replication port: {err}");
@@ -510,7 +512,7 @@ fn path_var(name: &str) -> Option<PathBuf> {
 
 /// The address the HTTP listener binds: `HTTP_BIND_ADDR`, or `0.0.0.0` when it
 /// is unset or empty. An address that does not parse ends the process, naming
-/// the variable, rather than falling back to any address (NW.11).
+/// the variable, rather than falling back to any address.
 fn http_bind_addr(replica_id: &str) -> IpAddr {
     match env::var("HTTP_BIND_ADDR") {
         Ok(raw) if raw.trim().is_empty() => IpAddr::V4(Ipv4Addr::UNSPECIFIED),

@@ -1,27 +1,29 @@
 //! The node: hosts logs by id, routes each frame to the log it names, filters
 //! frames for logs it does not host, and applies operations and batches
-//! (NW.31 design row S5a). No operation type and no Moirai: the replica behind
+//! No operation type and no Moirai: the replica behind
 //! every log is a [`ReplicaPort`](moirai_netstack::ReplicaPort).
 //!
-//! Catch-up and state transfer (row S5b) follow 601c887: a log with no
+//! Catch-up and state transfer: a log with no
 //! history asks one peer at a time for a state transfer, a log with history
 //! asks for a delta on every new link and on resume.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    time::{Duration, Instant},
+};
 
 use moirai_netstack::{LogId, LogPayload, Progress, ReplicaFactory, ReplicaPort, TransportMessage};
 use moirai_netstack_transport::transport::{CrdtTransport, PeerId, PeerStatus};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-/// 601c887's bound on one frame: a batch larger than this goes out one `Event`
+/// The bound on one frame: a batch larger than this goes out one `Event`
 /// per operation, so a peer that reads one frame per step is never handed a
 /// body it cannot take in one.
 const MAX_STATE_TRANSFER_BYTES: usize = 768 * 1024;
 
-/// 601c887's wait on one donor before asking the next, and before a fresh
+/// The wait on one donor before asking the next, and before a fresh
 /// round once every connected peer has been asked.
 const STATE_TRANSFER_RETRY: Duration = Duration::from_secs(2);
 
@@ -107,7 +109,7 @@ impl<R: ReplicaPort> Hosted<R> {
     }
 }
 
-/// One log's side of the state transfer, as 601c887's.
+/// One log's side of the state transfer.
 #[derive(Default)]
 struct TransferState {
     /// When the last `StateRequest` went out.
@@ -154,7 +156,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             logs: BTreeMap::from([(default_log.clone(), Hosted::new(replica))]),
             default_log,
             transport,
-            // Eight hex characters of a freshly minted id, as 601c887.
+            // Eight hex characters of a freshly minted id.
             incarnation: LogId::generate().as_str()[..8].to_string(),
             frames_not_hosted: 0,
             frames_malformed: 0,
@@ -543,9 +545,9 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
 
     /// Answer a delta request with a Batch carrying the replica's `ops_since`,
     /// then ask the sender back for a lead its frontier shows and this replica
-    /// lacks (388715b): the batch first so it catches up before the ask, once
+    /// lacks: the batch first so it catches up before the ask, once
     /// per lead, and never for a log with no history. A replica that does not
-    /// compare a frontier has nothing to ask back for (NW.31x D2).
+    /// compare a frontier has nothing to ask back for.
     fn answer_sync(&mut self, from: &PeerId, log_id: &LogId, since: &Value) {
         let Some(log) = self.logs.get_mut(log_id) else {
             self.note_filtered(log_id);
@@ -583,7 +585,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         }
     }
 
-    /// The answer to a state request for a hosted log, in 601c887's order.
+    /// The answer to a state request for a hosted log.
     fn state_answer(&mut self, requester: &str, log_id: &LogId) -> TransportMessage {
         let log = self
             .logs
@@ -606,7 +608,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         }
         match log.replica.state_transfer(requester) {
             None => unavailable("a state transfer is not offered by this replica".to_string()),
-            // The replica's bare reason, as model_node sends it (NW.31x D3).
+            // The replica's bare reason.
             Some(Err(reason)) => unavailable(reason),
             Some(Ok((snapshot, payload))) => TransportMessage::StateResponse {
                 snapshot,
@@ -659,7 +661,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
     /// Ask `peer` for a delta of every log that has history; a log with none
     /// waits for the transfer step, except the default log of a node awaiting
     /// its join, which asks `peer` for its state at once: before any broadcast
-    /// from `peer` gives it history and nothing left to ask (NW.37).
+    /// from `peer` gives it history and nothing left to ask.
     fn request_sync(&mut self, peer: &PeerId) {
         if self.awaiting_join.is_some()
             && let Some(log) = self.logs.get_mut(&self.default_log)
@@ -698,7 +700,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
 
     /// For every log with no history, ask one connected peer at a time for a
     /// state transfer, passing to the next after a refusal or
-    /// [`STATE_TRANSFER_RETRY`] of silence (601c887's retry_state_transfer).
+    /// [`STATE_TRANSFER_RETRY`] of silence.
     fn retry_state_transfer(&mut self) {
         let mut peers: Option<Vec<PeerId>> = None;
         let now = Instant::now();

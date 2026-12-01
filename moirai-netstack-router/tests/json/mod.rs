@@ -1,6 +1,5 @@
-//! NW.31h: the small JSON reader of `nw16b_router_config_l1.rs`, shared by
-//! `nw16b_router_pin_l0.rs` to read `cargo metadata`, so the router crate
-//! needs no JSON dependency.
+//! A small JSON reader, shared by router_config.rs and router_zenoh_pin.rs (which reads
+//! cargo metadata with it), so the router crate needs no JSON dependency.
 #![allow(dead_code)]
 
 #[derive(Clone, Debug, PartialEq)]

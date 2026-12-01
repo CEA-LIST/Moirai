@@ -14,7 +14,6 @@ moirai-netstack-node = { path = "../moirai-netstack-node" }
 moirai-netstack-transport = { path = "../moirai-netstack-transport", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-# 601c887's server; it is in the registry cache, so it resolves offline.
 tiny_http = "0.12"
 
 [dev-dependencies]

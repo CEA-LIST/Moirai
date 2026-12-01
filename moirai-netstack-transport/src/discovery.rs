@@ -19,11 +19,15 @@
 //! bootnode is slow or gone. So the poll runs on its own thread and hands
 //! rosters over an `mpsc` channel.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
+    time::Duration,
+};
 
 use serde::Deserialize;
 
@@ -126,7 +130,7 @@ impl Discovery {
                 match client
                     .post(&register_url)
                     // Keys in sorted order: serde_json's preserve_order may be on,
-                    // and the body must stay byte-equal to 853b46f's.
+                    // and the body must stay byte-equal across builds.
                     .json(&serde_json::json!({
                         "addr": config.advertise_addr,
                         "id": config.replica_id,

@@ -1,27 +1,30 @@
-//! The HTTP API for a [`Node`]: 601c887's generic routes over the node's
+//! The HTTP API for a [`Node`]: generic routes over the node's
 //! public API, plus an extension point through which an application adds its
-//! own routes (NW.31 design row S6). No operation type and no Moirai: the
+//! own routes. No operation type and no Moirai: the
 //! replica behind every log is a [`ReplicaPort`](moirai_netstack::ReplicaPort).
 //!
 //! [`HttpApi::start`] serves on its own thread, on the listener it is given;
 //! the application's event loop calls [`HttpApi::serve`], which carries the
 //! waiting requests out on the node and answers them.
 
-use std::collections::VecDeque;
-use std::fmt::{self, Display};
-use std::io::Cursor;
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    fmt::{self, Display},
+    io::Cursor,
+    net::TcpListener,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU8, Ordering},
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
+    thread,
+    time::Duration,
+};
 
 use moirai_netstack::{LogId, LogIdError, ReplicaFactory, ReplicaPort, decode_json};
 use moirai_netstack_node::{BatchOutcome, BatchResult, Node, OpResult};
 use moirai_netstack_transport::transport::{CrdtTransport, PeerStatus};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -176,7 +179,7 @@ impl HttpApi {
 struct Inner {
     replica_id: String,
     default_log: LogId,
-    /// How long a request waits for the event loop; 601c887's `REPLY_TIMEOUT`
+    /// How long a request waits for the event loop: `REPLY_TIMEOUT`,
     /// except in tests.
     timeout: Duration,
     /// Which browser origins are answered, read once at start.
@@ -230,7 +233,7 @@ enum Work {
 
 /// The 504 a request gets when the loop did not take it in time. For a
 /// submission it says nothing was applied and never will be; for a command
-/// that writes, 601c887's `{"success": false, "message": "timeout"}`.
+/// that writes, `{"success": false, "message": "timeout"}`.
 #[derive(Clone, Copy)]
 enum Expiry {
     Op,
@@ -609,7 +612,7 @@ fn models<F: ReplicaFactory, T: CrdtTransport>(node: &Node<F, T>) -> Value {
     json!({ "models": models, "seen": seen })
 }
 
-/// `GET /api/peers`, as 601c887's listing: id, status and buffer size.
+/// `GET /api/peers`: id, status and buffer size.
 fn peers<F: ReplicaFactory, T: CrdtTransport>(node: &Node<F, T>) -> Value {
     let transport = node.transport();
     let peers: Vec<Value> = transport
@@ -626,7 +629,7 @@ fn peers<F: ReplicaFactory, T: CrdtTransport>(node: &Node<F, T>) -> Value {
     json!({ "peers": peers })
 }
 
-/// 601c887's resume-all: every peer paused before the call, resumed through
+/// Resume all: every peer paused before the call, resumed through
 /// the node, which hands its buffer over and asks it for a delta.
 fn resume_all<F: ReplicaFactory, T: CrdtTransport>(node: &mut Node<F, T>) -> OpResult {
     let paused: Vec<String> = node
@@ -775,7 +778,7 @@ fn read_json<T: DeserializeOwned>(request: &mut Request, what: &str) -> Result<T
     decode_json(body.as_bytes()).map_err(|e| error(400, format!("Invalid {what} JSON: {e}")))
 }
 
-/// 601c887's per-operation cap, below the shared 1024: the transport frame and
+/// The per-operation nesting cap, below the shared 1024: the transport frame and
 /// the state transfer wrap an operation, so a deeper one would be applied here
 /// and undecodable at peers and joiners.
 const MAX_OPERATION_DEPTH: usize = 768;
@@ -798,8 +801,8 @@ fn read_batch(request: &mut Request) -> Result<BatchBody, Answer> {
     Ok(body)
 }
 
-/// Refuse an operation nested past [`MAX_OPERATION_DEPTH`], which 601c887 did
-/// on the raw text; the decoded value's containers nest the same way.
+/// Refuse an operation nested past [`MAX_OPERATION_DEPTH`], counted on the
+/// decoded value; the raw text and the decoded value's containers nest the same way.
 fn check_operation_depth(op: &Value, what: &str) -> Result<(), Answer> {
     let depth = depth(op);
     if depth > MAX_OPERATION_DEPTH {
@@ -1002,7 +1005,7 @@ impl Display for AllowedOrigin {
     }
 }
 
-/// The browser origins the API answers (NW.11).
+/// The browser origins the API answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OriginPolicy {
     allowed: Vec<AllowedOrigin>,

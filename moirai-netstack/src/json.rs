@@ -2,7 +2,7 @@
 
 use serde::de::{DeserializeOwned, Error as _};
 
-/// The deepest nesting 601c887 accepted, on frames and logs alike.
+/// The deepest nesting accepted, on frames and logs alike.
 pub(crate) const MAX_JSON_DEPTH: usize = 1024;
 
 /// Count containers without recursion or treating quoted brackets as structure.

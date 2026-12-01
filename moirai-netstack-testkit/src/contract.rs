@@ -1,11 +1,11 @@
-//! The port-level contract suite (NW.31c). Each case is generic over a
+//! The port-level contract suite. Each case is generic over a
 //! [`ReplicaFactory`] and panics on a violation; it reads only the port.
 
 use moirai_netstack::{ReplicaFactory, ReplicaPort};
 use serde_json::Value;
 
-const LOG: &str = "nw31c-log";
-const LOG_OTHER: &str = "nw31c-other-log";
+const LOG: &str = "contract-log";
+const LOG_OTHER: &str = "contract-other-log";
 
 /// What a case feeds the replica it is given.
 pub struct Inputs {

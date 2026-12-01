@@ -1,17 +1,21 @@
-//! The node-level contract cases (NW.31 design row S5b). Each case is generic
+//! The node-level contract cases. Each case is generic
 //! over a [`ReplicaFactory`], builds its nodes with `make()` over
 //! DirectTransport on 127.0.0.1:0, bounds every wait at 30 s and panics on a
 //! violation. It assumes `inputs.ops` commute, so a converged state equals one
 //! fresh replica that submitted them all.
 
-use std::net::TcpListener;
-use std::time::{Duration, Instant};
+use std::{
+    net::TcpListener,
+    time::{Duration, Instant},
+};
 
 use moirai_netstack::{LogId, ReplicaFactory, ReplicaPort, TransportMessage};
 use moirai_netstack_node::{BatchOutcome, Node};
-use moirai_netstack_transport::HashMap;
-use moirai_netstack_transport::direct_transport::DirectTransport;
-use moirai_netstack_transport::transport::{CrdtTransport, PeerId, PeerInfo, TransportResult};
+use moirai_netstack_transport::{
+    HashMap,
+    direct_transport::DirectTransport,
+    transport::{CrdtTransport, PeerId, PeerInfo, TransportResult},
+};
 use serde_json::Value;
 
 use crate::contract::Inputs;

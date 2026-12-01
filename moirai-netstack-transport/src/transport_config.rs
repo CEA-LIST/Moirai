@@ -1,8 +1,7 @@
 //! Which transport a node runs on, and how its Zenoh session is configured.
 //!
 //! Read from the variables a node already takes, plus `MOIRAI_TRANSPORT` and
-//! a few `ZENOH_*` ones (NW.14 note, vault `spec/Zenoh transport, peer-to-peer
-//! and router.md`, sections 4 and 6):
+//! a few `ZENOH_*` ones:
 //!
 //! | Variable | Meaning |
 //! |---|---|
@@ -15,7 +14,7 @@
 //! | `ZENOH_CONFIG` | a Zenoh configuration file, used as is |
 //! | `BOOTNODE_URL` | refused under Zenoh, which finds its peers without one |
 //!
-//! `ZENOH_REGION` (NW.16e, the NW.16c note's Layout R) is the node's
+//! `ZENOH_REGION` is the node's
 //! `region_name`: a router given `ROUTER_REGIONS` introduces the peers of one
 //! region to each other and forwards between regions. It needs `ZENOH_ROUTER`
 //! in peer mode and is refused beside `PEERS` (a peer of another region
@@ -38,19 +37,19 @@ pub enum TransportKind {
     Tcp,
     /// `crate::zenoh_transport::ZenohTransport`: Zenoh sessions, one per
     /// node, and a second when it dials the peers named after its port was
-    /// reported (NW.30).
+    /// reported.
     Zenoh,
 }
 
-/// The transport a node runs on when `MOIRAI_TRANSPORT` is unset: Zenoh on
-/// this branch since NW.19 (note section 8). A build without this crate's
+/// The transport a node runs on when `MOIRAI_TRANSPORT` is unset: Zenoh.
+/// A build without this crate's
 /// `zenoh` feature refuses it at start, naming `MOIRAI_TRANSPORT=tcp`.
 pub const DEFAULT_TRANSPORT: TransportKind = TransportKind::Zenoh;
 
 /// The multicast group and port a node scouts on with
 /// `ZENOH_SCOUTING=multicast`. Zenoh's group, not Zenoh's port: 7446 is the
-/// one Ledgera's stock configuration scouts on, and a Moirai node must never
-/// answer a Ledgera scout (note 6.1).
+/// one every stock Zenoh configuration scouts on, and a Moirai node must never
+/// answer another application's scout.
 pub const MOIRAI_SCOUTING_ADDRESS: &str = "224.0.0.224:7450";
 
 /// How long, in microseconds, a blocking put may wait for a free batch
@@ -59,9 +58,8 @@ pub const MOIRAI_SCOUTING_ADDRESS: &str = "224.0.0.224:7450";
 ///
 /// Every put of `crate::zenoh_transport::ZenohTransport` blocks, and Zenoh
 /// gives a message one deadline from its first wait, never moved, so this
-/// bounds the time to queue a whole state transfer. The largest one
-/// `model_node` sends at this cut was measured at 1,217,035 bytes (vault
-/// `spec/items/NW.16a.md`, section 7a); 30 s carries it on a link of about
+/// bounds the time to queue a whole state transfer. A state transfer
+/// of 1,217,035 bytes was measured in a real model; 30 s carries it on a link of about
 /// 0.32 Mbit/s, where Zenoh's default of 5 s needs about 1.95 Mbit/s.
 pub const WAIT_BEFORE_CLOSE_US: u64 = 30_000_000;
 

@@ -1,5 +1,5 @@
 //! A toy replica for `moirai-netstack` and the port-level contract suite
-//! every adapter runs (NW.31c). The toy is a grow-only set with no Moirai.
+//! every adapter runs. The toy is a grow-only set with no Moirai.
 
 use std::collections::{BTreeMap, BTreeSet};
 

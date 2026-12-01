@@ -52,16 +52,17 @@
 
 mod registry;
 
-use std::env;
-use std::io::Read;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::{
+    env,
+    io::Read,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
+use registry::Registry;
 use serde::Deserialize;
 use serde_json::json;
 use tiny_http::{Header, Method, Request, Response, Server};
-
-use registry::Registry;
 
 #[derive(Debug, Deserialize)]
 struct RegisterBody {

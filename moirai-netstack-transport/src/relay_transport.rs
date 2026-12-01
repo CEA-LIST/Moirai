@@ -40,22 +40,28 @@
 //!
 //! [`DirectTransport`]: crate::direct_transport::DirectTransport
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::thread;
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    io::{BufRead, BufReader, Write},
+    net::TcpStream,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
+    thread,
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 
-use crate::transport::{
-    CrdtTransport, PeerId, PeerInfo, PeerStatus, TransportError, TransportMessage, TransportResult,
-    dial, write_frame,
+use crate::{
+    HashMap, HashSet,
+    transport::{
+        CrdtTransport, PeerId, PeerInfo, PeerStatus, TransportError, TransportMessage,
+        TransportResult, dial, write_frame,
+    },
 };
-use crate::{HashMap, HashSet};
 
 /// The longest frame this transport writes whole: under the relay's
 /// `MAX_FRAME_BYTES` (1 MiB), with room for the envelope around the message.
