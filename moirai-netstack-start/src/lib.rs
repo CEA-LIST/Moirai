@@ -249,8 +249,12 @@ where
     #[cfg(not(feature = "bootnode"))]
     let mut routes = routes;
 
+    // J1 counts this node's first rosters while they name no other peer; None once one does.
+    // Three span two re-registration intervals: a peer that re-registers within one interval
+    // (a restarted bootnode, a node started beside this one) is named by the second at the
+    // latest, so this node joins through it (J2) and never alone with history (NW.37).
     #[cfg(feature = "bootnode")]
-    let mut first_roster = true;
+    let mut self_only_rosters = Some(0u32);
 
     #[cfg(feature = "bootnode")]
     let mut routes = LauncherRoutes {
@@ -268,10 +272,12 @@ where
         if let Some(discovery) = &routes.discovery
             && let Some(roster) = discovery.latest_roster()
         {
-            if std::mem::take(&mut first_roster)
-                && roster.peers.iter().all(|peer| peer.id == replica_id)
-            {
-                node.join("its first roster names no other peer");
+            if let Some(seen) = self_only_rosters {
+                let alone = roster.peers.iter().all(|peer| peer.id == replica_id);
+                self_only_rosters = (alone && seen + 1 < 3).then_some(seen + 1);
+                if alone && seen + 1 == 3 {
+                    node.join("its first three rosters name no other peer");
+                }
             }
             if let Some(relay) = &roster.relay {
                 node.transport_mut().set_relay(discovery.session(), relay);

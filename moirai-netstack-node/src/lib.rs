@@ -27,7 +27,7 @@ const STATE_TRANSFER_RETRY: Duration = Duration::from_secs(2);
 
 /// The refusal of a local write on the default log before the node has joined.
 const NOT_JOINED: &str = "this node has not joined its session yet: a node that knows its peers \
-     only from discovery accepts writes once its first roster names no other peer or it has \
+     only from discovery accepts writes once its first three rosters name no other peer or it has \
      exchanged state with a peer; nothing was applied";
 
 /// The answer to one operation.
@@ -635,8 +635,20 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
     }
 
     /// Ask `peer` for a delta of every log that has history; a log with none
-    /// waits for the transfer step.
+    /// waits for the transfer step, except the default log of a node awaiting
+    /// its join, which asks `peer` for its state at once: before any broadcast
+    /// from `peer` gives it history and nothing left to ask (NW.37).
     fn request_sync(&mut self, peer: &PeerId) {
+        if self.awaiting_join.is_some()
+            && let Some(log) = self.logs.get_mut(&self.default_log)
+            && log.has_no_history()
+        {
+            log.transfer.donors_tried.push(peer.clone());
+            log.transfer.donor = Some(peer.clone());
+            log.transfer.last_request = Some(Instant::now());
+            let (id, log_id) = (self.replica_id.clone(), self.default_log.clone());
+            self.send(peer, TransportMessage::StateRequest { id, log_id });
+        }
         let wants_delta: Vec<LogId> = self
             .logs
             .iter()
