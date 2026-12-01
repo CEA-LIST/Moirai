@@ -66,7 +66,7 @@ sub() { # name log code allowed-fail-regex check...
 
 # 0
 if on oracle_unchanged; then
-  SPEC=${GV09_SPEC:-$(git log -1 --format=%H --grep='^GV\.09 oracle' -- "$HERE")}
+  SPEC=${GV09_SPEC:-$(git log -1 --format=%H --grep='^GV\.09 oracle')}
   if [ -z "$SPEC" ]; then bad oracle_unchanged "no GV.09 oracle commit"
   else
     t=$({ git diff --name-only "$SPEC" -- tests '*/tests/*'; git ls-files --others --exclude-standard -- tests '*/tests/*'; } | sort -u)
