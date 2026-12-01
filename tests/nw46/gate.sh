@@ -96,7 +96,7 @@ if on resume; then
     || { echo "SETUP: a binary does not build: $(grep -E '^error' -A3 "$OUT/build.log" | head -n 6)"; exit 2; }
   sha256sum "$T/examples/model_node" "$T/moirai-router" > "$OUT/binaries.sha256"
   MOIRAI_E2E_INTERP_NODE_BIN=$T/examples/model_node MOIRAI_E2E_ROUTER_BIN=$T/moirai-router \
-    cargo_nodes test -j 2 --locked -p moirai-interp --features network --test resume_two_way_l3 -- --test-threads=1 > "$OUT/resume.log" 2>&1; code=$?
+    cargo_nodes test -j 2 --locked -p moirai-interp --features network --test resume_two_way_l3 -- --test-threads=1 --show-output > "$OUT/resume.log" 2>&1; code=$?  # --show-output: a passing test's CHECK lines too, each at a line start
   grep -q '^error\[' "$OUT/resume.log" && { echo "SETUP: the resume test does not build: $(grep -E '^error' -A3 "$OUT/resume.log" | head -n 6)"; exit 2; }
   grep -qE '^RESUME HARNESS ERROR' "$OUT/resume.log" && { echo "SETUP: $(grep -E '^RESUME HARNESS ERROR' "$OUT/resume.log" | head -n 3 | cut -c1-400)"; exit 2; }
   grep -E '^RESUME CHECK ' "$OUT/resume.log" | cut -c1-400 | sed 's/^/  /'
