@@ -526,8 +526,8 @@ impl InterpReplica {
             .map(|(event, cut)| envelope(event, cut))
             .collect();
         match &self.gate {
-            Some(gate) => gate.authenticator.attest_batch(&envelopes),
-            None => Namer.attest_batch(&envelopes),
+            Some(gate) => gate.authenticator.attest_batch_for(&self.log, &envelopes),
+            None => Namer.attest_batch_for(&self.log, &envelopes),
         }
     }
 
@@ -700,8 +700,8 @@ impl ReplicaPort for InterpReplica {
         };
         if let Some(gate) = &mut self.gate {
             let unsigned = envelope(&event, &cut);
-            cut.signature = gate.authenticator.sign(&unsigned);
-            let name = gate.authenticator.digest(&unsigned);
+            cut.signature = gate.authenticator.sign_for(&self.log, &unsigned);
+            let name = gate.authenticator.digest_for(&self.log, &unsigned);
             let key = (event.id().origin_id().0.clone(), event.id().seq());
             gate.cuts.insert(key, (cut.clone(), name));
         }

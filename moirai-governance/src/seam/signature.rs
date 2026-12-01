@@ -328,6 +328,35 @@ pub trait EventAuthenticator<O>: Debug {
     fn attest_batch(&self, events: &[Envelope<O>]) -> Vec<Attestation> {
         events.iter().map(|event| self.attest(event)).collect()
     }
+
+    /// Sign `event` as an operation of the log `log_id`, the issuing log's
+    /// own: the log-bound v2 preimage (DT.167 decision 4), so an operation
+    /// moved to another log does not verify there. The methods above keep the
+    /// log-less v1 bytes; no replica calls them. `None` by default.
+    fn sign_for(&self, _log_id: &str, _event: &Envelope<O>) -> Option<EventSignature> {
+        None
+    }
+
+    /// The name of `event` as an operation of the log `log_id`. `None` by
+    /// default.
+    fn digest_for(&self, _log_id: &str, _event: &Envelope<O>) -> Option<Hash> {
+        None
+    }
+
+    /// Both answers about `event` as an operation of the log `log_id`, the
+    /// receiving log's own and never the envelope's. Unproven and unnamed by
+    /// default.
+    fn attest_for(&self, _log_id: &str, _event: &Envelope<O>) -> Attestation {
+        Attestation::default()
+    }
+
+    /// [`EventAuthenticator::attest_for`] over a frame, answered positionally.
+    fn attest_batch_for(&self, log_id: &str, events: &[Envelope<O>]) -> Vec<Attestation> {
+        events
+            .iter()
+            .map(|event| self.attest_for(log_id, event))
+            .collect()
+    }
 }
 
 /// The authenticator a replica has when nobody has given it one.

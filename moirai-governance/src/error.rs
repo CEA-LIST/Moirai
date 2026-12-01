@@ -50,6 +50,15 @@ pub enum GovernanceError {
         context: &'static str,
     },
 
+    /// A signed operation names a principal that is no key's display id
+    /// (runtime-signed build): one JSON form for a key, the 64-hex id.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    #[error("`{id}` is not a key: a key is written as its 64-character lowercase hex display id")]
+    NotAKeyId {
+        /// The principal as it arrived.
+        id: String,
+    },
+
     /// An operation names a predecessor the DAG does not hold.
     ///
     /// This is a *local* statement about one DAG, not a verdict on the

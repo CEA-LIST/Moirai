@@ -54,7 +54,9 @@ use ed25519_dalek::SIGNATURE_LENGTH;
 use moirai_protocol::clock::version_vector::Version;
 use serde::Serialize;
 
-use crate::encoding::{CanonicalWriter, MODEL_DOMAIN, digest};
+use crate::encoding::{
+    CanonicalWriter, MODEL_DOMAIN, MODEL_V2_DOMAIN, MODEL_V2_ENCODING_VERSION, digest,
+};
 #[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use crate::key::{PublicKey, ReplicaKeypair, Signature};
 use crate::seam::{
@@ -205,46 +207,87 @@ where
         // Built once, here, and borrowed by everything below: it is what the
         // digest hashes and what the signature is checked over.
         let preimages: Vec<Option<Vec<u8>>> = events.iter().map(model_preimage).collect();
-
-        let mut attested = Vec::with_capacity(events.len());
-        let mut messages: Vec<&[u8]> = Vec::new();
-        let mut signatures = Vec::new();
-        let mut keys = Vec::new();
-        let mut open: Vec<usize> = Vec::new();
-
-        for (at, (event, preimage)) in events.iter().zip(&preimages).enumerate() {
-            let digest = preimage.as_deref().map(digest);
-            let authorship = match claim(event, preimage.as_deref()) {
-                Claim::Settled(authorship) => authorship,
-                Claim::Open { author, signature } => {
-                    messages.push(preimage.as_deref().unwrap_or_default());
-                    signatures.push(signature);
-                    keys.push(author);
-                    open.push(at);
-                    // Overwritten below, and `Refuted` rather than `Proven`
-                    // meanwhile: an arm that failed to reach the arithmetic must
-                    // refuse rather than admit.
-                    Authorship::Refuted
-                }
-            };
-            attested.push(Attestation { authorship, digest });
-        }
-
-        let together =
-            open.len() >= BATCH_FLOOR && crate::key::verify_batch(&messages, &signatures, &keys);
-        for (nth, at) in open.iter().enumerate() {
-            let proven = together
-                || keys
-                    .get(nth)
-                    .zip(messages.get(nth))
-                    .zip(signatures.get(nth))
-                    .is_some_and(|((key, message), signature)| key.verify(message, signature));
-            if proven && let Some(one) = attested.get_mut(*at) {
-                one.authorship = Authorship::Proven;
-            }
-        }
-        attested
+        attest_preimages(events, &preimages)
     }
+
+    /// [`ModelSigner::sign`] over the log-bound v2 preimage, `log_id` the
+    /// issuing log's own.
+    fn sign_for(&self, log_id: &str, event: &Envelope<O>) -> Option<EventSignature> {
+        let keypair = self.keypair.as_ref()?;
+        let preimage = model_preimage_for(log_id, event)?;
+        Some(EventSignature::from_parts(
+            *keypair.key().as_bytes(),
+            keypair.sign(&preimage).to_bytes(),
+        ))
+    }
+
+    /// SHA-256 of the log-bound v2 preimage: an operation's name on `log_id`.
+    fn digest_for(&self, log_id: &str, event: &Envelope<O>) -> Option<Hash> {
+        model_preimage_for(log_id, event).as_deref().map(digest)
+    }
+
+    /// [`ModelSigner::attest`] over the log-bound v2 preimage, `log_id` the
+    /// receiving log's own.
+    fn attest_for(&self, log_id: &str, event: &Envelope<O>) -> Attestation {
+        let preimage = model_preimage_for(log_id, event);
+        Attestation {
+            authorship: settle(event, preimage.as_deref()),
+            digest: preimage.as_deref().map(digest),
+        }
+    }
+
+    /// [`ModelSigner::attest_batch`] over the log-bound v2 preimage.
+    fn attest_batch_for(&self, log_id: &str, events: &[Envelope<O>]) -> Vec<Attestation> {
+        let preimages: Vec<Option<Vec<u8>>> = events
+            .iter()
+            .map(|event| model_preimage_for(log_id, event))
+            .collect();
+        attest_preimages(events, &preimages)
+    }
+}
+
+/// The batch half of [`ModelSigner::attest_batch`], over preimages its caller
+/// built: the same refusals per claim, then the curve once for the frame.
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
+fn attest_preimages<O>(events: &[Envelope<O>], preimages: &[Option<Vec<u8>>]) -> Vec<Attestation> {
+    let mut attested = Vec::with_capacity(events.len());
+    let mut messages: Vec<&[u8]> = Vec::new();
+    let mut signatures = Vec::new();
+    let mut keys = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+
+    for (at, (event, preimage)) in events.iter().zip(preimages).enumerate() {
+        let digest = preimage.as_deref().map(digest);
+        let authorship = match claim(event, preimage.as_deref()) {
+            Claim::Settled(authorship) => authorship,
+            Claim::Open { author, signature } => {
+                messages.push(preimage.as_deref().unwrap_or_default());
+                signatures.push(signature);
+                keys.push(author);
+                open.push(at);
+                // Overwritten below, and `Refuted` rather than `Proven`
+                // meanwhile: an arm that failed to reach the arithmetic must
+                // refuse rather than admit.
+                Authorship::Refuted
+            }
+        };
+        attested.push(Attestation { authorship, digest });
+    }
+
+    let together =
+        open.len() >= BATCH_FLOOR && crate::key::verify_batch(&messages, &signatures, &keys);
+    for (nth, at) in open.iter().enumerate() {
+        let proven = together
+            || keys
+                .get(nth)
+                .zip(messages.get(nth))
+                .zip(signatures.get(nth))
+                .is_some_and(|((key, message), signature)| key.verify(message, signature));
+        if proven && let Some(one) = attested.get_mut(*at) {
+            one.authorship = Authorship::Proven;
+        }
+    }
+    attested
 }
 
 /// The key-free authenticator the lite plane MUST ship: it names operations
@@ -301,6 +344,20 @@ where
         Attestation {
             authorship: Authorship::Unproven,
             digest: EventAuthenticator::<O>::digest(self, event),
+        }
+    }
+
+    /// SHA-256 of the log-bound v2 preimage, as [`ModelSigner`] names an
+    /// operation of the log `log_id`.
+    fn digest_for(&self, log_id: &str, event: &Envelope<O>) -> Option<Hash> {
+        model_preimage_for(log_id, event).as_deref().map(digest)
+    }
+
+    /// Unproven, and named by the log-bound v2 preimage.
+    fn attest_for(&self, log_id: &str, event: &Envelope<O>) -> Attestation {
+        Attestation {
+            authorship: Authorship::Unproven,
+            digest: EventAuthenticator::<O>::digest_for(self, log_id, event),
         }
     }
 }
@@ -424,6 +481,33 @@ fn model_preimage<O>(event: &Envelope<O>) -> Option<Vec<u8>>
 where
     O: Serialize,
 {
+    let mut out = CanonicalWriter::for_domain(MODEL_DOMAIN);
+    write_operation(&mut out, event)?;
+    Some(out.finish())
+}
+
+/// The log-bound v2 bytes a model operation is signed and named over (DT.167
+/// decision 4, the Detune line's 3699283): `moirai/model/v2\0`, the byte `1`
+/// in every build, the length-prefixed text of `log_id` (the log that issues
+/// or receives the operation, never the envelope's), then [`model_preimage`]'s
+/// fields unchanged.
+fn model_preimage_for<O>(log_id: &str, event: &Envelope<O>) -> Option<Vec<u8>>
+where
+    O: Serialize,
+{
+    let mut out = CanonicalWriter::for_domain_version(MODEL_V2_DOMAIN, MODEL_V2_ENCODING_VERSION);
+    out.str(log_id);
+    write_operation(&mut out, event)?;
+    Some(out.finish())
+}
+
+/// The fields of a model preimage after its header: origin, sequence, Lamport
+/// stamp, version, gref heads, predecessors and payload. `None` when the
+/// origin does not resolve or the payload does not encode.
+fn write_operation<O>(out: &mut CanonicalWriter, event: &Envelope<O>) -> Option<()>
+where
+    O: Serialize,
+{
     let origin = event
         .id()
         .resolver()
@@ -431,15 +515,14 @@ where
         .map(|id| id.0.clone())?;
     let payload = serde_json::to_vec(event.op()).ok()?;
 
-    let mut out = CanonicalWriter::for_domain(MODEL_DOMAIN);
     out.str(&origin);
     out.u64(event.id().seq() as u64);
     out.u64(event.lamport().val() as u64);
-    write_version(&mut out, event.version());
+    write_version(out, event.version());
     out.hashes(event.gref().heads());
     out.hashes(&canonical(event.predecessors()));
     out.bytes(&payload);
-    Some(out.finish())
+    Some(())
 }
 
 /// A version vector as `(replica id, sequence)` pairs, sorted by id and with the

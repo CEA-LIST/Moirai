@@ -91,6 +91,11 @@ mod lite {
         /// bytes instead; the encoding-domain bump keeps the two hash spaces
         /// apart, so the difference can never be observed across modes.
         fn write_canonical(&self, out: &mut CanonicalWriter) {
+            // A signed preimage writes the key bytes instead (M1).
+            #[cfg(all(feature = "signing", not(test)))]
+            if out.key(&self.0) {
+                return;
+            }
             out.str(&self.0);
         }
     }

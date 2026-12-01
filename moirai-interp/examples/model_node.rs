@@ -870,7 +870,10 @@ impl Plane {
         if Self::signed(node, gov) && PublicKey::from_display_id(&principal).is_none() {
             return error(
                 400,
-                format!("principal `{principal}` is not a key's display id"),
+                format!(
+                    "principal `{principal}` is not a key: a key is written as its 64-character \
+                     lowercase hex display id"
+                ),
             );
         }
         let Some(principal) = Principal::new(principal) else {
@@ -2471,11 +2474,78 @@ fn node_key() -> Option<ReplicaKeypair> {
         .map(|seed| ReplicaKeypair::from_phrase(&seed))
 }
 
-/// gov_bootstrap's printed document; its other fields are the rig's.
-#[derive(Deserialize)]
-struct Minted {
-    genesis: SignedGovOp,
-    ops: Vec<SignedGovOp>,
+/// gov_bootstrap's printed document (`genesis` and `ops`; its other fields are
+/// the rig's), or one genesis op alone: the genesis and ops, or why not. A
+/// refusal names the failing operation by position (`genesis` or `ops[i]`)
+/// and, past decoding, by its hash, and the step that refused it (decode,
+/// signature, fold); only the genesis's is called foreign (GV.09).
+fn minted(path: &Path, mode: &str) -> Result<(GenesisCertificate, Vec<SignedGovOp>), String> {
+    let foreign = |why: String| format!("is not a {mode} genesis: {why}");
+    let text = std::fs::read_to_string(path).map_err(|e| foreign(e.to_string()))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| foreign(format!("genesis fails at decode: {e}")))?;
+    let (genesis, ops) = match value {
+        Value::Object(mut doc) if doc.contains_key("genesis") => match doc.remove("ops") {
+            Some(Value::Array(ops)) => (doc.remove("genesis").unwrap_or_default(), ops),
+            _ => return Err(foreign("ops fails at decode: not a list".to_owned())),
+        },
+        op => (op, Vec::new()),
+    };
+    let op = decode_op(genesis)
+        .map_err(|(step, why)| foreign(format!("genesis fails at {step}: {why}")))?;
+    if op.is_signed() != (mode == "signed") {
+        let other = if mode == "signed" { "lite" } else { "signed" };
+        return Err(foreign(format!(
+            "it is a {other} genesis (gov_bootstrap --mode {mode} mints a {mode} one)"
+        )));
+    }
+    let hash = *op.hash();
+    let genesis = GenesisCertificate::from_signed(op)
+        .map_err(|e| foreign(format!("genesis {hash} fails at fold: {e}")))?;
+    let in_ops = |why: String| format!("is refused under MOIRAI_GOVERNANCE={mode}: {why}");
+    let ops = ops
+        .into_iter()
+        .enumerate()
+        .map(|(at, op)| {
+            decode_op(op).map_err(|(step, why)| in_ops(format!("ops[{at}] fails at {step}: {why}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let merged = SharedPlane::from_genesis(genesis.clone()).merge(ops.clone());
+    if merged.refused().is_empty() && merged.is_complete() {
+        return Ok((genesis, ops));
+    }
+    let why = format!(
+        "its ops do not all apply to its genesis ({} refused, {} missing)",
+        merged.refused().len(),
+        merged.missing().len()
+    );
+    // The first op refused, or parked on a predecessor nobody holds.
+    let failing = ops.iter().enumerate().find(|(_, op)| {
+        merged.refused().contains(op.hash())
+            || op
+                .predecessors()
+                .iter()
+                .any(|p| merged.missing().contains(p))
+    });
+    Err(in_ops(match failing {
+        Some((at, op)) => format!("ops[{at}] {} fails at fold: {why}", op.hash()),
+        None => why,
+    }))
+}
+
+/// One governance op of a genesis file, or the step that refused it and why.
+fn decode_op(op: Value) -> Result<SignedGovOp, (&'static str, String)> {
+    serde_json::from_value(op).map_err(|e| {
+        let why = e.to_string();
+        // shortcut: the codec reports through serde, so a signature that fails is told by
+        // GovernanceError::InvalidSignature's text; a typed codec error if a second reader needs it.
+        let step = if why.contains("does not verify") {
+            "signature"
+        } else {
+            "decode"
+        };
+        (step, why)
+    })
 }
 
 /// `MOIRAI_GOVERNANCE` and its genesis, read before anything binds: the
@@ -2510,45 +2580,12 @@ fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)
                     ),
                 );
             };
-            let (genesis, ops) = std::fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()))
-                .and_then(|value| {
-                    if value.get("genesis").is_some() {
-                        serde_json::from_value::<Minted>(value).map(|m| (m.genesis, m.ops))
-                    } else {
-                        serde_json::from_value::<SignedGovOp>(value).map(|op| (op, Vec::new()))
-                    }
-                    .map_err(|e| e.to_string())
-                })
-                .and_then(|(op, ops)| {
-                    if op.is_signed() != signed {
-                        let other = if signed { "lite" } else { "signed" };
-                        return Err(format!(
-                            "it is a {other} genesis (gov_bootstrap --mode {mode} mints a {mode} one)"
-                        ));
-                    }
-                    let genesis = GenesisCertificate::from_signed(op).map_err(|e| e.to_string())?;
-                    let merged = SharedPlane::from_genesis(genesis.clone()).merge(ops.clone());
-                    if merged.refused().is_empty() && merged.is_complete() {
-                        Ok((genesis, ops))
-                    } else {
-                        Err(format!(
-                            "its ops do not all apply to its genesis ({} refused, {} missing)",
-                            merged.refused().len(),
-                            merged.missing().len()
-                        ))
-                    }
-                })
-                .unwrap_or_else(|why| {
-                    refuse(
-                        replica_id,
-                        format!(
-                            "MOIRAI_GOVERNANCE_GENESIS `{}` is not a {mode} genesis: {why}",
-                            path.display()
-                        ),
-                    )
-                });
+            let (genesis, ops) = minted(&path, mode).unwrap_or_else(|why| {
+                refuse(
+                    replica_id,
+                    format!("MOIRAI_GOVERNANCE_GENESIS `{}` {why}", path.display()),
+                )
+            });
             let session = genesis.session_id().to_string();
             if let Ok(claimed) = env::var("SESSION_ID")
                 && claimed != session

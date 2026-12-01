@@ -452,7 +452,13 @@ impl SignedGovOp {
         signature: Signature,
     ) -> Result<Self, GovernanceError> {
         let predecessors = canonical_predecessors(predecessors);
-        let preimage = preimage_in(CanonicalWriter::signed(), &op, &predecessors, &author);
+        let mut out = CanonicalWriter::signed();
+        write_preimage(&mut out, &op, &predecessors, &author);
+        // One JSON form for a key (GV.09): every principal is a key's 64-hex id.
+        if let Some(id) = out.not_a_key() {
+            return Err(GovernanceError::NotAKeyId { id: id.to_owned() });
+        }
+        let preimage = out.finish();
         let hash = digest(&preimage);
         let key = crate::PublicKey::from_display_id(&author.display_id()).ok_or(
             GovernanceError::MalformedPublicKey {
@@ -527,10 +533,20 @@ fn preimage_in(
     predecessors: &[Hash],
     author: &Principal,
 ) -> Vec<u8> {
-    author.write_canonical(&mut out);
-    out.hashes(predecessors);
-    op.write_canonical(&mut out);
+    write_preimage(&mut out, op, predecessors, author);
     out.finish()
+}
+
+/// The fields of [`preimage`], in its order, after the domain.
+fn write_preimage(
+    out: &mut CanonicalWriter,
+    op: &GovOp,
+    predecessors: &[Hash],
+    author: &Principal,
+) {
+    author.write_canonical(out);
+    out.hashes(predecessors);
+    op.write_canonical(out);
 }
 
 #[cfg(test)]

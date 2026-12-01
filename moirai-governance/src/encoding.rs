@@ -57,6 +57,16 @@ const SIGNED_DOMAIN: &[u8] = b"moirai/governance/v1\0";
 /// ordinary work into an admission it never authored.
 pub(crate) const MODEL_DOMAIN: &[u8] = b"moirai/model/v1\0";
 
+/// Domain separator of the log-bound model preimage (DT.167 decision 4, the
+/// Detune line's 3699283): its third field is the log id the operation is
+/// issued or received on, so an operation moved to another log neither
+/// verifies nor keeps its name there.
+pub(crate) const MODEL_V2_DOMAIN: &[u8] = b"moirai/model/v2\0";
+
+/// The encoding byte of [`MODEL_V2_DOMAIN`]: `1` in every build, where
+/// [`ENCODING_VERSION`] differs between them.
+pub(crate) const MODEL_V2_ENCODING_VERSION: u8 = 1;
+
 /// An append-only buffer that writes values in a self-delimiting form.
 ///
 /// # Why not `serde_json`, which is already in the workspace
@@ -76,6 +86,13 @@ pub(crate) const MODEL_DOMAIN: &[u8] = b"moirai/model/v1\0";
 #[derive(Debug, Default)]
 pub(crate) struct CanonicalWriter {
     buf: Vec<u8>,
+    /// A signed preimage (runtime-signed build): a principal is written as its
+    /// 32 key bytes, as the Detune line and `gov-crypto` write it (M1).
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    keys: bool,
+    /// The first principal of a signed preimage that is no key's display id.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    not_a_key: Option<String>,
 }
 
 impl CanonicalWriter {
@@ -88,7 +105,10 @@ impl CanonicalWriter {
     /// Start a signed governance preimage (runtime-signed build).
     #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
     pub(crate) fn signed() -> Self {
-        let mut writer = Self::default();
+        let mut writer = Self {
+            keys: true,
+            ..Self::default()
+        };
         writer.raw(SIGNED_DOMAIN);
         writer.u8(1); // the signed build's ENCODING_VERSION
         writer
@@ -100,12 +120,41 @@ impl CanonicalWriter {
     /// the first thing in the buffer precisely so that no reader has to get to
     /// the end to know which kind of thing it is holding.
     pub(crate) fn for_domain(domain: &[u8]) -> Self {
-        let mut writer = Self {
-            buf: Vec::with_capacity(128),
-        };
+        Self::for_domain_version(domain, ENCODING_VERSION)
+    }
+
+    /// Start a preimage under an explicit domain separator and encoding byte,
+    /// for a domain whose byte does not follow the build ([`MODEL_V2_DOMAIN`]).
+    pub(crate) fn for_domain_version(domain: &[u8], version: u8) -> Self {
+        let mut writer = Self::default();
+        writer.buf.reserve(128);
         writer.raw(domain);
-        writer.u8(ENCODING_VERSION);
+        writer.u8(version);
         writer
+    }
+
+    /// A principal of a signed preimage: its 32 key bytes. One that is no
+    /// key's display id is written as a string and kept for
+    /// [`CanonicalWriter::not_a_key`], so the caller refuses it.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    pub(crate) fn key(&mut self, id: &str) -> bool {
+        if !self.keys {
+            return false;
+        }
+        match crate::key::PublicKey::from_display_id(id) {
+            Some(key) => self.fixed(key.as_bytes()),
+            None => {
+                self.not_a_key.get_or_insert_with(|| id.to_owned());
+                self.str(id);
+            }
+        }
+        true
+    }
+
+    /// The first principal of a signed preimage that was no key's display id.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    pub(crate) fn not_a_key(&self) -> Option<&str> {
+        self.not_a_key.as_deref()
     }
 
     /// A single byte: a variant tag, a role, a boolean.
