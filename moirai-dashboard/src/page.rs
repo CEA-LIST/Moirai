@@ -8,6 +8,10 @@
 //! It is also the only renderer. The initial paint and every subsequent update
 //! consume the same `snapshot` shape, so there is no second code path that can
 //! drift from the streaming one.
+//!
+//! It shows only what the launcher's seven-field record and metrics post carry: the
+//! applied, redundant, reset and superseded chips, the outcome colours and the
+//! known, stable, retained and applied columns of a wider record are left out.
 
 pub const PAGE: &str = r##"<!doctype html>
 <html lang="en">
