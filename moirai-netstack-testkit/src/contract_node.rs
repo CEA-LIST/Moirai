@@ -512,3 +512,48 @@ pub fn batch_stale_refusal<F: ReplicaFactory>(mut make: impl FnMut() -> F, input
     let want = reference(&mut make, &inputs.ops[..3]);
     converge(&mut nodes, &want, "the fresh batch reaches bob");
 }
+
+/// Three nodes converge on one op each; ann pauses `peers` and none of them
+/// pauses ann; every node submits; ann resumes them; all converge. A paused
+/// peer misses ann's op unless it asks ann back for it.
+fn one_sided_pause<F: ReplicaFactory>(
+    mut make: impl FnMut() -> F,
+    inputs: &Inputs,
+    peers: &[&str],
+) {
+    let (mut nodes, _) = mesh(&mut make, 3);
+    for (i, node) in nodes.iter_mut().enumerate() {
+        op(node, &inputs.ops[i]);
+    }
+    let before = reference(&mut make, &inputs.ops[..3]);
+    converge(&mut nodes, &before, "converge before the pause");
+    settle(&mut nodes);
+
+    for peer in peers {
+        let r = nodes[0].pause_peer(peer);
+        assert!(r.success, "pause {peer}: {}", r.message);
+    }
+    for (i, node) in nodes.iter_mut().enumerate() {
+        op(node, &inputs.ops[3 + i]);
+    }
+    settle(&mut nodes);
+    for peer in peers {
+        let r = nodes[0].resume_peer(peer);
+        assert!(r.success, "resume {peer}: {}", r.message);
+    }
+    let want = reference(&mut make, &inputs.ops[..6]);
+    converge(&mut nodes, &want, "catch up after a one-sided pause");
+}
+
+/// ann pauses bob alone, bob does not pause ann; see [`one_sided_pause`].
+pub fn one_sided_pause_then_resume<F: ReplicaFactory>(make: impl FnMut() -> F, inputs: &Inputs) {
+    one_sided_pause(make, inputs, &["bob"]);
+}
+
+/// ann pauses bob and cy, neither pauses ann; see [`one_sided_pause`].
+pub fn one_sided_pause_of_every_peer_then_resume<F: ReplicaFactory>(
+    make: impl FnMut() -> F,
+    inputs: &Inputs,
+) {
+    one_sided_pause(make, inputs, &["bob", "cy"]);
+}
