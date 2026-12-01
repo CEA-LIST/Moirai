@@ -99,6 +99,12 @@
 //! its peers without a bootnode and refuses `BOOTNODE_URL` at start, naming
 //! `MOIRAI_TRANSPORT=tcp`.
 //!
+//! A TCP node with `BOOTNODE_URL` and neither `PEERS` nor `PEERS_FILE` starts
+//! unjoined: it refuses every local write (create, op, ops, migrate) with a
+//! message naming the join and its session, until its first three rosters name
+//! no other peer, or it adopts a peer's state or has one of its history on any
+//! hosted log. Joining a model by id writes nothing and is accepted meanwhile.
+//!
 //! - `BOOTNODE_URL`   — unset means no discovery at all
 //! - `SESSION_ID`     — session to join, default `default`
 //! - `ADVERTISE_ADDR` — `host:port` peers dial, default `$HOSTNAME:<the port
@@ -689,6 +695,9 @@ struct Plane {
     /// J1 counts this node's first rosters while they name no other peer; None once one
     /// does (NW.37's rule, as moirai_netstack_start::run).
     self_only_rosters: Option<u32>,
+    /// While the node awaits its join (NW.39): the ops G held when it last grew from this node
+    /// alone, so G growing past it means a peer's ops arrived.
+    awaiting_join: Option<u64>,
 }
 
 fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<std::cell::Ref<'a, InterpReplica>> {
@@ -709,6 +718,40 @@ impl Plane {
             governance: None,
             gov_retry: BTreeMap::new(),
             self_only_rosters: Some(0),
+            awaiting_join: None,
+        }
+    }
+
+    /// The ops G holds, 0 when governance is off.
+    fn gov_ops(&self, node: &Node) -> u64 {
+        self.governance
+            .as_ref()
+            .and_then(|gov| node.hosted(gov))
+            .map_or(0, |g| g.progress().delivered)
+    }
+
+    /// J2 on any hosted log (NW.39): Node joins only on its default log's adoption or answer,
+    /// so a model log holding another member's history, or G holding a peer's ops, joins it too.
+    fn join_on_peer_history(&mut self, node: &mut Node) {
+        let Some(seen) = self.awaiting_join else {
+            return;
+        };
+        let default = node.log_id().clone();
+        let how = node
+            .hosted_logs()
+            .filter(|id| **id != default)
+            .find_map(|id| {
+                let log = node.hosted(id)?;
+                let peer = log
+                    .members()
+                    .into_iter()
+                    .find(|m| *m != self.replica_id && log.has_history_from(m))?;
+                Some(format!("log {id} holds {peer}'s history"))
+            })
+            .or_else(|| (self.gov_ops(node) > seen).then(|| "G holds a peer's ops".to_string()));
+        if let Some(how) = how {
+            node.join(&how);
+            self.awaiting_join = None;
         }
     }
 
@@ -1751,6 +1794,7 @@ impl Plane {
             self.self_only_rosters = (alone && seen + 1 < 3).then_some(seen + 1);
             if alone && seen + 1 == 3 {
                 node.join("its first three rosters name no other peer");
+                self.awaiting_join = None;
             }
         }
         let session = discovery.session().to_string();
@@ -1935,6 +1979,9 @@ impl Plane {
 
     /// `POST /api/model/{id}/migrate`: copy, or rebase in place.
     fn migrate_route(&mut self, node: &mut Node, log_id: LogId, body: &str) -> Answer {
+        if let Some(why) = Self::join_refusal(node) {
+            return error(503, why);
+        }
         let body: Value = match serde_json::from_str(body) {
             Ok(body) => body,
             Err(e) => return error(400, format!("Invalid JSON: {e}")),
@@ -2045,7 +2092,12 @@ impl Routes<GovernedFactory<Factory>, AnyTransport> for Plane {
                 Self::governance_view(node, gov.as_ref()?)
             }
             ("POST", ["api", "governance", verb @ ("admit" | "revoke")]) if gov.is_some() => {
-                Self::governance_op(node, gov.as_ref()?, verb, body)
+                let answer = Self::governance_op(node, gov.as_ref()?, verb, body);
+                // This node's own op is no peer's history.
+                if self.awaiting_join.is_some() {
+                    self.awaiting_join = Some(self.gov_ops(node));
+                }
+                answer
             }
             ("GET", ["api", "metamodel"]) => self.descriptor_for(None),
             ("GET", ["api", "metrics"]) => json_answer(200, &self.metrics(node)),
@@ -2591,6 +2643,7 @@ fn main() {
         })
         .kind();
 
+    let mut awaiting_join = false;
     let Started {
         mut node,
         listen_port,
@@ -2628,6 +2681,7 @@ fn main() {
                 && env::var("BOOTNODE_URL").is_ok_and(|url| !url.is_empty())
             {
                 node.await_join();
+                awaiting_join = true;
             }
             Started {
                 node,
@@ -2717,6 +2771,9 @@ fn main() {
     plane.governance = genesis
         .as_ref()
         .map(|genesis| moirai_netstack_governed::log_id(&genesis.session_id()));
+    if awaiting_join {
+        plane.awaiting_join = Some(plane.gov_ops(&node));
+    }
     // Registration, naming, upload, adoption, migration and rebase are the
     // plane's (see `Plane`). No intake guard: `ModelLog::is_enabled` is the
     // structural check. See the header.
@@ -2786,6 +2843,7 @@ fn main() {
         plane.reconcile_discovered_peers(&mut node);
         plane.resolve_bindings(&node);
         node.poll();
+        plane.join_on_peer_history(&mut node);
         plane.sync_governance(&mut node);
         plane.collect_deliveries();
         plane.report_to_dashboard(&node);
