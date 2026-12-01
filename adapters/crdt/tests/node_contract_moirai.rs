@@ -40,7 +40,7 @@ fn inputs() -> Inputs {
     }
 }
 
-// ---- the six cases through the adapter ---------------------------------------
+// ---- the eight cases through the adapter ---------------------------------------
 
 #[test]
 fn upstream_passes_three_nodes_converge() {
@@ -71,6 +71,14 @@ fn upstream_passes_returning_member_refused_with_transfer_offered() {
 #[test]
 fn upstream_passes_batch_stale_refusal() {
     contract_node::batch_stale_refusal(awset::factory, &inputs());
+}
+#[test]
+fn upstream_passes_one_sided_pause_then_resume() {
+    contract_node::one_sided_pause_then_resume(awset::factory, &inputs());
+}
+#[test]
+fn upstream_passes_one_sided_pause_of_every_peer_then_resume() {
+    contract_node::one_sided_pause_of_every_peer_then_resume(awset::factory, &inputs());
 }
 
 // ---- three upstream nodes, concurrent ops and a pause, add-wins by hand -----

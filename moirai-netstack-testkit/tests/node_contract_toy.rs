@@ -2,7 +2,8 @@
 //! passes on the toy, whose replicas offer no state transfer (the two transfer
 //! cases report it not offered), and the two transfer cases pass on an offering
 //! toy, reporting it offered. (B) Each case can fail: a wrapper around the
-//! replica changes one rule and the case must panic.
+//! replica changes one rule and the case must panic. The wrapper never forwards
+//! `undelivered`, so every bent replica leaves it to the port's default.
 
 #[path = "../../tests/support/catch_up.rs"]
 mod common;
@@ -61,6 +62,14 @@ fn toy_passes_batch_stale_refusal() {
     contract_node::batch_stale_refusal(ToyFactory::default, &inputs());
 }
 #[test]
+fn toy_passes_one_sided_pause_then_resume() {
+    contract_node::one_sided_pause_then_resume(ToyFactory::default, &inputs());
+}
+#[test]
+fn toy_passes_one_sided_pause_of_every_peer_then_resume() {
+    contract_node::one_sided_pause_of_every_peer_then_resume(ToyFactory::default, &inputs());
+}
+#[test]
 fn offering_toy_passes_late_joiner_by_transfer() {
     assert_eq!(
         contract_node::late_joiner(OfferingFactory::default, &inputs()),
@@ -90,6 +99,9 @@ enum Bend {
     HistoryNever,
     /// `delivered` stays 0, so the version never moves.
     ProgressZero,
+    /// Nothing else changed: `undelivered` is the port's default, which
+    /// cannot compare a frontier, so the node cannot ask a peer back.
+    NoUndelivered,
 }
 
 struct Bent<R> {
@@ -189,4 +201,6 @@ fails! {
     returning_member_fails_when_history_is_never_held: returning_member_refused on ToyFactory, HistoryNever;
     returning_member_fails_when_history_is_never_held_and_a_transfer_is_offered: returning_member_refused on OfferingFactory, HistoryNever;
     batch_stale_fails_when_progress_is_always_zero: batch_stale_refusal on ToyFactory, ProgressZero;
+    one_sided_pause_fails_without_undelivered: one_sided_pause_then_resume on ToyFactory, NoUndelivered;
+    one_sided_pause_of_every_peer_fails_without_undelivered: one_sided_pause_of_every_peer_then_resume on ToyFactory, NoUndelivered;
 }
