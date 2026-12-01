@@ -686,6 +686,9 @@ struct Plane {
     governance: Option<LogId>,
     /// Peers an ask for G could not reach, with when to ask them again.
     gov_retry: BTreeMap<String, Instant>,
+    /// J1 counts this node's first rosters while they name no other peer; None once one
+    /// does (NW.37's rule, as moirai_netstack_start::run).
+    self_only_rosters: Option<u32>,
 }
 
 fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<std::cell::Ref<'a, InterpReplica>> {
@@ -705,7 +708,15 @@ impl Plane {
             started_at: Instant::now(),
             governance: None,
             gov_retry: BTreeMap::new(),
+            self_only_rosters: Some(0),
         }
+    }
+
+    /// Node refuses a local write on its default log until it has joined (NW.35); an empty
+    /// batch there asks it without writing, so writes on every hosted log wait for that join.
+    fn join_refusal(node: &mut Node) -> Option<String> {
+        let probe = node.submit_batch(None, Vec::new(), None);
+        (probe.outcome == BatchOutcome::Refused).then_some(probe.message)
     }
 
     /// Asks the sender of an op held for governance ops this node lacks for G,
@@ -1083,6 +1094,11 @@ impl Plane {
             );
             return Ok((log_id, false));
         }
+        if model_id.is_none()
+            && let Some(why) = Self::join_refusal(node)
+        {
+            return Err((503, why));
+        }
         let key = descriptor_key(&metamodel_id).ok_or_else(|| unknown_metamodel(&metamodel_id))?;
         let held = self.held(&key);
         let (log_id, created) = match (model_id, &held) {
@@ -1193,8 +1209,8 @@ impl Plane {
     /// default log.
     fn submit_op(&mut self, node: &mut Node, log_id: Option<LogId>, op: ModelOp) -> OpResult {
         let log_id = log_id.unwrap_or_else(|| node.log_id().clone());
-        let refused = adapter_refusal(&op)
-            .err()
+        let refused = Self::join_refusal(node)
+            .or_else(|| adapter_refusal(&op).err())
             .or_else(|| self.copy_in_progress(&log_id));
         if let Some(message) = refused {
             return OpResult {
@@ -1246,6 +1262,9 @@ impl Plane {
                 ),
                 Some(version),
             );
+        }
+        if let Some(reason) = Self::join_refusal(node) {
+            return answer(BatchOutcome::Refused, 0, Some(0), reason, Some(version));
         }
         for (index, op) in ops.iter().enumerate() {
             if let Err(reason) = adapter_refusal(op) {
@@ -1727,6 +1746,13 @@ impl Plane {
         let Some(roster) = discovery.latest_roster() else {
             return;
         };
+        if let Some(seen) = self.self_only_rosters {
+            let alone = roster.peers.iter().all(|peer| peer.id == self.replica_id);
+            self.self_only_rosters = (alone && seen + 1 < 3).then_some(seen + 1);
+            if alone && seen + 1 == 3 {
+                node.join("its first three rosters name no other peer");
+            }
+        }
         let session = discovery.session().to_string();
         if let Some(relay) = &roster.relay {
             node.transport_mut().set_relay(&session, relay);
@@ -2588,7 +2614,7 @@ fn main() {
             let transport =
                 AnyTransport::from_env_with_listener(replica_id.clone(), listener, addresses)
                     .expect("Failed to create the transport");
-            let node = open_node(
+            let mut node = open_node(
                 replica_id.clone(),
                 &members,
                 transport,
@@ -2596,6 +2622,13 @@ fn main() {
                 genesis.as_ref(),
                 &gov_ops,
             );
+            // Discovery names no member, so a node with no PEERS writes only once joined (NW.39).
+            if peers_file.is_none()
+                && members.len() == 1
+                && env::var("BOOTNODE_URL").is_ok_and(|url| !url.is_empty())
+            {
+                node.await_join();
+            }
             Started {
                 node,
                 listen_port,
