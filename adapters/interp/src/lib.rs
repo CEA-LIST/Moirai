@@ -801,6 +801,27 @@ impl ReplicaPort for InterpReplica {
         Ok(self.message(payload, answer.resolver()))
     }
 
+    fn undelivered(&self, frontier: &Opaque) -> Result<Vec<(String, u64)>, String> {
+        let Message {
+            payload: Payload::Since(since),
+            resolver,
+            ..
+        } = self.read(frontier.clone())?
+        else {
+            return Err("a frontier that is not a since".to_string());
+        };
+        let mut missing = Vec::new();
+        for (idx, seq) in since.version().iter() {
+            let id = resolver
+                .resolve(idx)
+                .ok_or("a malformed frontier: an entry past its member table")?;
+            if seq > self.delivered(&id.0) {
+                missing.push((id.0.clone(), seq as u64));
+            }
+        }
+        Ok(missing)
+    }
+
     fn progress(&self) -> Progress {
         let stability = self.replica.tcsb().stability();
         Progress {
