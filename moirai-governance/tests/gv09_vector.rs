@@ -11,6 +11,10 @@
 //! ```bash
 //! nice -n 10 cargo test -j 2 -p moirai-governance --test gv09_vector -- --test-threads=1 --nocapture
 //! ```
+//!
+//! Built only with the crate's `signing` feature (its default): the `--no-default-features` lite
+//! library has no signer, and GV.08's governance_lib check builds that one.
+#![cfg(feature = "signing")]
 
 use moirai_governance::seam::{
     gref::Gref,
