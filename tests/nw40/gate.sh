@@ -96,7 +96,7 @@ report sink "$([ $code = 0 ] && grep -q '^test result: ok. 2 passed' <<<"$out"; 
 # no path dependency outside this repository, and the end to end (dashboard_e2e.sh) passes
 # inside unshare -rn under nodes.lock, 300 s at most.
 why=""
-tree=$(cargo_ tree -j 2 --locked -p moirai-dashboard -e all --prefix none 2>&1); tcode=$?
+tree=$(cargo_ tree --locked -p moirai-dashboard -e all --prefix none 2>&1); tcode=$?
 if [ $tcode != 0 ]; then why="cargo tree -p moirai-dashboard: $(grep -E '^error' <<<"$tree" | head -n 1);"
 else
   grep -qE 'moirai[-_]network' <<<"$tree" && why="$why depends on moirai-network;"
