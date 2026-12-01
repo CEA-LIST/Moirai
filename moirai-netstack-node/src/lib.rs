@@ -243,16 +243,18 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         ))
     }
 
-    /// The node's counters. `foreign_log_refusals` is the default log's.
+    /// The node's counters. `foreign_log_refusals` and `delivered_ops` (the
+    /// delivered part of its version) are the default log's; `peer_count` is
+    /// the transport's peers, as `GET /api/peers` lists them.
     pub fn metrics(&self) -> Value {
+        let default = self.logs.get(&self.default_log);
         json!({
             "frames_not_hosted": self.frames_not_hosted,
             "frames_malformed": self.frames_malformed,
             "hosted_logs": self.logs.len(),
-            "foreign_log_refusals": self
-                .logs
-                .get(&self.default_log)
-                .map_or(0, |log| log.foreign_log_refusals),
+            "foreign_log_refusals": default.map_or(0, |log| log.foreign_log_refusals),
+            "delivered_ops": default.map_or(0, |log| log.replica.progress().delivered),
+            "peer_count": self.transport.peers().len(),
         })
     }
 

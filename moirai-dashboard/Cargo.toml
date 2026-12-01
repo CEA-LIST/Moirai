@@ -1,0 +1,19 @@
+[package]
+name = "moirai-dashboard"
+version = "0.1.0"
+edition = "2021"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Live view of a running Moirai session: who wrote what, what the CRDT did with it, and who agrees"
+
+[[bin]]
+name = "moirai-dashboard"
+path = "src/main.rs"
+
+# No new runtime dependency: `tiny_http` is how moirai-netstack-http and the
+# bootnode already serve HTTP. Replicas post to it; it never dials one.
+[dependencies]
+serde_json = "1.0.133"
+tiny_http = "0.12"
