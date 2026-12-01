@@ -574,12 +574,28 @@ fn a_donor_refuses_in_601c887s_order_and_stamps_its_log() {
     );
 }
 
-/// A log with no history adopts a StateResponse and then asks its donor for a
-/// delta; a log with history never adopts one (a second donor's answer must
-/// not undo the first) and asks for a delta instead.
+/// A log with no history adopts the StateResponse of the donor it asked and
+/// then asks that donor for a delta; a log with history never adopts one (a
+/// second donor's answer must not undo the first). The joiner asks dee first,
+/// since a node adopts only an answer it asked for; eve's unasked answer is
+/// refused, so no delta request to eve is asserted.
 #[test]
 fn a_state_response_is_adopted_only_by_a_log_with_no_history() {
     let mut joiner = recorded(OfferingFactory::default(), "joe");
+    joiner.await_join();
+    joiner.handle_transport_message(
+        "dee".to_string(),
+        TransportMessage::Hello {
+            id: "dee".to_string(),
+            metadata: None,
+        },
+    );
+    assert!(
+        std::mem::take(&mut joiner.transport_mut().sent)
+            .iter()
+            .any(|(to, msg)| to == "dee" && matches!(msg, TransportMessage::StateRequest { .. })),
+        "set-up: the joiner did not ask dee for its state"
+    );
     joiner.handle_transport_message("dee".to_string(), state_response(snapshot_of(&["x", "y"])));
     assert_eq!(
         state(&joiner),
@@ -599,10 +615,6 @@ fn a_state_response_is_adopted_only_by_a_log_with_no_history() {
         state(&joiner),
         set(&["x", "y"]),
         "a log that already has history adopted a second snapshot"
-    );
-    assert!(
-        sent_sync_request(&mut joiner, "eve"),
-        "a log with history did not answer a snapshot with a delta request"
     );
 }
 
