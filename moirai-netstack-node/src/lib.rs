@@ -130,6 +130,8 @@ pub struct Node<F: ReplicaFactory, T: CrdtTransport> {
     /// Event, Batch and SyncRequest frames with no usable log id.
     frames_malformed: u64,
     seen_not_hosted: BTreeSet<LogId>,
+    /// State answers dropped because they answered no outstanding request.
+    state_answers_refused: u64,
     /// `Some` until the node has joined (see [`Self::await_join`]): the peers
     /// asked for a delta of the default log meanwhile.
     awaiting_join: Option<BTreeSet<PeerId>>,
@@ -157,6 +159,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             frames_not_hosted: 0,
             frames_malformed: 0,
             seen_not_hosted: BTreeSet::new(),
+            state_answers_refused: 0,
             awaiting_join: None,
         }
     }
@@ -251,6 +254,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         json!({
             "frames_not_hosted": self.frames_not_hosted,
             "frames_malformed": self.frames_malformed,
+            "state_answers_refused": self.state_answers_refused,
             "hosted_logs": self.logs.len(),
             "foreign_log_refusals": default.map_or(0, |log| log.foreign_log_refusals),
             "delivered_ops": default.map_or(0, |log| log.replica.progress().delivered),
@@ -464,10 +468,26 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                 log,
                 log_id,
             } => {
-                if self.hosts(&log_id) {
+                let Some(hosted) = self.logs.get_mut(&log_id) else {
+                    self.note_filtered(&log_id);
+                    return;
+                };
+                // Only the answer to the outstanding request, from the donor asked.
+                if hosted.transfer.donor.as_ref() == Some(&from) {
+                    hosted.transfer.donor = None;
                     self.adopt(&from, &log_id, snapshot, log);
                 } else {
-                    self.note_filtered(&log_id);
+                    self.state_answers_refused += 1;
+                    let asked = hosted
+                        .transfer
+                        .donor
+                        .as_ref()
+                        .map_or_else(|| "no peer".to_string(), |d| format!("donor {d}"));
+                    eprintln!(
+                        "[{}] refused a state answer from {from} for log {log_id}: this node \
+                         has asked {asked} for that log's state; dropped",
+                        self.replica_id
+                    );
                 }
             }
             TransportMessage::StateUnavailable { reason, log_id } => {
