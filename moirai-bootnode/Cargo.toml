@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 # No CRDT dependency on purpose: the bootnode never sees an operation, so it
 # must not be able to link against the replication layer at all. `tiny_http`
-# and `serde_json` are the same versions `moirai-network` already uses, which
+# and `serde_json` are the same versions the netstack crates already use, which
 # keeps the build graph unchanged.
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

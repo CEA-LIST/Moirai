@@ -1,5 +1,5 @@
-//! Transports for [`moirai_netstack`]: the network layer's seven transports
-//! from 601c887's `moirai-network`, without an operation type.
+//! Transports for [`moirai_netstack`]: the network layer's transports, with
+//! no operation type.
 //!
 //! The frame is [`moirai_netstack::TransportMessage`] itself, so one
 //! `CrdtTransport` carries wire v1 and stays object safe:
