@@ -91,6 +91,8 @@ struct Hosted<R> {
     /// Per peer and replica id: the highest sequence already asked back for, so
     /// a lead that never arrives is not asked again.
     asked_back: BTreeMap<PeerId, BTreeMap<String, u64>>,
+    /// Whether the replica's refusal to compare a frontier has been logged.
+    ask_back_unavailable_logged: bool,
 }
 
 impl<R: ReplicaPort> Hosted<R> {
@@ -101,6 +103,7 @@ impl<R: ReplicaPort> Hosted<R> {
             last_refusal: None,
             transfer: TransferState::default(),
             asked_back: BTreeMap::new(),
+            ask_back_unavailable_logged: false,
         }
     }
 
@@ -134,6 +137,9 @@ pub struct Node<F: ReplicaFactory, T: CrdtTransport> {
     seen_not_hosted: BTreeSet<LogId>,
     /// State answers dropped because they answered no outstanding request.
     state_answers_refused: u64,
+    /// Delta requests on a log with history whose sender could not be asked
+    /// back, because the replica does not compare a frontier.
+    ask_back_unavailable: u64,
     /// `Some` until the node has joined (see [`Self::await_join`]): the peers
     /// asked for a delta of the default log meanwhile.
     awaiting_join: Option<BTreeSet<PeerId>>,
@@ -162,6 +168,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             frames_malformed: 0,
             seen_not_hosted: BTreeSet::new(),
             state_answers_refused: 0,
+            ask_back_unavailable: 0,
             awaiting_join: None,
         }
     }
@@ -257,6 +264,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             "frames_not_hosted": self.frames_not_hosted,
             "frames_malformed": self.frames_malformed,
             "state_answers_refused": self.state_answers_refused,
+            "ask_back_unavailable": self.ask_back_unavailable,
             "hosted_logs": self.logs.len(),
             "foreign_log_refusals": default.map_or(0, |log| log.foreign_log_refusals),
             "delivered_ops": default.map_or(0, |log| log.replica.progress().delivered),
@@ -547,7 +555,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
     /// then ask the sender back for a lead its frontier shows and this replica
     /// lacks: the batch first so it catches up before the ask, once
     /// per lead, and never for a log with no history. A replica that does not
-    /// compare a frontier has nothing to ask back for.
+    /// compare a frontier cannot ask back: counted, and logged once per log.
     fn answer_sync(&mut self, from: &PeerId, log_id: &LogId, since: &Value) {
         let Some(log) = self.logs.get_mut(log_id) else {
             self.note_filtered(log_id);
@@ -570,7 +578,17 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                         }
                     })
                 }
-                Err(_) => false,
+                Err(reason) => {
+                    self.ask_back_unavailable += 1;
+                    if !log.ask_back_unavailable_logged {
+                        log.ask_back_unavailable_logged = true;
+                        eprintln!(
+                            "[{}] log {log_id} cannot ask a peer back for what it lacks: {reason}",
+                            self.replica_id
+                        );
+                    }
+                    false
+                }
             }
         };
         match log.replica.ops_since(frontier) {
