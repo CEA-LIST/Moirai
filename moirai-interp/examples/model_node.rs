@@ -129,6 +129,10 @@
 //! the node serves), the session is its hash (an explicit `SESSION_ID` must
 //! equal it), and the node hosts the governance log G beside its model logs: `GET /api/governance`,
 //! `POST /api/governance/admit` `{principal, role}` and `/revoke` `{principal}`.
+//! `POST /api/governance` `{ops}` imports operations signed elsewhere (`gov-mint`;
+//! 409 under lite) and answers one result per operation, `GET /api/governance/export`
+//! is every operation G holds, predecessors first and then lowest hash, and
+//! `GET /api/governance/ops/<hash>` is one of them.
 //! Model logs do not read the fold yet. A genesis set while off is refused,
 //! and so is a `LOG_ID` equal to G's. G is not a model: `GET /api/models`
 //! leaves it out, `/api/model/<G>/...` answers 404, and `/api/metrics` names
@@ -278,8 +282,9 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use moirai_governance::key::{SEED_ENV, SEED_LENGTH};
+use moirai_governance::key::{SEED_ENV, SEED_LENGTH, unhex};
 use moirai_governance::policy::{Credential, Role};
+use moirai_governance::seam::hash::Hash;
 use moirai_governance::{GenesisCertificate, GovOp, Principal, SharedPlane, SignedGovOp};
 use moirai_governance::{GovernanceError, PublicKey, ReplicaKeypair, Signature};
 use moirai_interp::ModelOp;
@@ -934,6 +939,82 @@ impl Plane {
         };
         let op = serde_json::to_value(op).expect("a governance op serializes");
         op_answer(&node.apply_op_to(gov, op))
+    }
+
+    /// `POST /api/governance`: merges operations signed elsewhere, broadcasts what
+    /// that placed in G, and answers one result per operation.
+    fn governance_import(node: &mut Node, gov: &LogId, body: &str) -> Answer {
+        if !Self::signed(node, gov) {
+            return error(
+                409,
+                "a lite session imports no operation: a lite operation carries no signature",
+            );
+        }
+        let ops = match serde_json::from_str(body) {
+            Ok(Value::Object(mut body)) => body.remove("ops"),
+            _ => None,
+        };
+        let Some(Value::Array(ops)) = ops else {
+            return error(400, "expected {ops: [operation, ...]}");
+        };
+        let Some(log) = node.hosted(gov).and_then(Governed::gov) else {
+            return not_found();
+        };
+        let mut events = Vec::new();
+        let mut results = Vec::with_capacity(ops.len());
+        for op in ops {
+            results.push(match decode_op(op) {
+                Ok(op) => {
+                    let (result, placed) = log.import(op);
+                    events.extend(
+                        placed
+                            .into_iter()
+                            .map(|op| json!({ "log_id": gov.as_str(), "ops": [op] })),
+                    );
+                    result
+                }
+                Err((step, cause, hash)) => {
+                    let mut result = json!({ "receipt": "refused", "step": step, "cause": cause });
+                    if let Some(hash) = hash {
+                        result["hash"] = json!(hash.to_string());
+                    }
+                    result
+                }
+            });
+        }
+        node.broadcast_events(gov, events);
+        json_answer(200, &json!({ "results": results }))
+    }
+
+    /// `GET /api/governance/export`: the operations G holds in their one order,
+    /// each in its own encoding (serialized straight: a `Value` sorts the fields).
+    fn governance_export(node: &Node, gov: &LogId) -> Answer {
+        let Some(log) = node.hosted(gov).and_then(Governed::gov) else {
+            return not_found();
+        };
+        match serde_json::to_string(&log.plane().read().dag().ordered()) {
+            Ok(ops) => Answer {
+                status: 200,
+                headers: Vec::new(),
+                body: format!("{{\"ops\":{ops}}}"),
+            },
+            Err(e) => error(500, e),
+        }
+    }
+
+    /// `GET /api/governance/ops/{hash}`: an operation G holds.
+    fn governance_lookup(node: &Node, gov: &LogId, hash: &str) -> Answer {
+        let op = unhex(hash).map(Hash::from_bytes).and_then(|hash| {
+            let log = node.hosted(gov)?.gov()?;
+            log.plane().read().get(&hash).cloned()
+        });
+        match op {
+            Some(op) => json_answer(200, &json!({ "receipt": "present", "op": op })),
+            None => error(
+                404,
+                format!("no governance operation {hash} is stored here"),
+            ),
+        }
     }
 
     /// Serve one more descriptor, now: `added: false` when this key is held.
@@ -2135,9 +2216,21 @@ impl Routes<GovernedFactory<Factory>, AnyTransport> for Plane {
             ("GET", ["api", "governance"]) if gov.is_some() => {
                 Self::governance_view(node, gov.as_ref()?)
             }
-            ("POST", ["api", "governance", verb @ ("admit" | "revoke")]) if gov.is_some() => {
-                let answer = Self::governance_op(node, gov.as_ref()?, verb, body);
-                // This node's own op is no peer's history.
+            ("GET", ["api", "governance", "export"]) if gov.is_some() => {
+                Self::governance_export(node, gov.as_ref()?)
+            }
+            ("GET", ["api", "governance", "ops", hash]) if gov.is_some() => {
+                Self::governance_lookup(node, gov.as_ref()?, hash)
+            }
+            (
+                "POST",
+                route @ (["api", "governance"] | ["api", "governance", "admit" | "revoke"]),
+            ) if gov.is_some() => {
+                let answer = match route {
+                    [_, _, verb] => Self::governance_op(node, gov.as_ref()?, verb, body),
+                    _ => Self::governance_import(node, gov.as_ref()?, body),
+                };
+                // This node's own op, or one imported here, is no peer's history.
                 if self.awaiting_join.is_some() {
                     self.awaiting_join = Some(self.gov_ops(node));
                 }
@@ -2597,7 +2690,7 @@ fn minted(path: &Path, mode: &str) -> Result<(GenesisCertificate, Vec<SignedGovO
         op => (op, Vec::new()),
     };
     let op = decode_op(genesis)
-        .map_err(|(step, why)| foreign(format!("genesis fails at {step}: {why}")))?;
+        .map_err(|(step, why, _)| foreign(format!("genesis fails at {step}: {why}")))?;
     let hash = *op.hash();
     if op.is_signed() != (mode == "signed") {
         let other = if mode == "signed" { "lite" } else { "signed" };
@@ -2613,7 +2706,8 @@ fn minted(path: &Path, mode: &str) -> Result<(GenesisCertificate, Vec<SignedGovO
         .into_iter()
         .enumerate()
         .map(|(at, op)| {
-            decode_op(op).map_err(|(step, why)| in_ops(format!("ops[{at}] fails at {step}: {why}")))
+            decode_op(op)
+                .map_err(|(step, why, _)| in_ops(format!("ops[{at}] fails at {step}: {why}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let merged = SharedPlane::from_genesis(genesis.clone()).merge(ops.clone());
@@ -2639,9 +2733,10 @@ fn minted(path: &Path, mode: &str) -> Result<(GenesisCertificate, Vec<SignedGovO
     }))
 }
 
-/// One governance op of a genesis file, or the step that refused it and why.
-fn decode_op(mut op: Value) -> Result<SignedGovOp, (&'static str, String)> {
-    let decode = |e: &dyn std::fmt::Display| ("decode", e.to_string());
+/// One governance op of a genesis file or the door, or the step that refused it,
+/// why, and past decoding its hash.
+fn decode_op(mut op: Value) -> Result<SignedGovOp, (&'static str, String, Option<Hash>)> {
+    let decode = |e: &dyn std::fmt::Display| ("decode", e.to_string(), None);
     // The shape first, unsigned; then the signature, whose failure is typed.
     let signature = op
         .as_object_mut()
@@ -2659,7 +2754,7 @@ fn decode_op(mut op: Value) -> Result<SignedGovOp, (&'static str, String)> {
         signature,
     )
     .map_err(|e| match e {
-        GovernanceError::InvalidSignature { .. } => ("signature", e.to_string()),
+        GovernanceError::InvalidSignature { hash } => ("signature", e.to_string(), Some(hash)),
         e => decode(&e),
     })
 }

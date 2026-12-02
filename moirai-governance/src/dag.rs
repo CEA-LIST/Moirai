@@ -181,6 +181,15 @@ impl GovDag {
         self.ops.get(hash)
     }
 
+    /// Every operation held, predecessors first and then lowest hash: one order
+    /// at every replica that holds them, whatever the order they arrived in.
+    pub fn ordered(&self) -> Vec<&SignedGovOp> {
+        self.topological_order(&self.ops.keys().copied().collect())
+            .iter()
+            .filter_map(|hash| self.ops.get(hash))
+            .collect()
+    }
+
     /// How many operations this log holds.
     ///
     /// Never zero — a log always has its genesis — which is why there is no

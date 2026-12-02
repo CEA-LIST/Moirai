@@ -3,7 +3,7 @@
 //! more log and carried in ordinary frames under its own log id, and the hooks
 //! by which every model log of the node is gated by G's fold.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -125,7 +125,7 @@ pub struct GovLog {
     models: Models,
     holding: Holding,
     /// Governance ops refused at receive since start.
-    refused: u64,
+    refused: Cell<u64>,
     /// Boxed: a signing key would make every hosted log as large as G.
     keypair: Option<Box<ReplicaKeypair>>,
 }
@@ -177,8 +177,8 @@ impl GovLog {
     }
 
     /// A governance op from `from` refused at receive, counted and logged with its cause.
-    fn refuse(&mut self, from: &str, cause: &str) {
-        self.refused += 1;
+    fn refuse(&self, from: &str, cause: &str) {
+        self.refused.set(self.refused.get() + 1);
         self.journal
             .borrow_mut()
             .record(&self.me, &self.log, from, "refused", cause);
@@ -206,6 +206,66 @@ impl GovLog {
             found.push((author, cause));
         }
         found
+    }
+
+    /// Merges an op signed elsewhere (the governance door): its result, and the
+    /// ops this placed in G, itself and the parked ones it released, for the
+    /// caller to broadcast. Unlike an op from a peer, one whose author could not
+    /// cast it at its own predecessors is refused before G stores it.
+    pub fn import(&self, op: SignedGovOp) -> (Value, Vec<SignedGovOp>) {
+        let hash = *op.hash();
+        let answer = |receipt: &str| json!({ "receipt": receipt, "hash": hash.to_string() });
+        let refused = |cause: String| {
+            let mut result = answer("refused");
+            result["step"] = json!("fold");
+            result["cause"] = json!(cause);
+            (result, Vec::new())
+        };
+        let mut plane = self.plane.write();
+        if plane.dag().contains(&hash) {
+            return (answer("already_present"), Vec::new());
+        }
+        let missing: Vec<String> = op
+            .predecessors()
+            .iter()
+            .filter(|pred| !plane.dag().contains(pred))
+            .map(ToString::to_string)
+            .collect();
+        if !missing.is_empty() {
+            if plane.merge([op]).refused().contains(&hash) {
+                return refused(format!(
+                    "operation {hash} is not held for its absent predecessors: it is a genesis, \
+                     it is not of the session's mode, or too many are held already"
+                ));
+            }
+            let mut result = answer("parked");
+            result["missing"] = json!(missing);
+            return (result, Vec::new());
+        }
+        // An op without predecessors is the apply's to refuse, by its own cause.
+        if !op.predecessors().is_empty() {
+            match plane.may_cast(&op) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return refused(format!(
+                        "operation {hash}: its author {} holds no authority for it at its own cut",
+                        op.author().display_id()
+                    ));
+                }
+                Err(e) => return refused(e.to_string()),
+            }
+        }
+        let mut placed = match plane.apply_settling(op) {
+            Ok(released) => released,
+            Err(e) => return refused(e.to_string()),
+        };
+        drop(plane);
+        for (author, cause) in self.unauthorized(&placed) {
+            self.refuse(&author, &cause);
+        }
+        self.refold_models();
+        placed.insert(0, hash);
+        (answer("inserted"), self.plane.hold_of(&placed))
     }
 
     /// The session, the heads, the members and roles of the fold, the ops
@@ -239,7 +299,7 @@ impl GovLog {
             "heads": heads,
             "members": members,
             "parked": plane.pending(),
-            "gov_refused": self.refused,
+            "gov_refused": self.refused.get(),
             "equivocators": equivocators,
             "admission": journal.admission,
             "decisions": journal.decisions,
@@ -653,7 +713,7 @@ where
                 journal: governance.journal.clone(),
                 models: governance.models.clone(),
                 holding: self.holding.clone(),
-                refused: 0,
+                refused: Cell::new(0),
                 keypair: governance.keypair.clone().map(Box::new),
             }),
             _ => {
