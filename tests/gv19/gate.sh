@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# GV.19 gate (vault spec/items/GV.19.md, round 3): the admission gate's second judgement, and when a
-# withdrawn member leaves a log's stable minimum. Checks, each PASS, FAIL or NOT RUN:
+# GV.19 gate (vault spec/items/GV.19.md, last round): the admission gate's second judgement, when a
+# withdrawn member leaves a log's stable minimum, and when an op counts as written after a withdrawal.
+# Checks, each PASS, FAIL or NOT RUN:
 #  0 oracle_unchanged: nothing under a tests/ folder changed since the newest commit whose subject
 #    starts "GV.19 oracle" (GV19_SPEC overrides), and no #[test] or #[cfg(test)] line added or
 #    removed in any other .rs file since then.
@@ -8,9 +9,10 @@
 #    item's oracle files.
 #  2 reruled: since 9fa82fa, gv04_admission.rs and gv06_signed.rs differ only by the hunk GV.19 registers.
 #  3 fmt: rustfmt --check on the changed .rs files outside tests/.
-#  4 gate: moirai-interp/tests/gv19_gate.rs (network feature), its 37 names ok.
+#  4 gate: moirai-interp/tests/gv19_gate.rs (network feature), its 44 names ok.
 #  5 ports: gv04_admission 10, gv06_signed 16, gv09_log_bound 3, gv10_caps 2, gv11_transfer 18, gv11_rules 2, all ok.
 #  6 interp: every test of adapters/interp, 53 ok (GV.20's 8 and 7 among them).
+#  6b governance: cargo test -p moirai-governance, every test ok, 114 at least.
 #  7 gv14 and gv11 (full run only): GV15_ONLY=gv14 bash tests/gv15/gate.sh --subset passes gv14_mint and gv14_door
 #    (the door's refold case revokes a member), GV11_ONLY=nodes bash tests/gv11/gate.sh --subset passes nodes.
 #  8 gv08 (full run only): GV08_SPEC=<this oracle's commit> bash tests/gv08/gate.sh --subset. Its change_set may fail
@@ -23,7 +25,7 @@
 #    workspace suite (log: $OUT/g0/names/workspace.log).
 # The target is shared with other lanes: every cargo call touches the in-scope sources inside the lock, and a
 # test binary of another lane in the target is a set-up error. Run the full gate while no other lane builds.
-# --subset runs 0 to 6 and ends "SUBSET PASS", exit 3, when they pass (the executor's proof). The full run
+# --subset runs 0 to 6b and ends "SUBSET PASS", exit 3, when they pass (the executor's proof). The full run
 # exits 0 with GATE PASS only when 0 to 10 pass. Exit 1 when a check fails or is not run, 2 on a set-up error.
 # GV19_ONLY (comma list of check names) runs those only and never passes (arms). Takes cargo.lock and nodes.lock
 # itself, and the gates it runs take them too: never wrap it in either.
@@ -75,7 +77,15 @@ NAMES=(gv19_lite_every_order_of_two_ops_a_tie_and_the_revoke_follows_the_rule
   gv19_mask_a_governance_op_is_applied_only_after_its_parents
   gv19_mask_every_order_of_two_ops_a_tie_and_the_revoke_follows_the_rule
   gv19_mask_every_order_with_another_members_predecessor_follows_the_rule
-  gv19_mask_every_order_through_a_held_and_released_op_follows_the_rule)
+  gv19_mask_every_order_through_a_held_and_released_op_follows_the_rule
+  gv19_votes_every_order_of_two_votes_an_op_and_its_tie_delivers_both
+  gv19_votes_every_order_of_two_votes_and_an_untied_op_is_never_a_refusal
+  gv19_votes_an_op_between_two_votes_is_held_and_released_by_a_tie
+  gv19_votes_every_order_with_an_unauthorized_revoke_delivers_the_tied_op
+  gv19_votes_an_op_written_after_every_vote_is_refused_with_its_cause
+  gv19_votes_an_unauthorized_revoke_does_not_delay_the_mask
+  gv19_votes_every_order_of_a_late_vote_and_a_readmission_delivers_the_tied_op)
+GOVERNANCE=114
 touched() { find moirai-protocol moirai-governance adapters moirai-interp tools -name '*.rs' -not -path '*/target/*' -exec touch {} + 2>/dev/null; }
 export -f touched
 cargo_() { flock "$LOCKS/cargo.lock" flock "$LOCKS/nodes.lock" bash -c 'touched; exec nice -n 10 cargo "$@"' cargo "$@"; }
@@ -163,6 +173,14 @@ if on interp; then
   n=$(grep -cE '^test .* \.\.\. ok$' "$OUT/interp.log")
   if [ $code = 0 ] && [ "$n" = 53 ]; then echo "PASS interp ($n tests)"
   else bad interp "exit $code; $n ok; $(grep -E '^error|FAILED|panicked' "$OUT/interp.log" | head -n 5 | cut -c1-300 | tr '\n' ' ')"; fi
+fi
+
+# 6b
+if on governance; then
+  cargo_ test -j 2 --locked --no-fail-fast -p moirai-governance > "$OUT/governance.log" 2>&1; code=$?
+  n=$(grep -cE '^test .* \.\.\. ok$' "$OUT/governance.log")
+  if [ $code = 0 ] && [ "$n" -ge "$GOVERNANCE" ]; then echo "PASS governance ($n tests)"
+  else bad governance "exit $code; $n ok; $(grep -E '^error|FAILED|panicked' "$OUT/governance.log" | head -n 5 | cut -c1-300 | tr '\n' ' ')"; fi
 fi
 
 if [ $SUBSET = 1 ]; then

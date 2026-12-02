@@ -9,6 +9,8 @@
 //!  3. One revocation applied once acts on two model logs of one node. (Detune
 //!     one_revocation_fences_every_subscribed_log, dt13_c4.)
 //!  4. When a withdrawn member leaves the stable minimum (gv19_mask_*), Fable's schedules first.
+//!  5. When an op counts as written after a withdrawal (gv19_votes_*): only if its cut holds every
+//!     authorized op known here that withdraws its writer, so the order of two votes changes nothing.
 #![cfg(feature = "network")]
 
 #[path = "../../adapters/interp/tests/nw31p/common.rs"]
@@ -18,7 +20,7 @@ mod world;
 
 use common::{LOG as M, OTHER, json, open_op, put};
 use moirai_governance::{
-    Credential, FenceEntry, GenesisCertificate, GovOp, Policy, Role, TieBreak,
+    Credential, FenceEntry, GenesisCertificate, GovOp, Policy, Role, SignedGovOp, TieBreak,
 };
 use moirai_netstack::{LogId, Opaque, ReplicaFactory, ReplicaPort};
 use serde_json::{Value, json as j};
@@ -38,7 +40,26 @@ struct Session {
 
 impl Session {
     fn new(mode: Mode, members: &[&str]) -> Self {
-        let genesis = genesis(mode, "gv19");
+        Self::founded(mode, genesis(mode, "gv19"), members)
+    }
+
+    /// Members b and r and the admins `admins` beside a, under a revocation quorum of two.
+    fn quorum_two(mode: Mode, admins: &[&str]) -> Self {
+        let policy = Policy::new(1, 2, 1, TieBreak::DenyPrecedence);
+        let genesis = match mode {
+            Mode::Lite => {
+                GenesisCertificate::create_unsigned(principal(mode, "a"), "gv19-votes", policy)
+            }
+            Mode::Signed => GenesisCertificate::create(&key("a"), "gv19-votes", policy),
+        };
+        let mut s = Self::founded(mode, genesis, &["b", "r"]);
+        for who in admins {
+            s.gov.push(admit_as(&mut s.a, who, Role::Admin));
+        }
+        s
+    }
+
+    fn founded(mode: Mode, genesis: GenesisCertificate, members: &[&str]) -> Self {
         let mut a = peer(mode, "a", &genesis);
         let gov = members.iter().map(|who| admit(&mut a, who)).collect();
         let open = install(&mut a);
@@ -908,16 +929,33 @@ fn assert_never_stale(case: &str, peers: &[&Peer]) {
     }
 }
 
-/// One refused decision of p about origin's ops, naming the revoke and how many ops went.
+/// One refused decision of p about origin's ops, saying why, naming each revoke of origin by its hash,
+/// and how many ops went.
 fn assert_dropped(case: &str, p: &Peer, origin: &str, ops: usize) {
     let causes = decided(p, M, origin, "refused");
+    let plane = p.factory.plane().expect("a governed factory has a plane");
+    let plane = plane.read();
+    let withdrawn = principal(p.mode, origin);
+    let mut names: Vec<String> = plane
+        .dag()
+        .ordered()
+        .into_iter()
+        .filter(|op| matches!(op.op(), GovOp::Revoke { principal } if *principal == withdrawn))
+        .map(|op| op.hash().to_string())
+        .collect();
+    assert!(!names.is_empty(), "{case} set-up: no revoke of {origin}");
+    names.push("every other writer has shown every revoke known here".to_string());
+    names.push(format!(" {ops} op"));
     assert!(
-        causes.len() == 1
-            && causes[0].contains("revoke")
-            && causes[0].contains(&format!(" {ops} op")),
-        "{case}: {origin}'s {ops} dropped ops are not one refused decision that names the revoke \
-         and their number: {causes:?}"
+        causes.len() == 1 && names.iter().all(|name| causes[0].contains(name)),
+        "{case}: {origin}'s {ops} dropped ops are not one refused decision that says {names:?}: \
+         {causes:?}"
     );
+}
+
+fn admits_b(p: &Peer) -> bool {
+    let plane = p.factory.plane().expect("a governed factory has a plane");
+    plane.read().admits_principal(&id(p.mode, "b"))
 }
 
 /// The survivals on p's fence record.
@@ -1335,27 +1373,7 @@ fn gv19_mask_crossing_revokes_mask_every_withdrawn_member_in_one_step() {
 fn gv19_mask_a_revoke_by_two_votes_is_shown_by_both() {
     for mode in MODES {
         let case = format!("{mode:?}");
-        let policy = Policy::new(1, 2, 1, TieBreak::DenyPrecedence);
-        let genesis = match mode {
-            Mode::Lite => {
-                GenesisCertificate::create_unsigned(principal(mode, "a"), "gv19-votes", policy)
-            }
-            Mode::Signed => GenesisCertificate::create(&key("a"), "gv19-votes", policy),
-        };
-        let mut a = peer(mode, "a", &genesis);
-        let gov = vec![
-            admit(&mut a, "b"),
-            admit(&mut a, "r"),
-            admit_as(&mut a, "d", Role::Admin),
-        ];
-        let open = install(&mut a);
-        let mut s = Session {
-            mode,
-            genesis,
-            gov,
-            a,
-            open,
-        };
+        let mut s = Session::quorum_two(mode, &["d"]);
         let (mut b, mut d, mut r) = (s.peer("b"), s.peer("d"), s.peer("r"));
         let a2 = write(&mut s.a, "a2");
         let first = revoke(&mut s.a, "b");
@@ -1370,11 +1388,8 @@ fn gv19_mask_a_revoke_by_two_votes_is_shown_by_both() {
         for (from, body) in [("a", &a2), ("a", &a3), ("d", &d1)] {
             take(&mut r, from, body);
         }
-        let admits = |p: &Peer| {
-            let plane = p.factory.plane().expect("a governed factory has a plane");
-            plane.read().admits_principal(&id(mode, "b"))
-        };
-        assert_eq!((admits(&s.a), admits(&r)), (true, false), "{case} set-up");
+        let admits = [&s.a, &r].map(|p| admits_b(p));
+        assert_eq!(admits, [true, false], "{case} set-up");
         assert_eq!(
             (shown(&r), retained(&r)),
             (want(&["a2", "a3", "d1"], 0, [0, 0, 0]), 4),
@@ -2002,6 +2017,394 @@ fn gv19_mask_every_order_through_a_held_and_released_op_follows_the_rule() {
                 lives,
                 (&history, &a0),
                 &mut [],
+            ));
+        }
+        assert_none_differ(differ, all.len());
+    }
+}
+
+// ---- 5. when an op counts as written after a withdrawal -------------------------------------
+//
+// An op of a withdrawn member is written after the withdrawal only if its cut holds every op known
+// here that withdraws its writer and whose author had the authority. Otherwise it raced one of them:
+// it is fenced, and a survivor's tie delivers it.
+
+/// The ops of several governance bodies, as one body.
+fn bodies(of: &[&Opaque]) -> Opaque {
+    let ops: Vec<&Value> = of.iter().map(|body| &body["ops"][0]).collect();
+    j!({ "ops": ops })
+}
+
+/// A revoke of b by c, an observer, so without authority, on a's heads: stored, and no revoke.
+fn observers_revoke(s: &mut Session) -> Opaque {
+    let observer = admit_as(&mut s.a, "c", Role::Observer);
+    s.gov.push(observer);
+    let plane = s.a.factory.plane().expect("a governed factory has a plane");
+    let heads = plane.gref().heads().to_vec();
+    let op = GovOp::Revoke {
+        principal: principal(s.mode, "b"),
+    };
+    let signed = match s.mode {
+        Mode::Lite => SignedGovOp::from_parts_unsigned(op, heads, principal(s.mode, "c")),
+        Mode::Signed => SignedGovOp::sign(op, heads, &key("c")),
+    };
+    j!({ "ops": [signed] })
+}
+
+/// r takes `items` in `order` and must show `first`. Then every one of `others` takes all items too,
+/// and r and they each write once, in that order, the others taking it. Every replica must then hold
+/// `base` and the writes, show `end`, and have masked b: each op the first writer has not followed
+/// is all that is retained (n - 2 at the first writer, n - 1 at the others).
+fn check_votes(
+    (case, items, order): (&str, &[Item], &[usize]),
+    r: &mut Peer,
+    others: &mut [(&'static str, &mut Peer)],
+    first: (Vec<String>, u64, [u64; 3]),
+    (base, end): (&[&str], [u64; 3]),
+) -> Option<String> {
+    let names: Vec<&str> = order.iter().map(|i| items[*i].name).collect();
+    let case = format!("{case}: {}", names.join(" "));
+    let give = |to: &mut Peer, item: &Item| {
+        if item.gov {
+            g_take(to, item.from, &item.body);
+        } else {
+            take(to, item.from, &item.body);
+        }
+    };
+    for i in order {
+        give(r, &items[*i]);
+    }
+    if shown(r) != first {
+        return Some(format!("{case}: r has {:?}, not {first:?}", shown(r)));
+    }
+    for (_, p) in others.iter_mut() {
+        for item in items.iter().filter(|item| item.gov) {
+            give(p, item);
+        }
+        for item in items.iter().filter(|item| !item.gov) {
+            give(p, item);
+        }
+    }
+    let mut all: Vec<(&'static str, &mut Peer)> = vec![("r", r)];
+    all.extend(others.iter_mut().map(|(who, p)| (*who, &mut **p)));
+    let mut keys = strings(base);
+    for at in 0..all.len() {
+        let who = all[at].0;
+        let key = format!("{who}x");
+        let body = write(all[at].1, &key);
+        keys.push(key);
+        for (to, (_, p)) in all.iter_mut().enumerate() {
+            if to != at {
+                take(p, who, &body);
+            }
+        }
+    }
+    keys.sort();
+    for (at, (who, p)) in all.iter().enumerate() {
+        if admits_b(p) {
+            return Some(format!("{case} set-up: {who} still admits b"));
+        }
+        let left = (all.len() - if at == 0 { 2 } else { 1 }) as u64;
+        let (got, want) = ((shown(p), retained(p)), ((keys.clone(), 0, end), left));
+        if got != want {
+            return Some(format!("{case}: {who} ends {got:?}, not {want:?}"));
+        }
+        if readout(p) != readout(all[0].1) {
+            return Some(format!("{case}: {who} reads otherwise than r"));
+        }
+        if end[2] > 0 {
+            assert_dropped(&case, p, "b", end[2] as usize);
+        }
+        assert_never_stale(&case, &[&**p]);
+    }
+    None
+}
+
+/// Two votes make the revoke, a's and d's, cast without knowing each other. b, which took one or none
+/// of them and is still a member, writes b1; the admin that cast the one b took (a, if none) delivers
+/// b1 and ties it. In all 24 orders r delivers both, and all read alike at the end.
+#[test]
+fn gv19_votes_every_order_of_two_votes_an_op_and_its_tie_delivers_both() {
+    for (mode, saw) in MODES
+        .into_iter()
+        .flat_map(|m| ["none", "a's", "d's"].map(|saw| (m, saw)))
+    {
+        let mut differ = Vec::new();
+        let all = orders(4);
+        for order in &all {
+            let mut s = Session::quorum_two(mode, &["d"]);
+            let (mut b, mut d, mut r) = (s.peer("b"), s.peer("d"), s.peer("r"));
+            let a0 = write(&mut s.a, "a0");
+            take(&mut d, "a", &a0);
+            take(&mut r, "a", &a0);
+            let votes = [revoke(&mut s.a, "b"), revoke(&mut d, "b")];
+            match saw {
+                "a's" => g_take(&mut b, "a", &votes[0]),
+                "d's" => g_take(&mut b, "d", &votes[1]),
+                _ => {}
+            }
+            let b1 = write(&mut b, "b1");
+            let (by, tying) = match saw {
+                "d's" => ("d", &mut d),
+                _ => ("a", &mut s.a),
+            };
+            take(tying, "b", &b1);
+            let tie = write(tying, "tie");
+            let items = [
+                gov("a's", &votes[0]),
+                gov("d's", &votes[1]),
+                model("b1", "b", &b1),
+                model("tie", by, &tie),
+            ];
+            let keys = ["a0", "b1", "tie"];
+            differ.extend(check_votes(
+                (&format!("{mode:?}, b took {saw}"), &items, order),
+                &mut r,
+                &mut [("a", &mut s.a), ("d", &mut d)],
+                want(&keys, 0, [0, 0, 0]),
+                (&keys, [0, 0, 0]),
+            ));
+        }
+        assert_none_differ(differ, all.len());
+    }
+}
+
+/// The same with no tie, b having taken a's vote. r delivers b1 exactly when b1 and a's vote both came
+/// before d's, and its own write then ties it. Otherwise r fences b1, and it is dropped everywhere.
+#[test]
+fn gv19_votes_every_order_of_two_votes_and_an_untied_op_is_never_a_refusal() {
+    for mode in MODES {
+        let mut differ = Vec::new();
+        let all = orders(3);
+        for order in &all {
+            let mut s = Session::quorum_two(mode, &["d"]);
+            let (mut b, mut d, mut r) = (s.peer("b"), s.peer("d"), s.peer("r"));
+            let a0 = write(&mut s.a, "a0");
+            take(&mut d, "a", &a0);
+            take(&mut r, "a", &a0);
+            let votes = [revoke(&mut s.a, "b"), revoke(&mut d, "b")];
+            g_take(&mut b, "a", &votes[0]);
+            let b1 = write(&mut b, "b1");
+            let items = [
+                gov("a's", &votes[0]),
+                gov("d's", &votes[1]),
+                model("b1", "b", &b1),
+            ];
+            let (first, end) = if order[2] == 1 {
+                (
+                    want(&["a0", "b1"], 0, [0, 0, 0]),
+                    (vec!["a0", "b1"], [0, 0, 0]),
+                )
+            } else {
+                (want(&["a0"], 0, [1, 1, 0]), (vec!["a0"], [0, 0, 1]))
+            };
+            differ.extend(check_votes(
+                (&format!("{mode:?}"), &items, order),
+                &mut r,
+                &mut [("a", &mut s.a), ("d", &mut d)],
+                first,
+                (&end.0, end.1),
+            ));
+        }
+        assert_none_differ(differ, all.len());
+    }
+}
+
+/// r takes both votes, in both orders, then b1, written under a's vote: fenced, with a decision that
+/// names the revoke, and nothing refused. a's tie releases it: one survival on record.
+#[test]
+fn gv19_votes_an_op_between_two_votes_is_held_and_released_by_a_tie() {
+    for (mode, last) in MODES.into_iter().flat_map(|m| [(m, 0), (m, 1)]) {
+        let case = format!("{mode:?}, {} vote last", ["a's", "d's"][last]);
+        let mut s = Session::quorum_two(mode, &["d"]);
+        let (mut b, mut d, mut r) = (s.peer("b"), s.peer("d"), s.peer("r"));
+        let votes = [revoke(&mut s.a, "b"), revoke(&mut d, "b")];
+        g_take(&mut b, "a", &votes[0]);
+        let b1 = write(&mut b, "b1");
+        take(&mut s.a, "b", &b1);
+        let a4 = write(&mut s.a, "a4");
+        for vote in [1 - last, last] {
+            g_take(&mut r, "a", &votes[vote]);
+        }
+        take(&mut r, "b", &b1);
+        assert_eq!(shown(&r), want(&[], 0, [1, 1, 0]), "{case}: after b1");
+        let causes = decided(&r, M, "b", "fenced");
+        assert!(
+            causes.len() == 1 && causes[0].contains("revoke"),
+            "{case}: no fenced decision that names the revoke: {causes:?}"
+        );
+        take(&mut r, "a", &a4);
+        assert_eq!(
+            (shown(&r), survivals(&r)),
+            (want(&["a4", "b1"], 0, [0, 0, 0]), 1),
+            "{case}: after a's tie"
+        );
+    }
+}
+
+/// One vote is the revoke, a's, and an observer's crosses it. b, which took the observer's and is still
+/// a member, writes b1; member s, there too, ties it. In all 24 orders r delivers both.
+#[test]
+fn gv19_votes_every_order_with_an_unauthorized_revoke_delivers_the_tied_op() {
+    for mode in MODES {
+        let mut differ = Vec::new();
+        let all = orders(4);
+        for order in &all {
+            let mut s = Session::new(mode, &["b", "r", "s"]);
+            let idle = observers_revoke(&mut s);
+            let (mut b, mut t, mut r) = (s.peer("b"), s.peer("s"), s.peer("r"));
+            let a0 = write(&mut s.a, "a0");
+            take(&mut t, "a", &a0);
+            take(&mut r, "a", &a0);
+            let revocation = revoke(&mut s.a, "b");
+            g_take(&mut b, "c", &idle);
+            g_take(&mut t, "c", &idle);
+            let b1 = write(&mut b, "b1");
+            take(&mut t, "b", &b1);
+            let tie = write(&mut t, "tie");
+            let items = [
+                gov("revoke", &revocation),
+                gov("observer's", &idle),
+                model("b1", "b", &b1),
+                model("tie", "s", &tie),
+            ];
+            let keys = ["a0", "b1", "tie"];
+            differ.extend(check_votes(
+                (&format!("{mode:?}"), &items, order),
+                &mut r,
+                &mut [("a", &mut s.a), ("s", &mut t)],
+                want(&keys, 0, [0, 0, 0]),
+                (&keys, [0, 0, 0]),
+            ));
+        }
+        assert_none_differ(differ, all.len());
+    }
+}
+
+/// An op whose cut holds every authorized revoke of its writer is refused with its cause, in every
+/// order: after two votes, after a revoke an observer's crossed (which keeps nothing alive), and after
+/// a revoke that followed a readmission. Lite, whose ops carry no signature: the cut of an op b wrote
+/// earlier is rewritten, as GV.04's 6b does.
+#[test]
+fn gv19_votes_an_op_written_after_every_vote_is_refused_with_its_cause() {
+    let mode = Mode::Lite;
+    let mut differ = Vec::new();
+    for (what, order) in ["two votes", "an observer's revoke", "a readmission"]
+        .into_iter()
+        .flat_map(|what| orders(3).into_iter().map(move |order| (what, order)))
+    {
+        let mut s = Session::quorum_two(mode, &["d"]);
+        if what != "two votes" {
+            s = Session::new(mode, &["b", "r"]);
+        }
+        let governance = match what {
+            "two votes" => {
+                let mut d = s.peer("d");
+                let votes = [revoke(&mut s.a, "b"), revoke(&mut d, "b")];
+                g_take(&mut s.a, "d", &votes[1]);
+                votes
+            }
+            "an observer's revoke" => {
+                let idle = observers_revoke(&mut s);
+                [idle, revoke(&mut s.a, "b")]
+            }
+            _ => {
+                let (first, again) = (revoke(&mut s.a, "b"), readmit(&mut s.a, "b"));
+                [bodies(&[&first, &again]), revoke(&mut s.a, "b")]
+            }
+        };
+        // s.gov is still the governance from before the revokes.
+        let (mut b, mut r) = (s.peer("b"), s.peer("r"));
+        let mut b1 = write(&mut b, "b1");
+        let mut a1 = write(&mut s.a, "a1");
+        cut(&mut b1)["gref"] = cut(&mut a1)["gref"].clone();
+        for i in &order {
+            match i {
+                0 | 1 => g_take(&mut r, "a", &governance[*i]),
+                _ => take(&mut r, "b", &b1),
+            }
+        }
+        let causes = decided(&r, M, "b", "refused");
+        if shown(&r) != want(&[], 0, [0, 0, 1])
+            || causes.len() != 1
+            || !causes[0].contains("not a member")
+        {
+            differ.push(format!(
+                "{what}, {order:?} of its two bodies and b1: {:?}, refused: {causes:?}",
+                shown(&r)
+            ));
+        }
+    }
+    assert_none_differ(differ, 18);
+}
+
+/// An observer's revoke at r, before or after the real one, has not to be shown: b is masked once a
+/// wrote under the real one.
+#[test]
+fn gv19_votes_an_unauthorized_revoke_does_not_delay_the_mask() {
+    for (mode, idle_first) in MODES.into_iter().flat_map(|m| [(m, true), (m, false)]) {
+        let case = format!("{mode:?}, the observer's first {idle_first}");
+        let (mut s, _, mut r) = behind(mode, &[]);
+        let idle = observers_revoke(&mut s);
+        g_take(&mut r, "a", s.gov.last().expect("the observer's admission"));
+        let revocation = revoke(&mut s.a, "b");
+        if idle_first {
+            g_take(&mut r, "c", &idle);
+            g_take(&mut r, "a", &revocation);
+        } else {
+            g_take(&mut r, "a", &revocation);
+            g_take(&mut r, "c", &idle);
+        }
+        assert_eq!(retained(&r), 2, "{case}: a has shown nothing");
+        let a3 = write(&mut s.a, "a3");
+        take(&mut r, "a", &a3);
+        assert_eq!(
+            (shown(&r), retained(&r)),
+            (want(&["a2", "a3"], 0, [0, 0, 0]), 0),
+            "{case}: a showed the revoke"
+        );
+        assert_never_stale(&case, &[&s.a, &r]);
+    }
+}
+
+/// Three admins. a's and d's votes revoke b, a admits b again, and b writes b1, which a ties. e's vote,
+/// cast before all that, is known to none of them; with it b is out again. The votes from before the
+/// readmission count with it: b1 does not follow e's, whichever came last, so r delivers b1 in all 24
+/// orders of e's vote, the rest of the governance as one body, b1 and the tie.
+#[test]
+fn gv19_votes_every_order_of_a_late_vote_and_a_readmission_delivers_the_tied_op() {
+    for mode in MODES {
+        let mut differ = Vec::new();
+        let all = orders(4);
+        for order in &all {
+            let mut s = Session::quorum_two(mode, &["d", "e"]);
+            let (mut b, mut d, mut e, mut r) = (s.peer("b"), s.peer("d"), s.peer("e"), s.peer("r"));
+            let a0 = write(&mut s.a, "a0");
+            for p in [&mut d, &mut e, &mut r] {
+                take(p, "a", &a0);
+            }
+            let votes = [revoke(&mut s.a, "b"), revoke(&mut d, "b")];
+            let late = revoke(&mut e, "b");
+            g_take(&mut s.a, "d", &votes[1]);
+            let again = readmit(&mut s.a, "b");
+            let rest = bodies(&[&votes[0], &votes[1], &again]);
+            g_take(&mut b, "a", &rest);
+            let b1 = write(&mut b, "b1");
+            take(&mut s.a, "b", &b1);
+            let tie = write(&mut s.a, "tie");
+            let items = [
+                gov("e's", &late),
+                gov("the rest", &rest),
+                model("b1", "b", &b1),
+                model("tie", "a", &tie),
+            ];
+            let keys = ["a0", "b1", "tie"];
+            differ.extend(check_votes(
+                (&format!("{mode:?}"), &items, order),
+                &mut r,
+                &mut [("a", &mut s.a), ("d", &mut d), ("e", &mut e)],
+                want(&keys, 0, [0, 0, 0]),
+                (&keys, [0, 0, 0]),
             ));
         }
         assert_none_differ(differ, all.len());
