@@ -5,7 +5,8 @@
 //! remote one passes the fold's gate before `receive`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::ops::{Deref, DerefMut};
+use std::iter::successors;
+use std::ops::{Bound, Deref, DerefMut};
 
 use moirai_governance::key::unhex;
 use moirai_governance::model::{TransferStatement, digest_of};
@@ -813,16 +814,18 @@ impl InterpReplica {
         }
     }
 
-    /// Releases until nothing moves: one delivered event may make another ready.
-    /// Masks only then, so nothing released goes stale before it is delivered.
+    /// Counts the readmitted members again, then releases until nothing moves: one
+    /// delivered event may make another ready. Masks only then, so nothing goes stale
+    /// before it is delivered: not what is released here, nor a readmitted member's.
     fn drain(&mut self) {
+        self.remask(false);
         while self.release() {}
-        self.remask();
+        self.remask(true);
     }
 
     /// Delivers, origin by origin and in sequence, the held events the fold now
     /// admits, and stops each origin at its first one still held. Then judges
-    /// again each waiting event that is ready. Answers whether any event moved.
+    /// again the waiting events until none is ready. Answers whether any event moved.
     fn release(&mut self) -> bool {
         let me = self.replica_id().to_string();
         let delivered = self.delivered_by_origin();
@@ -881,21 +884,35 @@ impl InterpReplica {
         for (op, survived) in released {
             self.deliver(op, survived);
         }
-        let delivered = self.delivered_by_origin();
-        let ready: Vec<(String, Seq)> = self
-            .replica
-            .waiting
-            .iter()
-            .filter(|(_, op)| op.ready(&delivered))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in ready {
-            if let Some(op) = self.replica.waiting.remove(&key) {
-                moved = true;
-                self.admit(op);
+        loop {
+            let ready = self.ready();
+            if ready.is_empty() {
+                return moved;
+            }
+            moved = true;
+            for key in ready {
+                if let Some(op) = self.replica.waiting.remove(&key) {
+                    self.admit(op);
+                }
             }
         }
-        moved
+    }
+
+    /// The waiting events that are ready: of each origin, only the next one can be.
+    fn ready(&self) -> Vec<(String, Seq)> {
+        let delivered = self.delivered_by_origin();
+        let waiting = &self.replica.waiting;
+        successors(waiting.keys().next(), |(origin, _)| {
+            let past = Bound::Excluded((origin.clone(), Seq::MAX));
+            let (key, _) = waiting.range((past, Bound::Unbounded)).next()?;
+            Some(key)
+        })
+        .map(|(origin, _)| {
+            let have = delivered.get(origin).copied().unwrap_or(0);
+            (origin.clone(), have + 1)
+        })
+        .filter(|key| waiting.get(key).is_some_and(|op| op.ready(&delivered)))
+        .collect()
     }
 
     /// Whether the latest event delivered from every other writer was written under a
@@ -915,31 +932,32 @@ impl InterpReplica {
             })
     }
 
-    /// Masks the withdrawn members of this log's table, in one step, once every other
-    /// writer showed every revoke: from then on no survivor can tie an event of theirs
-    /// that is not delivered here, so their waiting and held events go. One readmitted
-    /// is counted again. Each change re-stabilizes at once (Replica::set_masked).
-    fn remask(&mut self) {
+    /// With `masked`, masks the withdrawn members of this log's table, in one step, once
+    /// every other writer showed every revoke: from then on no survivor can tie an event
+    /// of theirs that is not delivered here, so their waiting and held events go. Without,
+    /// counts the readmitted again. Each change re-stabilizes at once (Replica::set_masked).
+    fn remask(&mut self, masked: bool) {
         let Some(gate) = &self.gate else { return };
         let table = lock_interner(self.replica.tcsb().shared_interner())
             .resolver()
             .into_vec();
-        let mut changes: Vec<(ReplicaId, bool)> = {
+        let changes: Vec<ReplicaId> = {
             let plane = gate.plane.read();
             table
                 .into_iter()
-                .filter_map(|id| {
-                    let masked = plane.governs_principal(&id.0) && !plane.admits_principal(&id.0);
-                    (masked != gate.masked.contains(&id.0)).then_some((id, masked))
+                .filter(|id| {
+                    let withdrawn =
+                        plane.governs_principal(&id.0) && !plane.admits_principal(&id.0);
+                    withdrawn == masked && gate.masked.contains(&id.0) != masked
                 })
                 .collect()
         };
-        if changes.iter().any(|(_, masked)| *masked) && !self.revokes_shown(gate) {
-            changes.retain(|(_, masked)| !masked);
+        if masked && !changes.is_empty() && !self.revokes_shown(gate) {
+            return;
         }
         let me = self.replica_id().to_string();
         let Some(gate) = &mut self.gate else { return };
-        for (id, masked) in changes {
+        for id in changes {
             if masked {
                 gate.masked.insert(id.0.clone());
                 let waited = self.replica.waiting.len();
@@ -949,7 +967,7 @@ impl InterpReplica {
                 if dropped > 0 {
                     gate.refused += dropped as u64;
                     let cause = format!(
-                        "{id} is no longer admitted and every other writer showed the revoke: {dropped} op(s) of theirs dropped"
+                        "{id} is no longer admitted and no other writer has yet to show a revoke known here: {dropped} op(s) of theirs dropped"
                     );
                     gate.journal
                         .borrow_mut()
