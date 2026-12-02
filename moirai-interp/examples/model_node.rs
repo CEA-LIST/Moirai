@@ -116,7 +116,11 @@
 //! `MOIRAI_GOVERNANCE` is `off` (unset or empty), `lite` or `signed`, chosen
 //! at run time by the one build (GV.08); the genesis must be of the same mode
 //! (gov_bootstrap `--mode`), else the process ends naming both.
-//! Under `signed` the node's key is `MOIRAI_GOV_SEED`'s, `REPLICA_ID` must be
+//! Under `signed` the node's key is `MOIRAI_GOV_SEED_FILE`'s (the file `gov-mint
+//! keygen` writes: 64 lowercase hex characters and at most one newline, the
+//! 32 bytes being the seed; read into buffers wiped on drop, the file left as
+//! it is) or `MOIRAI_GOV_SEED`'s (a phrase), never both; the file is refused
+//! under off and lite. `REPLICA_ID` must be
 //! its display id, G ops and model ops are signed with it and every remote one
 //! is verified, and admit and revoke name a principal by its display id.
 //! Under `lite` or `signed`,
@@ -265,14 +269,17 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
+use std::io::{ErrorKind, Read as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use moirai_governance::key::{SEED_ENV, SEED_LENGTH};
 use moirai_governance::policy::{Credential, Role};
 use moirai_governance::{GenesisCertificate, GovOp, Principal, SharedPlane, SignedGovOp};
-use moirai_governance::{GovernanceError, PublicKey, ReplicaKeypair, Signature, key::SEED_ENV};
+use moirai_governance::{GovernanceError, PublicKey, ReplicaKeypair, Signature};
 use moirai_interp::ModelOp;
 use moirai_interp::migrate::{adapter_refusal, migrate, rebase};
 use moirai_netstack::{LogId, ReplicaPort, decode_json};
@@ -2304,7 +2311,7 @@ fn open_node(
         }
     }
     // governance() refused a signed genesis without a key, so only lite and off reach governed().
-    let logs = match (genesis, node_key()) {
+    let logs = match (genesis, node_key(&replica_id)) {
         (Some(genesis), Some(key)) if genesis.signed().is_signed() => {
             moirai_netstack_governed::signed(factory(), genesis.clone(), key)
         }
@@ -2466,12 +2473,76 @@ fn refuse(replica_id: &str, why: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-/// The key `MOIRAI_GOV_SEED` derives, empty counting as unset.
-fn node_key() -> Option<ReplicaKeypair> {
-    env::var(SEED_ENV)
-        .ok()
-        .filter(|seed| !seed.is_empty())
-        .map(|seed| ReplicaKeypair::from_phrase(&seed))
+/// The seed file the Detune launcher mounts read-only (GV.12).
+const SEED_FILE_ENV: &str = "MOIRAI_GOV_SEED_FILE";
+
+/// This replica's key, read once: from the file `MOIRAI_GOV_SEED_FILE` names,
+/// else derived from `MOIRAI_GOV_SEED`, empty counting as unset. Both set, or a
+/// file that cannot be read or is malformed, ends the process naming the path,
+/// never the content.
+fn node_key(replica_id: &str) -> Option<ReplicaKeypair> {
+    static KEY: OnceLock<Option<ReplicaKeypair>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let phrase = env::var(SEED_ENV).ok().filter(|seed| !seed.is_empty());
+        let Some(path) = path_var(SEED_FILE_ENV) else {
+            return phrase.map(|seed| ReplicaKeypair::from_phrase(&seed));
+        };
+        if phrase.is_some() {
+            refuse(
+                replica_id,
+                format!(
+                    "both {SEED_FILE_ENV} ({}) and {SEED_ENV} are set; a replica has one key",
+                    path.display()
+                ),
+            );
+        }
+        let key = seed_file_key(&path).unwrap_or_else(|why| {
+            refuse(
+                replica_id,
+                format!("{SEED_FILE_ENV} `{}` {why}", path.display()),
+            )
+        });
+        Some(key)
+    })
+    .clone()
+}
+
+/// The key of a seed file in `gov-mint keygen`'s form: 64 lowercase hex
+/// characters and at most one newline, the 32 bytes being the seed itself. The
+/// text is read into one buffer allocated at its full size and never grown, and
+/// it and the decoded bytes are wiped when dropped, on every path (DT.53).
+fn seed_file_key(path: &Path) -> Result<ReplicaKeypair, String> {
+    let unreadable = |e: std::io::Error| format!("cannot be read: {}", e.kind());
+    let malformed = || "does not hold 64 lowercase hex characters and at most one newline";
+    let mut file = std::fs::File::open(path).map_err(unreadable)?;
+    // 64 characters, a newline, and one byte more to see a longer file is longer.
+    let mut buffer = zeroize::Zeroizing::new(vec![0u8; 2 * SEED_LENGTH + 2]);
+    let mut len = 0;
+    while len < buffer.len() {
+        match file.read(&mut buffer[len..]) {
+            Ok(0) => break,
+            Ok(read) => len += read,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(unreadable(e)),
+        }
+    }
+    let text = buffer[..len].strip_suffix(b"\n").unwrap_or(&buffer[..len]);
+    if text.len() != 2 * SEED_LENGTH {
+        return Err(malformed().to_owned());
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut seed = zeroize::Zeroizing::new([0u8; SEED_LENGTH]);
+    for (byte, pair) in seed.iter_mut().zip(text.chunks_exact(2)) {
+        *byte = nibble(pair[0])
+            .zip(nibble(pair[1]))
+            .map(|(high, low)| (high << 4) | low)
+            .ok_or_else(|| malformed().to_owned())?;
+    }
+    Ok(ReplicaKeypair::from_seed(&seed))
 }
 
 /// gov_bootstrap's printed document (`genesis` and `ops`; its other fields are
@@ -2566,6 +2637,20 @@ fn decode_op(mut op: Value) -> Result<SignedGovOp, (&'static str, String)> {
 fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)> {
     let genesis = env::var_os("MOIRAI_GOVERNANCE_GENESIS").filter(|path| !path.is_empty());
     let mode = env::var_os("MOIRAI_GOVERNANCE").map(|mode| mode.to_string_lossy().into_owned());
+    // Only a signed node takes a key: a seed file elsewhere is a configuration error (Q.7).
+    if matches!(mode.as_deref(), None | Some("" | "off" | "lite"))
+        && let Some(path) = path_var(SEED_FILE_ENV)
+    {
+        refuse(
+            replica_id,
+            format!(
+                "{SEED_FILE_ENV} is set ({}) while MOIRAI_GOVERNANCE is {}; only a signed \
+                 replica takes a key, so unset it or set MOIRAI_GOVERNANCE=signed",
+                path.display(),
+                mode.as_deref().filter(|m| !m.is_empty()).unwrap_or("off")
+            ),
+        );
+    }
     match mode.as_deref() {
         None | Some("" | "off") => {
             if let Some(path) = genesis {
@@ -2611,19 +2696,19 @@ fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)
             }
             // A signed node never runs without its key (GV.08, fail closed); a lite one ignores it.
             if signed {
-                match node_key().map(|key| key.public().display_id()) {
+                match node_key(replica_id).map(|key| key.public().display_id()) {
                     Some(id) if id == replica_id => {}
                     Some(id) => refuse(
                         replica_id,
                         format!(
-                            "REPLICA_ID `{replica_id}` is not the id of the key MOIRAI_GOV_SEED \
-                         derives, {id}: under signed a replica answers to its key's id"
+                            "REPLICA_ID `{replica_id}` is not the id of the key {SEED_FILE_ENV} or \
+                         {SEED_ENV} gives, {id}: under signed a replica answers to its key's id"
                         ),
                     ),
                     None => refuse(
                         replica_id,
-                        "MOIRAI_GOVERNANCE=signed needs MOIRAI_GOV_SEED, the seed of this replica's \
-                     key, and REPLICA_ID its display id",
+                        "MOIRAI_GOVERNANCE=signed needs MOIRAI_GOV_SEED_FILE or MOIRAI_GOV_SEED, the \
+                     seed of this replica's key, and REPLICA_ID its display id",
                     ),
                 }
             }

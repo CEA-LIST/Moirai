@@ -47,6 +47,9 @@ moirai-netstack-interp = { path = "../adapters/interp" }
 # The governance log G and its genesis, hosted when MOIRAI_GOVERNANCE=lite (GV.02).
 moirai-netstack-governed = { path = "../adapters/governed" }
 moirai-governance = { path = "../moirai-governance" }
+# model_node wipes the seed file's text and bytes on drop (GV.12, as DT.53).
+# Already in the lockfile through `ed25519-dalek`.
+zeroize = "1"
 # model_node's AdmittedOp reads each operation as a RawValue (NW.32).
 serde_json = { version = "1.0.128", features = ["raw_value"] }
 # Only the feature-network tests use moirai-network (GenericNode and its
