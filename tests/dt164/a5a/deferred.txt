@@ -1,7 +1,0 @@
-# DT.164a5a: 388715b's network tests the P5a row names that need a later piece,
-# by name (piece, target, test). Not ported here and never stubbed (check.sh DEF).
-# P5b's dt13_node dt13_h_dt18_paths_through_the_node was here; DT.164a5b ported it (its
-# oracle commit moved the name to names.txt).
-# P6: these start model_node processes governed from GOV_GENESIS / GOV_OPS / MOIRAI_GOV_SEED
-# (dt21_common::launch, dt26a_admin::start), which is model_node's port (P6).
-# DT.164a6 ported the 9 P6 rows above (its oracle commit moved them to tests/dt164/a6/names.txt).

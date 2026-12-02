@@ -1,7 +1,0 @@
-# DT.164a5c: 388715b's targets for row P5c (DT.35 history, DT.03/DT.16 version and capture,
-# DT.64 export, DT.26a/DT.57 admin, the 388715b ask-back) that start model_node or talk HTTP
-# to it, by name (piece, target, test). Not ported here and never stubbed (check.sh DEF).
-# All are moirai-interp node targets of 388715b; model_node is P6's port.
-# DT.26a's dt26a_admin (P6) is in DT.164a5a's deferred.txt and stays there; DT.57's
-# dt57_admin_expiry_l2 was ported by DT.164a5a and runs in its names.txt.
-# DT.164a6 ported the 13 P6 rows above (its oracle commit moved them to tests/dt164/a6/names.txt).

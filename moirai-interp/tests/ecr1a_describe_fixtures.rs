@@ -193,12 +193,12 @@ const KEPT: [(&str, &str, &str); 7] = [
 /// are what `arachne describe` wrote at Arachne f3f94bb for sources outside this repository,
 /// pinned by `moirai-interp/tests/fixtures/xm02/SHA256SUMS` and rewritten only by its `regen.sh`;
 /// XM.03's likewise, by `moirai-interp/tests/fixtures/xm03/SHA256SUMS` and its `regen.sh`.
-/// DT.166a's is ledgera-detune's `deploy/rules/json-mv.metamodel.json` copied byte for byte (no
-/// source `.ecore` here), pinned by `tests/dt166a/ported.sha256`.
+/// NW.31z's is a hand-written descriptor with unsorted keys (no source `.ecore`), pinned by its
+/// 1251af7 digests in `tests/nw31z/expected-1251af7.txt`.
 const PINNED_ELSEWHERE: [&str; 3] = [
     "moirai-interp/tests/fixtures/xm02",
     "moirai-interp/tests/fixtures/xm03",
-    "moirai-interp/tests/fixtures/dt166a",
+    "tests/nw31z/fixtures",
 ];
 
 /// The keys EC.05, EC.06 and EC.09 add to a descriptor: top level, per class, per feature
@@ -235,12 +235,10 @@ fn descriptors(dir: &Path, found: &mut BTreeSet<String>) {
     for entry in fs::read_dir(dir).unwrap().map(Result::unwrap) {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        // R's DT.16 corpus (388715b) holds version-signing cases, not describe fixtures (T-D7).
-        let dt16_corpus = path == root().join("tests/dt16/corpus");
         let pinned = path
             .strip_prefix(root())
             .is_ok_and(|rel| PINNED_ELSEWHERE.iter().any(|p| rel == Path::new(p)));
-        if path.is_dir() && name != "target" && !name.starts_with('.') && !dt16_corpus && !pinned {
+        if path.is_dir() && name != "target" && !name.starts_with('.') && !pinned {
             descriptors(&path, found);
         } else if name.ends_with(".json")
             && serde_json::from_slice::<Value>(&fs::read(&path).unwrap())

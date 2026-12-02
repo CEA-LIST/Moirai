@@ -26,6 +26,10 @@
 //! from running is failed by name (`not reached`), so the number of CHECK lines
 //! never depends on what failed. A fault of the harness itself is a
 //! `DT.14 HARNESS ERROR` panic, never a counted check.
+//!
+//! DT.170 (vault `spec/items/DT.170.md`): re-pointed to the model store's API. The governed
+//! parts (gov-mint, gov-submit, the minted fixture and the governed stranger) left with
+//! `dt14_governed_nodes_l3` and return with GV.14; what stays launches ungoverned nodes.
 
 #![allow(dead_code)]
 
@@ -47,11 +51,8 @@ use std::{
 
 use moirai_interp::leaf::{LeafOp, Scalar};
 use moirai_interp::testing::{BT_DESCRIPTOR, JSON_DESCRIPTOR};
-use moirai_interp::{InstanceOp, ModelLog, ModelOp};
-use moirai_network::generic::Node as GNode;
-use moirai_network::governance::{GenesisCertificate, ReplicaKeypair, SharedPlane, SignedGovOp};
+use moirai_interp::{InstanceOp, ModelOp};
 use moirai_network::transport::TransportMessage;
-use moirai_network::log_id::LogId;
 use moirai_semantics::{MetamodelSemantics, from_descriptor, metamodel_digest};
 use serde_json::{Value, json};
 
@@ -162,19 +163,6 @@ pub const X_MARK: &str = "X-WAS-HERE";
 pub const JO_EARLY: &str = "JO-EARLY";
 pub const JO_AFTER: &str = "JO-AFTER-APPROVE";
 
-pub fn key(phrase: &str) -> ReplicaKeypair {
-    ReplicaKeypair::from_phrase(phrase)
-}
-
-/// K_x: the 64-lowercase-hex display form of a phrase's public key.
-pub fn k(phrase: &str) -> String {
-    key(phrase).public().display_id()
-}
-
-pub fn ohx(op: &SignedGovOp) -> String {
-    op.hash().to_string()
-}
-
 // -----------------------------------------------------------------------------
 // Time
 // -----------------------------------------------------------------------------
@@ -228,14 +216,6 @@ fn workspace_bin(env: &str, relative: &str) -> Result<PathBuf, String> {
 pub fn model_node() -> PathBuf {
     workspace_bin("MOIRAI_E2E_INTERP_NODE_BIN", "debug/examples/model_node")
         .unwrap_or_else(|why| harness_error("model_node", why))
-}
-
-pub fn gov_mint() -> Result<PathBuf, String> {
-    workspace_bin("DT14_GOV_MINT", "debug/gov-mint")
-}
-
-pub fn gov_submit() -> Result<PathBuf, String> {
-    workspace_bin("DT14_GOV_SUBMIT", "debug/gov-submit")
 }
 
 /// A fresh scratch directory for one case: `DT14_SCRATCH/<name>-<pid>`.
@@ -385,237 +365,8 @@ pub fn run_bounded(mut command: Command, limit: Duration) -> Result<Ran, String>
     })
 }
 
-/// `gov-mint <args>` inside a network namespace with no route out (as DT.21's
-/// oracle runs it), with `dir` writable, at most 20 s.
-pub fn mint(dir: &Path, args: &[&str]) -> Result<Ran, String> {
-    let binary = gov_mint()?;
-    let d = dir.to_string_lossy().to_string();
-    let mut command = Command::new("bwrap");
-    command
-        .args(["--unshare-net", "--die-with-parent", "--ro-bind", "/", "/"])
-        .args([
-            "--bind", &d, &d, "--dev", "/dev", "--proc", "/proc", "--chdir", &d,
-        ])
-        .arg(&binary)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    run_bounded(command, Duration::from_secs(20))
-}
-
-fn read_op(path: &Path) -> Result<SignedGovOp, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// One signing command; the operation it wrote, checked against the hash it
-/// printed.
-fn mint_op(dir: &Path, args: &[&str], out: &str) -> Result<SignedGovOp, String> {
-    let ran = mint(dir, args)?;
-    if ran.code != Some(0) {
-        return Err(format!(
-            "gov-mint {args:?} exited {:?}: {}",
-            ran.code,
-            ran.stderr.trim()
-        ));
-    }
-    let op = read_op(&dir.join(out))?;
-    if ran.last_line() != ohx(&op) {
-        return Err(format!(
-            "gov-mint printed `{}` for an operation hashing to {}",
-            ran.last_line(),
-            ohx(&op)
-        ));
-    }
-    Ok(op)
-}
-
-fn heads_file(dir: &Path, name: &str, heads: &[String]) {
-    write_json(&dir.join(name), &json!({ "heads": heads }));
-}
-
 pub fn write_json(path: &Path, value: &Value) {
     fs::write(path, value.to_string()).unwrap_or_else(|e| harness_error("write", e));
-}
-
-/// The fixture of note 28 section 4.1, signed by `gov-mint` with a founder
-/// seed file that stays in `dir` and is given to no node: K_admin founds the
-/// session and is its only administrator; dt-alice, dt-bob and dt-carol are
-/// approved Members; dt-jo is invited; dt-xavier appears nowhere.
-pub struct Minted {
-    pub dir: PathBuf,
-    pub founder: String,
-    pub genesis: SignedGovOp,
-    pub roster: Vec<SignedGovOp>,
-}
-
-impl Minted {
-    pub fn session(&self) -> String {
-        ohx(&self.genesis)
-    }
-
-    /// The governed configuration of one node signing as `phrase`.
-    pub fn env(&self, phrase: &str) -> Vec<(String, String)> {
-        vec![
-            (
-                "GOV_GENESIS".into(),
-                serde_json::to_string(&self.genesis).expect("a genesis serializes"),
-            ),
-            (
-                "GOV_OPS".into(),
-                serde_json::to_string(&self.roster).expect("operations serialize"),
-            ),
-            ("MOIRAI_GOV_SEED".into(), phrase.into()),
-        ]
-    }
-
-    /// The chain file `gov-submit` posts missing parents from.
-    pub fn chain_file(&self) -> PathBuf {
-        let mut all = vec![self.genesis.clone()];
-        all.extend(self.roster.iter().cloned());
-        let path = self.dir.join("chain.json");
-        write_json(&path, &json!(all));
-        path
-    }
-
-    /// `gov-mint approve` of K_jo, as Member, after the heads of `view` (a
-    /// saved `GET /api/governance`).
-    pub fn approve_jo(&self, view: &Value) -> Result<SignedGovOp, String> {
-        write_json(&self.dir.join("heads-approve.json"), view);
-        let principal = k(JO);
-        mint_op(
-            &self.dir,
-            &[
-                "approve",
-                "--founder",
-                "admin.seed",
-                "--principal",
-                &principal,
-                "--role",
-                "member",
-                "--after",
-                "heads-approve.json",
-                "--out",
-                "approve-jo.json",
-            ],
-            "approve-jo.json",
-        )
-    }
-}
-
-pub fn mint_fixture(dir: &Path) -> Result<Minted, String> {
-    let kg = mint(dir, &["keygen", "--out", "admin.seed"])?;
-    if kg.code != Some(0) {
-        return Err(format!(
-            "gov-mint keygen exited {:?}: {}",
-            kg.code,
-            kg.stderr.trim()
-        ));
-    }
-    let founder = kg.last_line();
-    let genesis = mint_op(
-        dir,
-        &[
-            "genesis",
-            "--founder",
-            "admin.seed",
-            "--label",
-            LABEL,
-            "--out",
-            "genesis.json",
-        ],
-        "genesis.json",
-    )?;
-    let mut previous = ohx(&genesis);
-    let mut roster = Vec::new();
-    for (i, (verb, phrase)) in [
-        ("approve", ALICE),
-        ("approve", BOB),
-        ("approve", CAROL),
-        ("invite", JO),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let heads = format!("heads{i}.json");
-        heads_file(dir, &heads, &[previous.clone()]);
-        let out = format!("roster{i}.json");
-        let principal = k(phrase);
-        let op = mint_op(
-            dir,
-            &[
-                verb,
-                "--founder",
-                "admin.seed",
-                "--principal",
-                &principal,
-                "--role",
-                "member",
-                "--after",
-                &heads,
-                "--out",
-                &out,
-            ],
-            &out,
-        )?;
-        previous = ohx(&op);
-        roster.push(op);
-    }
-    Ok(Minted {
-        dir: dir.to_owned(),
-        founder,
-        genesis,
-        roster,
-    })
-}
-
-/// A finished `gov-submit` run: its exit code and the outcome per target.
-pub struct Submitted {
-    pub code: Option<i32>,
-    pub outcomes: BTreeMap<String, String>,
-    pub lines: Vec<Value>,
-}
-
-/// `gov-submit --op <op> --chain <chain> --target <url>...`, waited for at
-/// most `limit`; killed if it has not settled every target by then.
-pub fn submit(
-    op: &Path,
-    chain: &Path,
-    targets: &[String],
-    limit: Duration,
-) -> Result<Submitted, String> {
-    let binary = gov_submit()?;
-    let mut command = Command::new(binary);
-    command.arg("--op").arg(op).arg("--chain").arg(chain);
-    for target in targets {
-        command.arg("--target").arg(target);
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let ran = run_bounded(command, limit)?;
-    let lines: Vec<Value> = ran
-        .stdout
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
-    let outcomes = lines
-        .iter()
-        .filter(|l| l["event"] == json!("done"))
-        .filter_map(|l| {
-            Some((
-                l["target"].as_str()?.to_owned(),
-                l["outcome"].as_str()?.to_owned(),
-            ))
-        })
-        .collect();
-    Ok(Submitted {
-        code: ran.code,
-        outcomes,
-        lines,
-    })
 }
 
 // -----------------------------------------------------------------------------
@@ -1345,116 +1096,6 @@ impl Forger {
     pub fn target(&self, f1: &str) {
         *self.f1.lock().expect("f1") = Some(f1.to_owned());
     }
-}
-
-// -----------------------------------------------------------------------------
-// The stranger: dt-xavier's writer, without the readiness guard
-// -----------------------------------------------------------------------------
-
-fn env_or(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
-}
-
-fn bail(why: impl Display) -> ! {
-    eprintln!("[dt14 stranger] {why}");
-    std::process::exit(2)
-}
-
-/// The body of the stranger's process (see the module documentation). Reads
-/// `PORTS_FILE`, `PEERS_FILE`, `LOG_ID` and `REPLICA_ID` as `model_node` does;
-/// with `GOV_GENESIS` and `GOV_OPS` it is governed through a plane built from
-/// them, never pinned, and signs as `DT14_STRANGER_PHRASE`'s key, which is
-/// then its id; it waits for `DT14_F1_FILE` to name the document, hosts it,
-/// dials its peers, and runs until it is killed. It enables no state transfer,
-/// so it takes the document's history by delta sync from its peers.
-pub fn run_stranger_from_env() -> ! {
-    let governed = env_or("GOV_GENESIS").is_some();
-    let mut plane_key: Option<(SharedPlane, ReplicaKeypair)> = None;
-    let replica_id = if governed {
-        let genesis: SignedGovOp = serde_json::from_str(&env_or("GOV_GENESIS").unwrap())
-            .unwrap_or_else(|e| bail(format!("GOV_GENESIS: {e}")));
-        let genesis = GenesisCertificate::from_signed(genesis)
-            .unwrap_or_else(|e| bail(format!("GOV_GENESIS: {e}")));
-        let plane = SharedPlane::from_genesis(genesis);
-        let ops: Vec<SignedGovOp> = serde_json::from_str(&env_or("GOV_OPS").unwrap_or("[]".into()))
-            .unwrap_or_else(|e| bail(format!("GOV_OPS: {e}")));
-        let merged = plane.merge(ops);
-        if !merged.refused().is_empty() {
-            bail("GOV_OPS carries refused operations");
-        }
-        let phrase = env_or("DT14_STRANGER_PHRASE").unwrap_or_else(|| bail("no phrase"));
-        let identity = ReplicaKeypair::from_phrase(&phrase);
-        let id = identity.public().display_id();
-        plane_key = Some((plane, identity));
-        id
-    } else {
-        env_or("REPLICA_ID").unwrap_or_else(|| bail("no REPLICA_ID"))
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| bail(e));
-    let http = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| bail(e));
-    let listen_port = listener.local_addr().expect("bound").port();
-    let http_port = http.local_addr().expect("bound").port();
-    let ports = PathBuf::from(env_or("PORTS_FILE").unwrap_or_else(|| bail("no PORTS_FILE")));
-    let staging = ports.with_extension("staging");
-    fs::write(
-        &staging,
-        json!({
-            "replica_id": replica_id,
-            "pid": std::process::id(),
-            "listen_port": listen_port,
-            "http_port": http_port,
-        })
-        .to_string(),
-    )
-    .unwrap_or_else(|e| bail(e));
-    fs::rename(&staging, &ports).unwrap_or_else(|e| bail(e));
-
-    let peers_file = PathBuf::from(env_or("PEERS_FILE").unwrap_or_else(|| bail("no PEERS_FILE")));
-    let peers_text = wait_for(Duration::from_secs(60), || {
-        fs::read_to_string(&peers_file).ok()
-    })
-    .unwrap_or_else(|| bail("no PEERS_FILE within 60 s"));
-    let mut peer_addresses: moirai_network::HashMap<String, String> = Default::default();
-    let mut members: Vec<String> = vec![replica_id.clone()];
-    for spec in peers_text.trim().split(',').filter(|s| !s.is_empty()) {
-        let parts: Vec<&str> = spec.split(':').collect();
-        if parts.len() >= 3 {
-            members.push(parts[0].to_owned());
-            peer_addresses.insert(parts[0].to_owned(), format!("{}:{}", parts[1], parts[2]));
-        }
-    }
-    if governed {
-        members.truncate(1);
-    }
-    let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
-    let log_id = LogId::parse(&env_or("LOG_ID").unwrap_or_else(|| bail("no LOG_ID")))
-        .unwrap_or_else(|e| bail(format!("LOG_ID: {e}")));
-    let mut node = GNode::<ModelLog>::with_listener_and_log_id(
-        replica_id.clone(),
-        &member_refs,
-        listener,
-        peer_addresses,
-        log_id,
-    );
-    node.enable_state_query();
-    if let Some((plane, identity)) = plane_key {
-        node.subscribe_to_plane(plane, Some(identity));
-    }
-    node.start_http_on(http);
-    let f1_file = PathBuf::from(env_or("DT14_F1_FILE").unwrap_or_else(|| bail("no DT14_F1_FILE")));
-    let f1 = wait_for(Duration::from_secs(300), || {
-        fs::read_to_string(&f1_file)
-            .ok()
-            .map(|t| t.trim().to_owned())
-    })
-    .unwrap_or_else(|| bail("no F1 id within 300 s"));
-    let f1 = LogId::parse(&f1).unwrap_or_else(|e| bail(format!("F1 id: {e}")));
-    node.host_log(f1.clone())
-        .unwrap_or_else(|e| bail(format!("hosting F1: {e}")));
-    eprintln!("[dt14 stranger] {replica_id} hosts {f1}; governed {governed}; dialling");
-    node.connect();
-    node.run();
-    bail("the event loop returned")
 }
 
 // -----------------------------------------------------------------------------

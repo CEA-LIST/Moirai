@@ -3,7 +3,8 @@
 //!
 //! Oracle code, written by the validator before the merge. The descriptor is DT.74's
 //! `deploy/rules/json-mv.metamodel.json` (repos/ledgera-detune 5761b0d), copied byte for byte
-//! to `fixtures/dt166a/json-mv.metamodel.json`: the JSON CRDT with `String.value`'s leaf
+//! to `fixtures/dt166a/json-mv.metamodel.txt` (DT.170: not `.json`, so ECR1A's descriptor scan, which
+//! lists only its own fixtures, does not take it up; the gate pins its SHA-256): the JSON CRDT with `String.value`'s leaf
 //! `{"kind": "register", "tie": "mv"}`. Two ungoverned `model_node` processes on loopback
 //! (DT.14's launcher), every assertion through HTTP:
 //!   MV-UP        both healthy and connected;
@@ -38,7 +39,7 @@ use moirai_interp::{InstanceOp, ModelOp};
 use moirai_semantics::{MetamodelSemantics, from_descriptor, metamodel_digest};
 use serde_json::{Value, json};
 
-const MV_DESCRIPTOR: &str = include_str!("fixtures/dt166a/json-mv.metamodel.json");
+const MV_DESCRIPTOR: &str = include_str!("fixtures/dt166a/json-mv.metamodel.txt");
 const IDS: &[&str] = &["MV-UP", "MV-SERVED", "MV-ADD", "MV-CONFLICT", "MV-RESOLVED"];
 const KEY: &str = "dt166a-field";
 
