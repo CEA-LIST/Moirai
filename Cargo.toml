@@ -24,6 +24,7 @@ members = [
     "moirai-state-json",
     "moirai-governance",
     "adapters/governed",
+    "tools/gov-mint",
 ]
 exclude = ["vendor"]
 
