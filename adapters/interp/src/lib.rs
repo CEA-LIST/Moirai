@@ -27,11 +27,13 @@ use moirai_protocol::broadcast::{
     internalizer::{Interner, Resolver, SharedInterner, lock_interner},
     message::{BatchMessage, EventMessage, SinceMessage},
     since::Since,
-    tcsb::{StateSnapshot, Tcsb},
+    tcsb::{IsTcsb, StateSnapshot, Tcsb},
 };
 use moirai_protocol::clock::version_vector::{Seq, Version};
 use moirai_protocol::event::{Event, id::EventId};
-use moirai_protocol::replica::{IsReplica, Replica, ReplicaId, with_network_id_validation};
+use moirai_protocol::replica::{
+    IsReplica, Replica, ReplicaId, ReplicaIdx, with_network_id_validation,
+};
 use moirai_semantics::metamodel_digest;
 use moirai_state_json::QueryableLog;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -354,6 +356,7 @@ impl ReplicaFactory for Factory {
             log: log.to_string(),
             operations: Vec::new(),
             gate: None,
+            floored: false,
         }
     }
 }
@@ -401,6 +404,9 @@ pub struct InterpReplica {
     operations: Vec<ModelOp>,
     /// The admission gate, when governance is on.
     gate: Option<Gate>,
+    /// Whether [`Self::hold_frontier`] turned the stable frontier's floor on since the
+    /// replica was opened or last adopted a transfer.
+    floored: bool,
 }
 
 impl InterpReplica {
@@ -477,11 +483,61 @@ impl InterpReplica {
             .collect()
     }
 
+    /// Turns on the floor under the stable frontier (`Replica::set_masked`, masking no one)
+    /// once something is stable, so that a new member's empty row never moves it back. Waits
+    /// until that advances nothing (after an adoption, columns may lag behind their rows)
+    /// or until a row is already behind the frontier.
+    fn hold_frontier(&mut self) {
+        let tcsb = self.replica.tcsb();
+        let (stable, clock) = (tcsb.last_stable_version(), tcsb.matrix_clock());
+        // A masked member means the floor is on already.
+        let masking = self.gate.as_ref().is_some_and(|g| !g.masked.is_empty());
+        if self.floored || masking || stable.sum() == 0 {
+            return;
+        }
+        let columns: Vec<ReplicaIdx> = (0..tcsb.members_len()).map(ReplicaIdx).collect();
+        let advances_nothing = clock.column_wise_min_masked(stable, &columns, &[]) == *stable;
+        let behind = columns
+            .iter()
+            .filter_map(|row| clock.version_by_idx(*row))
+            .any(|row| !row.includes_frontier(stable));
+        if advances_nothing || behind {
+            let me = self.replica.id().clone();
+            self.replica.set_masked(&me, false);
+            self.floored = true;
+        }
+    }
+
+    /// [`Self::hold_frontier`] before a frame that may bring in members: they are
+    /// interned in the order `receive` takes them, and their rows exist first.
+    fn hold_frontier_before(&mut self, origin: &ReplicaId, resolver: &Resolver) {
+        if self.floored || self.replica.tcsb().last_stable_version().sum() == 0 {
+            return;
+        }
+        {
+            let mut table = lock_interner(self.replica.tcsb().shared_interner());
+            table.intern(origin);
+            for id in resolver.into_vec() {
+                table.intern(&id);
+            }
+        }
+        // As in refold: pull() grows the rows to the table.
+        let since = self.replica.since();
+        self.replica.pull(since);
+        self.hold_frontier();
+    }
+
+    fn receive(&mut self, event: Event<ModelOp>, resolver: Resolver) {
+        self.hold_frontier_before(event.id().origin_id(), &resolver);
+        self.operations.push(event.op().clone());
+        self.replica.receive(EventMessage::new(event, resolver));
+        self.hold_frontier();
+    }
+
     /// Hands an admitted event to the replica and keeps its cut.
     fn deliver(&mut self, event: Event<ModelOp>, resolver: Resolver, cut: Cut, name: Option<Hash>) {
         let key = (event.id().origin_id().0.clone(), event.id().seq());
-        self.operations.push(event.op().clone());
-        self.replica.receive(EventMessage::new(event, resolver));
+        self.receive(event, resolver);
         if let Some(gate) = &mut self.gate {
             gate.cuts.insert(key, (cut, name));
         }
@@ -537,6 +593,10 @@ impl InterpReplica {
                     .borrow_mut()
                     .record(&me, &self.log, &origin, "refused", &cause);
             }
+            return;
+        }
+        // This replica's own event is never received, and the Tcsb panics on it.
+        if origin == me {
             return;
         }
         let behind = gate
@@ -1107,14 +1167,29 @@ impl ReplicaPort for InterpReplica {
         // Off, a governed event's cut is not read: the event is taken as before.
         match payload {
             Payload::Event(event) | Payload::Governed(event, _) => {
-                self.operations.push(event.op().clone());
-                self.replica.receive(EventMessage::new(event, resolver))
+                // Its own event is dropped: the Tcsb panics on it.
+                if event.id().origin_id() != self.replica.id() {
+                    self.receive(event, resolver);
+                }
             }
             Payload::Batch(batch) | Payload::GovernedBatch(batch, _) => {
+                let (sent, version) = (batch.events().len(), batch.version().clone());
+                // The Tcsb reads a batch's origins through the frame's member table.
+                let events: Vec<Event<ModelOp>> = batch
+                    .into_events()
+                    .into_iter()
+                    .filter(|event| resolver.resolve(event.id().idx()) != Some(self.replica.id()))
+                    .collect();
+                if sent > 0 && events.is_empty() {
+                    return Ok(());
+                }
+                self.hold_frontier_before(version.origin_id(), &resolver);
                 self.operations
-                    .extend(batch.events().iter().map(|event| event.op().clone()));
+                    .extend(events.iter().map(|event| event.op().clone()));
+                let batch = Batch::new(events, version);
                 self.replica
-                    .receive_batch(BatchMessage::new(batch, resolver))
+                    .receive_batch(BatchMessage::new(batch, resolver));
+                self.hold_frontier();
             }
             Payload::Since(_) => return Err(format!("a frontier from {from} is not an event")),
         }
@@ -1370,6 +1445,7 @@ impl ReplicaPort for InterpReplica {
             }
         };
         self.replica.adopt(snapshot, state);
+        self.floored = false;
         // Adopting drops the mask and the Tcsb inbox: the fold puts the mask back, and
         // every cut past the adopted delivered frontier goes (the adopted outbox may hold
         // the donor's pending events), so their resent copies are admitted again.
@@ -1383,6 +1459,7 @@ impl ReplicaPort for InterpReplica {
             self.drain();
             self.count();
         }
+        self.hold_frontier();
         Ok(())
     }
 }
