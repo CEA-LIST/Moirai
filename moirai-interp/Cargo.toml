@@ -47,6 +47,9 @@ moirai-netstack-interp = { path = "../adapters/interp" }
 # The governance log G and its genesis, hosted when MOIRAI_GOVERNANCE=lite (GV.02).
 moirai-netstack-governed = { path = "../adapters/governed" }
 moirai-governance = { path = "../moirai-governance" }
+# GET /api/model/{id}/capture: a signed version, its bytes in base64 (GV.16).
+moirai-audit = { path = "../adapters/audit" }
+base64 = "0.22"
 # model_node wipes the seed file's text and bytes on drop (GV.12, as DT.53).
 # Already in the lockfile through `ed25519-dalek`.
 zeroize = "1"

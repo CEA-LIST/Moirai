@@ -1867,6 +1867,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-audit"
+version = "0.8.3"
+dependencies = [
+ "ed25519-dalek",
+ "moirai-governance",
+ "moirai-semantics",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "moirai-bootnode"
 version = "0.1.0"
 dependencies = [
@@ -1943,7 +1954,9 @@ dependencies = [
 name = "moirai-interp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "deepsize",
+ "moirai-audit",
  "moirai-crdt",
  "moirai-fuzz",
  "moirai-governance",
