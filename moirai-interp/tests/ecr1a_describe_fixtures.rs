@@ -194,11 +194,13 @@ const KEPT: [(&str, &str, &str); 7] = [
 /// pinned by `moirai-interp/tests/fixtures/xm02/SHA256SUMS` and rewritten only by its `regen.sh`;
 /// XM.03's likewise, by `moirai-interp/tests/fixtures/xm03/SHA256SUMS` and its `regen.sh`.
 /// NW.31z's is a hand-written descriptor with unsorted keys (no source `.ecore`), pinned by its
-/// 1251af7 digests in `tests/nw31z/expected-1251af7.txt`.
-const PINNED_ELSEWHERE: [&str; 3] = [
+/// 1251af7 digests in `tests/nw31z/expected-1251af7.txt`. GV.16's corpus holds the Detune line's
+/// descriptors, pinned by its `SHA256SUMS`.
+const PINNED_ELSEWHERE: [&str; 4] = [
     "moirai-interp/tests/fixtures/xm02",
     "moirai-interp/tests/fixtures/xm03",
     "tests/nw31z/fixtures",
+    "tests/gv16/corpus",
 ];
 
 /// The keys EC.05, EC.06 and EC.09 add to a descriptor: top level, per class, per feature

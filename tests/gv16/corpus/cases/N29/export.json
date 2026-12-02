@@ -1,0 +1,1 @@
+{"records":{"q1":{"answer":"A replicated data type. Edited by bob.","approved":false,"edits":2.0,"question":"What is a CRDT? (rev A)","tags":["intro","offline"]},"q2":{"answer":"To keep working while disconnected.","approved":true,"edits":0.0,"question":"Why merge offline edits?","tags":["faq"]},"qa":{"question":"Added by alice"},"qb":{"question":"Added by bob"}}}
