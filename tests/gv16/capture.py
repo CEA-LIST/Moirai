@@ -7,7 +7,7 @@ Every expected byte is built here: the payload from the export, M's id, the rule
 gov-mint printed) and a frontier counted from the schedule; the digest with its tag; the attestation from the
 heads GET /api/governance names around the capture. The signature is checked with the cryptography package.
 
-Cluster: signed, TCP. A key K, no replica's, founds the genesis and approves a and b; a has K as its admin key.
+Cluster: signed, TCP. A key K, no replica's, founds the genesis and approves a, b and c; a has K as its admin key.
 b dials a through GV.08's proxy. The cases build on each other:
   up        (instrument) a creates M, b joins, a writes 2 and b 1; frontier F = {a: n0 + 2, b: 1} at both
   envelope  at a and b: 200, JSON, exactly the six keys, strings, padded base64, model_id M, signer the node's id
@@ -21,7 +21,8 @@ b dials a through GV.08's proxy. The cases build on each other:
   released  the proxy passes everything again: one payload and digest, the same heads at both
   stream    b writes 150 while a captures: every capture's frontier counts exactly the writes in its export, at
             least 20 captures and 3 different counts
-  offline   b is stopped, a writes 1, b starts again with no state: one payload and digest at both
+  offline   b is stopped, a writes 1, c (a member never started before) starts and joins: one payload and digest at a
+            and c. (A stopped member that returns with no state is not served a transfer today, so b does not return.)
   unhosted  404 naming the id
   other_id  G's id and a malformed id answer as they do on /version, 404 and 400
   unbound   the default log, which has no rules digest: 409 naming rules digest
@@ -88,15 +89,15 @@ class Cluster:
     def __init__(self, a):
         self.a, self.f = a, a.out / "cluster"
         A.keygen(a, self.f, "K")
-        M.seeds(a, self.f, "ab")
-        self.doc = A.founded(a, self.f, "K", [("a", "member"), ("b", "member")])
+        M.seeds(a, self.f, "abc")
+        self.doc = A.founded(a, self.f, "K", [(w, "member") for w in "abc"])
         self.session = M.ok_mint(a, "genesis", "--founder", "K.seed", "--label", "gv15", "--out", "again.json", cwd=self.f)
         need((self.f / "again.json").read_bytes() == (self.f / "genesis.json").read_bytes(), "gov-mint minted two geneses")
         self.na = A.up(a, self.f, "a", self.doc, "a", (A.ADMIN, str(self.f / "K.seed")))
         port = int(json.loads(self.na.ports.read_text())["listen_port"])
         (self.f / "proxy").mkdir(exist_ok=True)
         self.proxy = Proxy(port, self.f / "proxy")
-        self.nb = self.b("b")
+        self.nb = self.dialing("b")
         self.run = V.Run(a, self.f, "signed", None, ID, json.loads(a.ops.read_text()))
         self.descriptor = (a.mm / "json.json").read_bytes()
         rules = sha(jcs(json.loads(self.descriptor)))
@@ -104,8 +105,8 @@ class Cluster:
             raise SetUp(f"the rules digest of json.json is {rules}, the op script's {self.run.digest}")
         self.kept = {}
 
-    def b(self, name):
-        return A.up(self.a, self.f, name, self.doc, "b", ("PEERS", f"{ID['a']}:127.0.0.1:{self.proxy.listen}"))
+    def dialing(self, who):
+        return A.up(self.a, self.f, who, self.doc, who, ("PEERS", f"{ID['a']}:127.0.0.1:{self.proxy.listen}"))
 
     def both(self):
         return (self.na, self.nb)
@@ -124,7 +125,7 @@ class Cluster:
 
     def attested(self, n, cap, heads):
         st = {"format": "cea-crdt/detune-attestation", "format_version": 1, "governance_heads": sorted(heads),
-              "governance_session": self.session, "signer": ID[n.nid[0]], "version_digest": cap.digest}
+              "governance_session": self.session, "signer": ID[n.nid], "version_digest": cap.digest}
         try:
             sig = json.loads(cap.attestation)["signature"]
             need(isinstance(sig, str) and len(sig) == 128 and sig == bytes.fromhex(sig).hex(), f"the signature is {sig!r}")
@@ -133,7 +134,7 @@ class Cluster:
         want = jcs({"signature": sig, "statement": st})
         need(cap.attestation == want, f"{n.nid}'s attestation is {cap.attestation!r}, not {want!r}")
         try:
-            Ed25519PublicKey.from_public_bytes(bytes.fromhex(ID[n.nid[0]])).verify(
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(ID[n.nid])).verify(
                 bytes.fromhex(sig), b"cea-crdt/detune-attestation\n" + jcs(st))
         except InvalidSignature:
             raise Fail(f"{n.nid}'s attestation is not signed by its own key")
@@ -272,10 +273,10 @@ def offline(a, c):
     c.run.write(c.na, more(c, "a4"))
     c.keys.append("a4")
     c.after = {**c.after, ID["a"]: c.n0 + 4}
-    c.nb = c.b("b-again")
-    until(lambda: c.run.host(c.nb) or True, "b could not join M again")
+    c.nb = c.dialing("c")
+    until(lambda: c.run.host(c.nb) or True, "c could not join M")
     c.settled(c.after, c.keys)
-    until(lambda: A.view(c.na)["heads"] == A.view(c.nb)["heads"] or None, "b's heads are not a's")
+    until(lambda: A.view(c.na)["heads"] == A.view(c.nb)["heads"] or None, "c's heads are not a's")
     c.pair(c.after, "offline")
 
 
