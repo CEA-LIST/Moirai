@@ -254,6 +254,8 @@
 //! - `POST /api/model/<id>/op`        — submit an operation to that model
 //! - `GET  /api/model/<id>/metamodel` — that model's descriptor
 //! - `GET  /api/model/<id>/metrics`   — that model's counters
+//! - `GET  /api/model/<id>/version`   — that model's delivered frontier, as
+//!   JCS bytes: replica id to delivered count, zero entries omitted
 //! - `POST /api/op`        — submit an operation to the default log
 //! - `GET  /api/state`     — query the default log's state
 //! - `GET  /api/metamodel` — the first metamodel descriptor, when configured
@@ -709,6 +711,29 @@ struct Plane {
 
 fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<std::cell::Ref<'a, InterpReplica>> {
     node.hosted(log_id).and_then(Governed::model)
+}
+
+/// `GET /api/model/{id}/version`: the delivered frontier as RFC 8785 (JCS)
+/// bytes, replica id to delivered count, zero entries left out, keys in UTF-16
+/// code-unit order.
+fn frontier_answer(hosted: &InterpReplica) -> Answer {
+    let version = hosted.model().tcsb().matrix_clock().origin_version();
+    let resolver = version.resolver();
+    let mut entries: Vec<(&str, usize)> = version
+        .iter()
+        .filter(|(_, seq)| *seq > 0)
+        .filter_map(|(idx, seq)| Some((resolver.resolve(idx)?.0.as_str(), seq)))
+        .collect();
+    entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+    let body: Vec<String> = entries
+        .iter()
+        .map(|(id, seq)| format!("{}:{seq}", Value::from(*id)))
+        .collect();
+    Answer {
+        status: 200,
+        headers: Vec::new(),
+        body: format!("{{{}}}", body.join(",")),
+    }
 }
 
 impl Plane {
@@ -2046,7 +2071,12 @@ impl Plane {
             (method, leaf),
             (
                 "GET",
-                ["state"] | ["state", "identified"] | ["metamodel"] | ["metrics"] | ["migration"]
+                ["state"]
+                    | ["state", "identified"]
+                    | ["metamodel"]
+                    | ["metrics"]
+                    | ["migration"]
+                    | ["version"]
             ) | ("POST", ["op"] | ["ops"] | ["migrate"])
         );
         if !known {
@@ -2072,6 +2102,10 @@ impl Plane {
             ("GET", ["metrics"]) => match self.log_metrics(node, &log_id) {
                 Some(metrics) => json_answer(200, &metrics),
                 None => not_found(),
+            },
+            ("GET", ["version"]) => match replica(node, &log_id) {
+                Some(hosted) => frontier_answer(&hosted),
+                None => error(404, format!("model {} is not hosted here", log_id.as_str())),
             },
             ("GET", ["metamodel"]) if !node.hosts(&log_id) => not_found(),
             ("GET", ["metamodel"]) => match self.bindings.get(&log_id) {
