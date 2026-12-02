@@ -426,7 +426,7 @@ fn gv04_six_delivery_orders_give_one_verdict_per_op() {
     }
 }
 
-/// An admitted offline member pins the frontier; its revoke masks it at once, a masked member's
+/// An admitted offline member pins the frontier; its revoke masks it after one round, a masked member's
 /// op on its old view is held or refused visibly, its later local write is refused with its
 /// cause, and a joiner admitted after the revoke keeps the mask through a state transfer.
 #[test]
@@ -493,7 +493,15 @@ fn gv04_an_offline_admitted_member_pins_and_its_revoke_masks_it() {
             progress(b).2
         );
     };
-    pinned(&a, &b, "right after the revoke");
+    // GV.19's ruling (Cam 2026-12-02): the mask waits for one write by every remaining writer.
+    for p in [&a, &b] {
+        assert_eq!(
+            progress(p).2,
+            7,
+            "{} folded ops before the remaining writers showed the revoke",
+            p.id
+        );
+    }
     round(&mut a, &mut b, 4);
     pinned(&a, &b, "a round after the revoke");
 
