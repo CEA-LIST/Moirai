@@ -441,15 +441,26 @@ impl GovDag {
             .filter_map(|index| carried.get(*index))
             .flat_map(|claim| claim.votes.iter().copied())
             .collect();
-        let invitations = invitations
-            .into_iter()
-            .filter(|(invitee, _)| !outcome.members.contains_key(invitee))
-            .map(|(invitee, (_, invitation))| (invitee, invitation))
-            .collect();
+        let mut standing = BTreeMap::new();
+        for ((invitee, hash), invitation) in invitations {
+            // A decision about the invitee that saw the offer used it up: revoking an
+            // admitted member does not bring its old invitation back.
+            let used = carried.iter().any(|claim| {
+                matches!(&claim.subject, Subject::Principal(about) if *about == invitee)
+                    && claim
+                        .votes
+                        .iter()
+                        .any(|vote| ancestry.is_ancestor(&hash, vote))
+            });
+            if !used && !outcome.members.contains_key(&invitee) {
+                // Lowest hash first, so the record is a function of the cut and not of arrival.
+                standing.entry(invitee).or_insert(invitation);
+            }
+        }
 
         Ok(GovView::new(
             outcome.members,
-            invitations,
+            standing,
             outcome.policy,
             equivocators,
             voids,
@@ -504,12 +515,12 @@ impl GovDag {
     ) -> Result<
         (
             BTreeMap<(Subject, ClaimKind), Votes>,
-            BTreeMap<Principal, (Hash, Invitation)>,
+            BTreeMap<(Principal, Hash), Invitation>,
         ),
         GovernanceError,
     > {
         let mut claims: BTreeMap<(Subject, ClaimKind), Votes> = BTreeMap::new();
-        let mut invitations: BTreeMap<Principal, (Hash, Invitation)> = BTreeMap::new();
+        let mut invitations: BTreeMap<(Principal, Hash), Invitation> = BTreeMap::new();
 
         for hash in cut.iter().filter(|hash| !voids.contains(*hash)) {
             let Some(op) = self.get(hash) else {
@@ -536,22 +547,11 @@ impl GovDag {
                 } => {
                     if authorized {
                         // An invitation confers nothing, so several may stand
-                        // for one invitee. The lowest hash is taken so that the
-                        // record is a function of the cut and not of arrival.
-                        let candidate = (
-                            *hash,
+                        // for one invitee.
+                        invitations.insert(
+                            (invitee.to_owned(), *hash),
                             Invitation::new(*role, credential.to_owned(), author.to_owned()),
                         );
-                        match invitations.entry(invitee.to_owned()) {
-                            std::collections::btree_map::Entry::Occupied(mut held) => {
-                                if candidate.0 < held.get().0 {
-                                    held.insert(candidate);
-                                }
-                            }
-                            std::collections::btree_map::Entry::Vacant(slot) => {
-                                slot.insert(candidate);
-                            }
-                        }
                     }
                 }
                 GovOp::Approve {
