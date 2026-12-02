@@ -508,7 +508,8 @@ impl InterpReplica {
     }
 
     /// Every operation submitted here or received, in arrival order: display
-    /// only, a remote one counts once per copy received.
+    /// only. Governed, a remote one is listed once, when first admitted or kept
+    /// waiting; otherwise once per copy received.
     pub fn operations(&self) -> &[ModelOp] {
         &self.operations
     }
@@ -966,8 +967,11 @@ impl InterpReplica {
                 let dropped = waited - self.replica.waiting.len() + held;
                 if dropped > 0 {
                     gate.refused += dropped as u64;
+                    let plane = gate.plane.read();
+                    let revokes = plane.revokes_of(&id.0).iter();
+                    let revokes: String = revokes.map(|op| format!(", {op}")).collect();
                     let cause = format!(
-                        "{id} is no longer admitted and no other writer has yet to show a revoke known here: {dropped} op(s) of theirs dropped"
+                        "{id} is no longer admitted and every other writer has shown every revoke known here{revokes}: {dropped} op(s) of theirs dropped"
                     );
                     gate.journal
                         .borrow_mut()
