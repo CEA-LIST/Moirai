@@ -55,7 +55,8 @@ stray=$(changes . | grep -vE '^(moirai-interp/examples/model_node\.rs|tests/gv13
 if [ -z "$stray" ]; then echo "PASS change_set ($(changes . | grep -c .) files since $BASE)"
 else bad change_set "outside the registered paths: $(echo $stray | head -c 600)"; fi
 
-# builds: the executables cargo names (a shared target's examples/ link can be another lane's)
+# builds: the executables cargo names, hashed in binaries.sha256 (shortcut: a shared target's
+# examples/ link can be relinked by another lane's build between build and run; copy it if that bites)
 exe() { grep -o '"executable":"[^"]*'"$1"'[^"]*"' "$OUT/build.json" | tail -n 1 | cut -d'"' -f4; }
 { cargo_ build -j 2 --locked -p moirai-interp --features network --example model_node --message-format=json \
   && cargo_ build -j 2 --locked -p moirai-bootnode --bin moirai-bootnode --message-format=json \
