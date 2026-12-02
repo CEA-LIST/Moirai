@@ -16,8 +16,9 @@
 //! - `keygen` writes 32 random bytes as 64 lowercase hex characters to a new
 //!   file of mode 0600, never over an existing one, and prints the principal.
 //! - `genesis`, `invite`, `approve` and `revoke` print the operation's hash as
-//!   their last line. `invite` and `approve` give the role named and the
-//!   credential `Human`; `revoke` names the principal alone.
+//!   their last line, and never write over an existing file. `invite` and
+//!   `approve` give the role named and the credential `Human`; `revoke` names
+//!   the principal alone.
 //! - `--principal` is a public key's display form (64 lowercase hex), never a
 //!   seed or a phrase; anything else is refused and nothing is written.
 //! - `chain` prints one JSON array of the given operations, each after its
@@ -27,7 +28,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Write as _,
     os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     process::ExitCode,
@@ -40,6 +41,7 @@ use moirai_governance::{
     SignedGovOp,
 };
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
   gov-mint keygen --out F
@@ -106,16 +108,18 @@ impl Flags {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// `keygen --out F`: a fresh seed in a new file of mode 0600, never over an
 /// existing one; prints the principal.
 fn keygen(flags: &Flags) -> Result<(), String> {
     let out = flags.required("out")?;
-    let mut seed = [0u8; SEED_LENGTH];
-    getrandom::fill(&mut seed).map_err(|e| format!("no operating-system entropy: {e}"))?;
+    let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
+    getrandom::fill(&mut seed[..]).map_err(|e| format!("no operating-system entropy: {e}"))?;
+    // Allocated at its full size: a buffer that grows leaves an unwiped copy behind.
+    let mut text = Zeroizing::new(Vec::with_capacity(2 * SEED_LENGTH + 1));
+    for byte in seed.iter().flat_map(|byte| [byte >> 4, byte & 0xf]) {
+        text.push(b"0123456789abcdef"[usize::from(byte)]);
+    }
+    text.push(b'\n');
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -124,7 +128,7 @@ fn keygen(flags: &Flags) -> Result<(), String> {
         .map_err(|e| format!("cannot create the seed file `{out}`: {e}"))?;
     // The creation mode is filtered by the umask; set it outright.
     file.set_permissions(fs::Permissions::from_mode(0o600))
-        .and_then(|()| file.write_all(format!("{}\n", hex(&seed)).as_bytes()))
+        .and_then(|()| file.write_all(&text))
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("cannot write the seed file `{out}`: {e}"))?;
     println!("{}", ReplicaKeypair::from_seed(&seed).public().display_id());
@@ -134,17 +138,22 @@ fn keygen(flags: &Flags) -> Result<(), String> {
 /// The founder's keypair, from the seed file `keygen` wrote.
 fn founder(flags: &Flags) -> Result<ReplicaKeypair, String> {
     let path = flags.required("founder")?;
-    let text =
-        fs::read_to_string(path).map_err(|e| format!("cannot read the seed file `{path}`: {e}"))?;
+    let text = fs::read_to_string(path)
+        .map(Zeroizing::new)
+        .map_err(|e| format!("cannot read the seed file `{path}`: {e}"))?;
     let seed = unhex::<SEED_LENGTH>(text.trim())
+        .map(Zeroizing::new)
         .ok_or_else(|| format!("`{path}` holds no seed (64 lowercase hex characters)"))?;
     Ok(ReplicaKeypair::from_seed(&seed))
 }
 
-/// Write one signed operation to `out` and print its hash.
+/// Write one signed operation to `out`, never over an existing file (a mistyped
+/// `--out` could name a seed), and print its hash.
 fn emit(op: &SignedGovOp, out: &str) -> Result<(), String> {
     let text = serde_json::to_string(op).map_err(|e| format!("cannot encode: {e}"))?;
-    fs::write(out, text).map_err(|e| format!("cannot write `{out}`: {e}"))?;
+    File::create_new(out)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(|e| format!("cannot write `{out}`: {e}"))?;
     println!("{}", op.hash());
     Ok(())
 }
