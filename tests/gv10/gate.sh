@@ -15,7 +15,9 @@
 #    and "per-log cap", none naming w00 to w15. Needs check 3's logs (run it with caps).
 #  5 gv04: GV04_SPEC=188e5b8 bash tests/gv04/gate.sh --subset: SUBSET PASS, or exit 1 with PASS
 #    oracle_unchanged, admission, nodes, gv02_nodes and its only FAIL change_set (its allowlist
-#    predates this item). GV.04's hold-then-release lives here (admission and nodes).
+#    predates this item); gv02_nodes may FAIL too when GV.02's signed_without_gov_crypto is its
+#    gv02.log's only FAIL and the other 10 verdicts PASS (retired, GV.08 round 2, read as
+#    tests/gv08/gate.sh reads it). GV.04's hold-then-release lives here (admission and nodes).
 #  6 gv07 (full run only): GV07_SPEC=44e963c bash tests/gv07/gate.sh --subset: SUBSET PASS, or exit
 #    1 with PASS oracle_unchanged, second_genesis, nodes, readout, editor_lite, only FAIL change_set.
 #  7 g0 (full run only): GV00_SPEC=4146aec bash tests/gv00/gate.sh: exit 0 with GATE PASS, or exit 1
@@ -117,7 +119,11 @@ fi
 # 5
 if on gv04; then
   GV04_SPEC=188e5b8 GV04_OUT="$OUT/gv04" bash tests/gv04/gate.sh --subset > "$OUT/gv04.log" 2>&1; code=$?
-  sub gv04 "$OUT/gv04.log" $code change_set oracle_unchanged admission nodes gv02_nodes
+  g="$OUT/gv04/gv02.log"
+  if [ "$(grep -cE '^GV02 .* PASS$' "$g" 2>/dev/null)" = 10 ] && [ "$(grep -cE '^GV02 [a-z]+ [a-z_]+ FAIL' "$g")" = 1 ] \
+    && grep -q '^GV02 config signed_without_gov_crypto FAIL: ' "$g"; then
+    sub gv04 "$OUT/gv04.log" $code 'change_set|gv02_nodes' oracle_unchanged admission nodes
+  else sub gv04 "$OUT/gv04.log" $code change_set oracle_unchanged admission nodes gv02_nodes; fi
 fi
 
 if [ $SUBSET = 1 ]; then
