@@ -1,0 +1,363 @@
+{
+ "ids": {
+  "a": "75df297c00209c0b33c459a442e9f5f2236fe75d8ff3f7d87787dae346112072",
+  "b": "6b99b6a342651df30e0bbd590148e6740c55405d0ac2a4acac14d32391b8b16f",
+  "c": "e88bab02f2b8690aef18842d9a51e62a6109ea78ba1f3ca2f9fd068a61302d15",
+  "d": "924b880b57098b1426edc0033b0bd9989860ca96d9c4d68e9cd591dc651cea0a",
+  "e": "9c20cbc72679360e934c926db86e49643c958483ff482dd56f417888caaa283e",
+  "f": "07f3537c2f9170302589b342cff01f94bea451cee3957e59592e6770f5466dc1",
+  "g": "4727bb0cd6f0c9e936b96f489decb386600c04200db6ed67b1458d1f925747f1",
+  "h": "e05dcf5552c0e7e075a4fc2dfac449424bb8e518568fd8916a7c14b623d4160d",
+  "i": "d23ba613e6b5879611e06d766c3b0baa1eb77bf4708ffa53184a394b09fbfe0d",
+  "j": "45aa7b5a505fb9e34e440611bd274826bd3818b42ab65b83b00c28fc45e3e480",
+  "z": "991bdc812e639168bdd765cfd671f097a1a112de494514c012785bcaf4c8c64f"
+ },
+ "ops": [
+  {
+   "name": "G",
+   "verb": "genesis",
+   "by": "a",
+   "label": "dt168",
+   "hash": "c39557fb834282087361a5f0367b2de59f55830cceb3a63abfab389ba4e9b71f",
+   "op": {
+    "op": {
+     "Genesis": {
+      "founder": "75df297c00209c0b33c459a442e9f5f2236fe75d8ff3f7d87787dae346112072",
+      "label": "dt168",
+      "policy": {
+       "admission_quorum": 1,
+       "revocation_quorum": 1,
+       "policy_change_quorum": 1,
+       "tie_break": "DenyPrecedence"
+      }
+     }
+    },
+    "predecessors": [],
+    "author": "75df297c00209c0b33c459a442e9f5f2236fe75d8ff3f7d87787dae346112072",
+    "signature": "298QA/PwB4xgmxaBgXWAlExIfTT6/bjt9s+MB2bi5xO76CXbeT0nG2/r1cXQgpFBUE/2jnKbLKDfY/VWZD73Aw=="
+   }
+  },
+  {
+   "name": "O1",
+   "verb": "approve",
+   "by": "a",
+   "principal": "b",
+   "role": "member",
+   "after": [
+    "G"
+   ],
+   "hash": "64fee43364dd03572b39bfb59416f1ca46d866e4ecb073c40d8aa1a295bc8255",
+   "op": {
+    "op": {
+     "Approve": {
+      "principal": "6b99b6a342651df30e0bbd590148e6740c55405d0ac2a4acac14d32391b8b16f",
+      "role": "Member",
+      "credential": "Human"
+     }
+    },
+    "predecessors": [
+     "w5VX+4NCgghzYaXwNnst5Z9VgwzOs6Y6v6s4m6Tptx8="
+    ],
+    "author": "75df297c00209c0b33c459a442e9f5f2236fe75d8ff3f7d87787dae346112072",
+    "signature": "XdiAmStfO06fnAY7Ql8UF2q9J1LmL9j0nW8AeHi/uZE3aFQ9X+Tp5l+0hMsav8c73BACaGjVnWmGXsl6qeNFAQ=="
+   }
+  },
+  {
+   "name": "O2",
+   "verb": "approve",
+   "by": "a",
+   "principal": "c",
+   "role": "admin",
+   "after": [
+    "O1"
+   ],
+   "hash": "51d29ff1fd08370363acbdf25b6a89dfa5b1e894ae1dcbc6935456181e56fec2",
+   "op": {
+    "op": {
+     "Approve": {
+      "principal": "e88bab02f2b8690aef18842d9a51e62a6109ea78ba1f3ca2f9fd068a61302d15",
+      "role": "Admin",
+      "credential": "Human"
+     }
+    },
+    "predecessors": [
+     "ZP7kM2TdA1crOb+1lBbxykbYZuTssHPEDYqhopW8glU="
+    ],
+    "author": "75df297c00209c0b33c459a442e9f5f2236fe75d8ff3f7d87787dae346112072",
+    "signature": "UCAzuDkGFUQmq6tA8aFzs/N1ylA7JxBneAY2h5KTXsF1Az9BPpAUsQTC2UMO7vf1SjJ3x1grIrPAfBQkVimtDg=="
+   }
+  },
+  {
+   "name": "O3",
+   "verb": "approve",
+   "by": "a",
+   "principal": "d",
+   "role": "admin",
+   "after": [
+    "O2"
+   ],
+   "hash": "c6e95d62f330d5ce3731dfd8a82e7d47e1c70ba628d273c3be14832dc3839ee2",
+   "op": {
+    "op": {
+     "Approve": {
+      "principal": "924b880b57098b1426edc0033b0bd9989860ca96d9c4d68e9cd591dc651cea0a",
+      "role": "Admin",
+      "credential": "Human"
+     }
+    },
+    "predecessors": [
+     "UdKf8f0INwNjrL3yW2qJ36Wx6JSuHcvGk1RWGB5W/sI="
+    ],
+    "author": "75df297c00209c0b33c459a442e9f5f2236fe75d8ff3f7d87787dae346112072",
+    "signature": "k7w3iMW4x7l2uhzFjlCneUL/T35LOoM96rKv1NSGWZ4U1lrAzIVuQJaZ0pizjzGZImNC3kOh3w80nysy/jqdAQ=="
+   }
+  },
+  {
+   "name": "P1",
+   "verb": "invite",
+   "by": "c",
+   "principal": "e",
+   "role": "member",
+   "after": [
+    "O3"
+   ],
+   "hash": "239fee6203a629eb7f15686df741a32fe56120a9413b7c814aa032fed40cecd9",
+   "op": {
+    "op": {
+     "Invite": {
+      "invitee": "9c20cbc72679360e934c926db86e49643c958483ff482dd56f417888caaa283e",
+      "role": "Member",
+      "credential": "Human"
+     }
+    },
+    "predecessors": [
+     "xuldYvMw1c43Md/YqC59R+HHC6Yo0nPDvhSDLcODnuI="
+    ],
+    "author": "e88bab02f2b8690aef18842d9a51e62a6109ea78ba1f3ca2f9fd068a61302d15",
+    "signature": "KSXwehtPMjHij3/LhYD0hToWnjqYn5NKrmFuRE7FuVklFHE0b3SmQaJcWZskh7P6xfLHDD+9ley1YXxyy+/uBA=="
+   }
+  },
+  {
+   "name": "P2",
+   "verb": "approve",
+   "by": "d",
+   "principal": "f",
+   "role": "member",
+   "after": [
+    "O3"
+   ],
+   "hash": "c51a9a3ade9e77118ee62fa0ebc5c1a6e11197aaecf311cdb2ef1b09436c5ba6",
+   "op": {
+    "op": {
+     "Approve": {
+      "principal": "07f3537c2f9170302589b342cff01f94bea451cee3957e59592e6770f5466dc1",
+      "role": "Member",
+      "credential": "Human"
+     }
+    },
+    "predecessors": [
+     "xuldYvMw1c43Md/YqC59R+HHC6Yo0nPDvhSDLcODnuI="
+    ],
+    "author": "924b880b57098b1426edc0033b0bd9989860ca96d9c4d68e9cd591dc651cea0a",
+    "signature": "hD5hc1kNOQ8a9V8FtlLgoNyF/2biabzdFcZxtaq/Dd0HoFwEz/iwY7rPh394A/ztGAeTkZcOVanz/bGehCpICQ=="
+   }
+  },
+  {
+   "name": "P3",
+   "verb": "approve",
+   "by": "a",
+   "principal": "g",
+   "role": "observer",
+   "after": [
+    "O3"
+   ],
+   "hash": "6d32a64900205fd0f60c4e22650cb8d5e31fba6639082a394ed9487602b34db5",
+   "op": {
+    "op": {
+     "Approve": {
+      "principal": "4727bb0cd6f0c9e936b96f489decb386600c04200db6ed67b1458d1f925747f1",
+      "role": "Observer",
+      "credential": "Human"
+     }
+    },
+    "predecessors": [
+     "xuldYvMw1c43Md/YqC59R+HHC6Yo0nPDvhSDLcODnuI="
+    ],
+    "author": "75df297c00209c0b33c459a442e9f5f2236fe75d8ff3f7d87787dae346112072",
+    "signature": "lNpw216RgwKawm/aV1BKoFNAh2kWfj318zQG6cMVPxqABh9cGHPAlVjTgik5/9VuzOW35LR6YjizhTzqp26gDg=="
+   }
+  },
+  {
+   "name": "P4",
+   "verb": "revoke",
+   "by": "a",
+   "principal": "f",
+   "after": [
+    "P1",
+    "P2",
+    "P3"
+   ],
+   "hash": "dc0116c24dbc4a01497a758c0f5aed8620692dcbd1aa4b0445a10e1673c6431a",
+   "op": {
+    "op": {
+     "Revoke": {
+      "principal": "07f3537c2f9170302589b342cff01f94bea451cee3957e59592e6770f5466dc1"
+     }
+    },
+    "predecessors": [
+     "I5/uYgOmKet/FWht90GjL+VhIKlBO3yBSqAy/tQM7Nk=",
+     "bTKmSQAgX9D2DE4iZQy41eMfumY5CCo5TtlIdgKzTbU=",
+     "xRqaOt6edxGO5i+g68XBpuERl6rs8xHNsu8bCUNsW6Y="
+    ],
+    "author": "75df297c00209c0b33c459a442e9f5f2236fe75d8ff3f7d87787dae346112072",
+    "signature": "CrzoyLEnnrqOvkK0g/QbNpSsb/FY9Y99dPs5Lrxqg7xdxgZh4OOFHMcEasgg6j5cyIjOwwphzhXWRBAGU7u1BA=="
+   }
+  },
+  {
+   "name": "X1",
+   "verb": "approve",
+   "by": "c",
+   "principal": "h",
+   "role": "member",
+   "after": [
+    "P4"
+   ],
+   "hash": "34342c94102e64ee4f9f4e682e10579154199fe2fb92a1114ecee192d533acb0",
+   "op": {
+    "op": {
+     "Approve": {
+      "principal": "e05dcf5552c0e7e075a4fc2dfac449424bb8e518568fd8916a7c14b623d4160d",
+      "role": "Member",
+      "credential": "Human"
+     }
+    },
+    "predecessors": [
+     "3AEWwk28SgFJenWMD1rthiBpLcvRqksERaEOFnPGQxo="
+    ],
+    "author": "e88bab02f2b8690aef18842d9a51e62a6109ea78ba1f3ca2f9fd068a61302d15",
+    "signature": "PqNx8MzN8ny9jmRFrLl0xHI9Wgm3c2mEMtBoFNWr1Dk8e5hTLNgqZFtiK5P5wm9BDMgNaPGmQiYZT8gS1Gi4Dw=="
+   }
+  },
+  {
+   "name": "X2",
+   "verb": "approve",
+   "by": "c",
+   "principal": "i",
+   "role": "member",
+   "after": [
+    "X1"
+   ],
+   "hash": "44890c00f9509019b470ebea03adac1edeb94481d2ba925717287388ac005060",
+   "op": {
+    "op": {
+     "Approve": {
+      "principal": "d23ba613e6b5879611e06d766c3b0baa1eb77bf4708ffa53184a394b09fbfe0d",
+      "role": "Member",
+      "credential": "Human"
+     }
+    },
+    "predecessors": [
+     "NDQslBAuZO5Pn05oLhBXkVQZn+L7kqERTs7hktUzrLA="
+    ],
+    "author": "e88bab02f2b8690aef18842d9a51e62a6109ea78ba1f3ca2f9fd068a61302d15",
+    "signature": "tWfvb3UqLrpYQq5fQd2FHuGvmTauohWXeTezG11rkRigKD/spayqtm2c+n5JqdHZmyelCI/xrxEFIUg6ZQDIAg=="
+   }
+  },
+  {
+   "name": "R1",
+   "verb": "revoke",
+   "by": "a",
+   "principal": "b",
+   "after": [
+    "O1"
+   ],
+   "hash": "e758a9dae2b67fb6fe8431bf4fe8c82dfc1a0819822fc9899bb44953d8f0a8f2",
+   "op": {
+    "op": {
+     "Revoke": {
+      "principal": "6b99b6a342651df30e0bbd590148e6740c55405d0ac2a4acac14d32391b8b16f"
+     }
+    },
+    "predecessors": [
+     "ZP7kM2TdA1crOb+1lBbxykbYZuTssHPEDYqhopW8glU="
+    ],
+    "author": "75df297c00209c0b33c459a442e9f5f2236fe75d8ff3f7d87787dae346112072",
+    "signature": "yMBIrld2j/hcthaSx3Yej9EFTw/XXm8On9RlxrisEjkZH5h1Bx9+8dwJjtK8hv9lUL7RO3roHaSnMnFaP6SUDw=="
+   }
+  },
+  {
+   "name": "U1",
+   "verb": "approve",
+   "by": "b",
+   "principal": "j",
+   "role": "member",
+   "after": [
+    "O3"
+   ],
+   "hash": "a5d20858faaf4cce1a0060fc354c76bdd3af93bc20c1839afaed26d0ede3cd95",
+   "op": {
+    "op": {
+     "Approve": {
+      "principal": "45aa7b5a505fb9e34e440611bd274826bd3818b42ab65b83b00c28fc45e3e480",
+      "role": "Member",
+      "credential": "Human"
+     }
+    },
+    "predecessors": [
+     "xuldYvMw1c43Md/YqC59R+HHC6Yo0nPDvhSDLcODnuI="
+    ],
+    "author": "6b99b6a342651df30e0bbd590148e6740c55405d0ac2a4acac14d32391b8b16f",
+    "signature": "awDSZTqtyn4K1Ovis2mpgmPraAlIEcXwiqcmgcXvxhCPqk6Cbi3ZL9qzjPTcEgIM3J885UWJ8H+slD/Gzv3uAg=="
+   }
+  },
+  {
+   "name": "U2",
+   "verb": "approve",
+   "by": "z",
+   "principal": "j",
+   "role": "member",
+   "after": [
+    "O3"
+   ],
+   "hash": "586410df9fd750217e96173a47ab24db3fb809700623245daf29980259c99c20",
+   "op": {
+    "op": {
+     "Approve": {
+      "principal": "45aa7b5a505fb9e34e440611bd274826bd3818b42ab65b83b00c28fc45e3e480",
+      "role": "Member",
+      "credential": "Human"
+     }
+    },
+    "predecessors": [
+     "xuldYvMw1c43Md/YqC59R+HHC6Yo0nPDvhSDLcODnuI="
+    ],
+    "author": "991bdc812e639168bdd765cfd671f097a1a112de494514c012785bcaf4c8c64f",
+    "signature": "7Xu7/MZbPtH+mpR06pRNB8H+K3wMs55i39UcBvngpxhD005gXHzQuEn1cvZTXYhIYcy6U/4qILF9zG6Z6cZTCQ=="
+   }
+  },
+  {
+   "name": "F",
+   "verb": "genesis",
+   "by": "z",
+   "label": "foreign",
+   "hash": "8393602c16fbb11ec25f4a6e984a7b5f524ebef7b4e2b6c2b71677825416eda7",
+   "op": {
+    "op": {
+     "Genesis": {
+      "founder": "991bdc812e639168bdd765cfd671f097a1a112de494514c012785bcaf4c8c64f",
+      "label": "foreign",
+      "policy": {
+       "admission_quorum": 1,
+       "revocation_quorum": 1,
+       "policy_change_quorum": 1,
+       "tie_break": "DenyPrecedence"
+      }
+     }
+    },
+    "predecessors": [],
+    "author": "991bdc812e639168bdd765cfd671f097a1a112de494514c012785bcaf4c8c64f",
+    "signature": "QPF4LQg7imOSEWrnvl3Fuj56SSFD/WEykeVLd/YQfM+P/r5hgy/0NIH9tprpGhmpTEqlHEytQ4NgxvMALJkfDQ=="
+   }
+  }
+ ]
+}
