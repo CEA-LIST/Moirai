@@ -264,6 +264,10 @@
 //! - `GET  /api/model/<id>/metrics`   — that model's counters
 //! - `GET  /api/model/<id>/version`   — that model's delivered frontier, as
 //!   JCS bytes: replica id to delivered count, zero entries omitted
+//! - `GET  /api/model/<id>/capture`   — under governance, one signed version of
+//!   that model (501 under lite, 409 with no rules digest): `export`, the state
+//!   route's bytes, `payload` and `attestation` in base64, `version_digest`,
+//!   `signer` and `model_id`
 //! - `POST /api/op`        — submit an operation to the default log
 //! - `GET  /api/state`     — query the default log's state
 //! - `GET  /api/metamodel` — the first metamodel descriptor, when configured
@@ -287,6 +291,8 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use moirai_audit::version::{attestation, payload_v1, version_digest};
 use moirai_governance::key::{SEED_ENV, SEED_LENGTH, unhex};
 use moirai_governance::policy::{Credential, Role};
 use moirai_governance::seam::hash::Hash;
@@ -723,21 +729,25 @@ fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<std::cell::Ref<'a, Inte
     node.hosted(log_id).and_then(Governed::model)
 }
 
-/// `GET /api/model/{id}/version`: the delivered frontier as RFC 8785 (JCS)
-/// bytes, replica id to delivered count, zero entries left out, keys in UTF-16
-/// code-unit order.
-fn frontier_answer(hosted: &InterpReplica) -> Answer {
+/// The delivered frontier: replica id to delivered count, zero entries left out.
+fn frontier(hosted: &InterpReplica) -> Vec<(String, u64)> {
     let version = hosted.model().tcsb().matrix_clock().origin_version();
     let resolver = version.resolver();
-    let mut entries: Vec<(&str, usize)> = version
+    version
         .iter()
         .filter(|(_, seq)| *seq > 0)
-        .filter_map(|(idx, seq)| Some((resolver.resolve(idx)?.0.as_str(), seq)))
-        .collect();
+        .filter_map(|(idx, seq)| Some((resolver.resolve(idx)?.0.clone(), seq as u64)))
+        .collect()
+}
+
+/// `GET /api/model/{id}/version`: the frontier as RFC 8785 (JCS) bytes, keys in
+/// UTF-16 code-unit order.
+fn frontier_answer(hosted: &InterpReplica) -> Answer {
+    let mut entries = frontier(hosted);
     entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
     let body: Vec<String> = entries
         .iter()
-        .map(|(id, seq)| format!("{}:{seq}", Value::from(*id)))
+        .map(|(id, seq)| format!("{}:{seq}", Value::from(id.as_str())))
         .collect();
     Answer {
         status: 200,
@@ -1040,6 +1050,56 @@ impl Plane {
                 format!("no governance operation {hash} is stored here"),
             ),
         }
+    }
+
+    /// `GET /api/model/{id}/capture`: one signed version of a model, read whole in
+    /// this call. The node's own key signs it, never the admin key.
+    fn capture(&mut self, node: &Node, gov: &LogId, log_id: &LogId) -> Result<Value, Refused> {
+        let hosted = replica(node, log_id)
+            .ok_or_else(|| (404, format!("model {log_id} is not hosted here")))?;
+        let Some(key) = node_key(&self.replica_id).filter(|_| Self::signed(node, gov)) else {
+            return Err((501, "a capture needs a signed governance session".into()));
+        };
+        // A rebase delivered since the loop last looked moved the state's rules.
+        self.resolve_bindings(node);
+        let rules = self
+            .bindings
+            .get(log_id)
+            .filter(|binding| binding.state != BindingState::Foreign)
+            .and_then(|binding| binding.key.as_deref())
+            .ok_or_else(|| (409, format!("model {log_id} has no rules digest here")))?;
+        let log = node.hosted(gov).and_then(Governed::gov);
+        let plane = log
+            .ok_or_else(|| (404, format!("{gov} is not hosted here")))?
+            .plane()
+            .read();
+        let session = plane.session_id().as_hash().to_string();
+        let heads: Vec<String> = plane
+            .gref()
+            .heads()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let export = hosted.read_state().to_string();
+        let failed = |e: moirai_audit::version::VersionError| (500, e.to_string());
+        let payload = payload_v1(
+            log_id.as_str(),
+            rules,
+            export.as_bytes(),
+            &frontier(&hosted),
+            &session,
+        )
+        .map_err(failed)?;
+        let digest = version_digest(&payload);
+        let attested = attestation(&key, &digest, &session, &heads).map_err(failed)?;
+        Ok(json!({
+            "export": STANDARD.encode(export),
+            "payload": STANDARD.encode(payload),
+            "attestation": STANDARD.encode(attested),
+            "version_digest": digest,
+            "signer": key.key().display_id(),
+            "model_id": log_id.as_str(),
+        }))
     }
 
     /// Serve one more descriptor, now: `added: false` when this key is held.
@@ -2188,7 +2248,9 @@ impl Plane {
                     | ["version"]
             ) | ("POST", ["op"] | ["ops"] | ["migrate"])
         );
-        if !known {
+        // Off, capture falls through to the 404 it always had.
+        let capture = (method, leaf) == ("GET", &["capture"]) && self.governance.is_some();
+        if !known && !capture {
             return None;
         }
         let log_id = match LogId::parse(id) {
@@ -2216,6 +2278,13 @@ impl Plane {
                 Some(hosted) => frontier_answer(&hosted),
                 None => error(404, format!("model {} is not hosted here", log_id.as_str())),
             },
+            ("GET", ["capture"]) => {
+                let gov = self.governance.clone()?;
+                match self.capture(node, &gov, &log_id) {
+                    Ok(capture) => json_answer(200, &capture),
+                    Err((status, message)) => error(status, message),
+                }
+            }
             ("GET", ["metamodel"]) if !node.hosts(&log_id) => not_found(),
             ("GET", ["metamodel"]) => match self.bindings.get(&log_id) {
                 None => self.descriptor_for(None),
