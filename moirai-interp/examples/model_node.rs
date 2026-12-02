@@ -941,9 +941,26 @@ impl Plane {
         op_answer(&node.apply_op_to(gov, op))
     }
 
-    /// `POST /api/governance`: merges operations signed elsewhere, broadcasts what
-    /// that placed in G, and answers one result per operation.
-    fn governance_import(node: &mut Node, gov: &LogId, body: &str) -> Answer {
+    /// Broadcasts the operations the governance door took that G has placed: after
+    /// each write here, and in the loop for those a peer's operation released.
+    fn broadcast_imported(&self, node: &mut Node) {
+        let Some(gov) = &self.governance else {
+            return;
+        };
+        let Some(log) = node.hosted(gov).and_then(Governed::gov) else {
+            return;
+        };
+        let events: Vec<Value> = log
+            .take_unsent()
+            .into_iter()
+            .map(|op| json!({ "log_id": gov.as_str(), "ops": [op] }))
+            .collect();
+        node.broadcast_events(gov, events);
+    }
+
+    /// `POST /api/governance`: merges operations signed elsewhere and answers one
+    /// result per operation; [`Self::broadcast_imported`] sends them.
+    fn governance_import(node: &Node, gov: &LogId, body: &str) -> Answer {
         if !Self::signed(node, gov) {
             return error(
                 409,
@@ -960,19 +977,10 @@ impl Plane {
         let Some(log) = node.hosted(gov).and_then(Governed::gov) else {
             return not_found();
         };
-        let mut events = Vec::new();
         let mut results = Vec::with_capacity(ops.len());
         for op in ops {
             results.push(match decode_op(op) {
-                Ok(op) => {
-                    let (result, placed) = log.import(op);
-                    events.extend(
-                        placed
-                            .into_iter()
-                            .map(|op| json!({ "log_id": gov.as_str(), "ops": [op] })),
-                    );
-                    result
-                }
+                Ok(op) => log.import(op),
                 Err((step, cause, hash)) => {
                     let mut result = json!({ "receipt": "refused", "step": step, "cause": cause });
                     if let Some(hash) = hash {
@@ -982,7 +990,6 @@ impl Plane {
                 }
             });
         }
-        node.broadcast_events(gov, events);
         json_answer(200, &json!({ "results": results }))
     }
 
@@ -2230,6 +2237,7 @@ impl Routes<GovernedFactory<Factory>, AnyTransport> for Plane {
                     [_, _, verb] => Self::governance_op(node, gov.as_ref()?, verb, body),
                     _ => Self::governance_import(node, gov.as_ref()?, body),
                 };
+                self.broadcast_imported(node);
                 // This node's own op, or one imported here, is no peer's history.
                 if self.awaiting_join.is_some() {
                     self.awaiting_join = Some(self.gov_ops(node));
@@ -3107,6 +3115,7 @@ fn main() {
         node.poll();
         plane.join_on_peer_history(&mut node);
         plane.sync_governance(&mut node);
+        plane.broadcast_imported(&mut node);
         plane.collect_deliveries();
         plane.report_to_dashboard(&node);
         thread::sleep(Duration::from_millis(10));

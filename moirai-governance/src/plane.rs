@@ -939,10 +939,11 @@ impl GovPlane {
     /// authority for it at its own cut, the fold's test through this plane's
     /// memo; false for one this DAG does not hold.
     pub fn authorized(&mut self, hash: &Hash) -> Result<bool, GovernanceError> {
-        match self.dag.get(hash).cloned() {
-            Some(op) => self.may_cast(&op),
-            None => Ok(false),
-        }
+        let Some(op) = self.dag.get(hash) else {
+            return Ok(false);
+        };
+        let view = self.dag.fold_with(op.predecessors(), &mut self.memo)?;
+        Ok(op.op().may_be_cast_by(view.role_of(op.author())))
     }
 
     /// [`GovPlane::authorized`] of an operation this DAG need not hold yet; an

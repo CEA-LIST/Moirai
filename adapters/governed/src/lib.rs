@@ -126,6 +126,8 @@ pub struct GovLog {
     holding: Holding,
     /// Governance ops refused at receive since start.
     refused: Cell<u64>,
+    /// Ops the door took, parked or placed, that are still to be broadcast.
+    unsent: RefCell<BTreeSet<Hash>>,
     /// Boxed: a signing key would make every hosted log as large as G.
     keypair: Option<Box<ReplicaKeypair>>,
 }
@@ -140,6 +142,23 @@ impl GovLog {
         std::mem::take(&mut self.journal.borrow_mut().wanted)
             .into_iter()
             .collect()
+    }
+
+    /// The ops the door took that G has placed since the last call, for the caller
+    /// to broadcast: one parked here may have been released by a peer's op, which no
+    /// other node sends on.
+    pub fn take_unsent(&self) -> Vec<SignedGovOp> {
+        let mut unsent = self.unsent.borrow_mut();
+        if unsent.is_empty() {
+            return Vec::new();
+        }
+        let plane = self.plane.read();
+        let (placed, parked): (Vec<Hash>, Vec<Hash>) = std::mem::take(&mut *unsent)
+            .into_iter()
+            .partition(|hash| plane.dag().contains(hash));
+        unsent.extend(parked);
+        drop(plane);
+        self.plane.hold_of(&placed)
     }
 
     /// Whether a model log still holds an op that is not fenced.
@@ -208,22 +227,22 @@ impl GovLog {
         found
     }
 
-    /// Merges an op signed elsewhere (the governance door): its result, and the
-    /// ops this placed in G, itself and the parked ones it released, for the
-    /// caller to broadcast. Unlike an op from a peer, one whose author could not
-    /// cast it at its own predecessors is refused before G stores it.
-    pub fn import(&self, op: SignedGovOp) -> (Value, Vec<SignedGovOp>) {
+    /// Merges an op signed elsewhere (the governance door) and answers its result;
+    /// [`GovLog::take_unsent`] has what to broadcast. Unlike an op from a peer, one
+    /// whose author could not cast it at its own predecessors is refused before G
+    /// stores it.
+    pub fn import(&self, op: SignedGovOp) -> Value {
         let hash = *op.hash();
         let answer = |receipt: &str| json!({ "receipt": receipt, "hash": hash.to_string() });
         let refused = |cause: String| {
             let mut result = answer("refused");
             result["step"] = json!("fold");
             result["cause"] = json!(cause);
-            (result, Vec::new())
+            result
         };
         let mut plane = self.plane.write();
         if plane.dag().contains(&hash) {
-            return (answer("already_present"), Vec::new());
+            return answer("already_present");
         }
         let missing: Vec<String> = op
             .predecessors()
@@ -232,15 +251,22 @@ impl GovLog {
             .map(ToString::to_string)
             .collect();
         if !missing.is_empty() {
+            let why = if op.is_signed() != plane.dag().is_signed() {
+                "it is not of the session's mode"
+            } else if op.op().is_genesis() {
+                "it is a second genesis"
+            } else {
+                "too many are held already, post it again later"
+            };
             if plane.merge([op]).refused().contains(&hash) {
                 return refused(format!(
-                    "operation {hash} is not held for its absent predecessors: it is a genesis, \
-                     it is not of the session's mode, or too many are held already"
+                    "operation {hash} is not held for its absent predecessors: {why}"
                 ));
             }
+            self.unsent.borrow_mut().insert(hash);
             let mut result = answer("parked");
             result["missing"] = json!(missing);
-            return (result, Vec::new());
+            return result;
         }
         // An op without predecessors is the apply's to refuse, by its own cause.
         if !op.predecessors().is_empty() {
@@ -255,17 +281,19 @@ impl GovLog {
                 Err(e) => return refused(e.to_string()),
             }
         }
-        let mut placed = match plane.apply_settling(op) {
+        let released = match plane.apply_settling(op) {
             Ok(released) => released,
             Err(e) => return refused(e.to_string()),
         };
         drop(plane);
-        for (author, cause) in self.unauthorized(&placed) {
+        for (author, cause) in self.unauthorized(&released) {
             self.refuse(&author, &cause);
         }
         self.refold_models();
-        placed.insert(0, hash);
-        (answer("inserted"), self.plane.hold_of(&placed))
+        let mut unsent = self.unsent.borrow_mut();
+        unsent.insert(hash);
+        unsent.extend(released);
+        answer("inserted")
     }
 
     /// The session, the heads, the members and roles of the fold, the ops
@@ -714,6 +742,7 @@ where
                 models: governance.models.clone(),
                 holding: self.holding.clone(),
                 refused: Cell::new(0),
+                unsent: RefCell::default(),
                 keypair: governance.keypair.clone().map(Box::new),
             }),
             _ => {
