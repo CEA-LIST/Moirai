@@ -6,14 +6,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use moirai_governance::ModelSigner;
+use moirai_governance::key::unhex;
+use moirai_governance::model::{TransferStatement, digest_of};
 use moirai_governance::seam::admission::AdmissionRequest;
 use moirai_governance::seam::gref::Gref;
 use moirai_governance::seam::hash::Hash;
 use moirai_governance::seam::signature::{
     Attestation, Authorship, Envelope, EventAuthenticator, EventSignature,
 };
-use moirai_governance::{Namer, Role, SharedPlane, Verdict};
+use moirai_governance::{
+    ModelSigner, Namer, Principal, PublicKey, Role, SharedPlane, Signature, Verdict,
+};
 use moirai_interp::{ModelLog, ModelOp};
 use moirai_netstack::{
     LogId, LogPayload, Opaque, Progress, ReplicaFactory, ReplicaPort, decode_json,
@@ -26,12 +29,13 @@ use moirai_protocol::broadcast::{
     since::Since,
     tcsb::{StateSnapshot, Tcsb},
 };
-use moirai_protocol::clock::version_vector::Seq;
-use moirai_protocol::event::Event;
+use moirai_protocol::clock::version_vector::{Seq, Version};
+use moirai_protocol::event::{Event, id::EventId};
 use moirai_protocol::replica::{IsReplica, Replica, ReplicaId, with_network_id_validation};
+use moirai_semantics::metamodel_digest;
 use moirai_state_json::QueryableLog;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The replica behind one hosted model log.
 pub type Model = Replica<ModelLog, Tcsb<ModelOp>>;
@@ -65,7 +69,68 @@ enum Payload {
 const CUTS: &str = "cuts";
 
 /// One carried cut: origin, sequence, cut and name.
-type CarriedCut = (String, Seq, Cut, Option<Hash>);
+type CarriedCut = (ReplicaId, Seq, Cut, Option<Hash>);
+
+/// Cuts and names by origin and sequence.
+type Cuts = HashMap<(String, Seq), (Cut, Option<Hash>)>;
+
+/// The snapshot key under which a signed state transfer carries the donor's
+/// statement and its signature, each in lowercase hex.
+const TRANSFER: &str = "transfer";
+
+/// Why a state transfer was refused: the failing check's token, and the text.
+type Refusal = (&'static str, String);
+
+fn refusal(from: &str, check: &'static str, why: impl std::fmt::Display) -> Refusal {
+    (check, format!("a snapshot from {from} refused: {why}"))
+}
+
+/// The parts of a snapshot the cut check reads, which `StateSnapshot` keeps private.
+#[derive(Deserialize)]
+struct Carried {
+    delivered: Version,
+    outbox: Vec<Event<ModelOp>>,
+}
+
+/// The highest sequence of every origin in `version`.
+fn by_origin(version: &Version) -> HashMap<String, Seq> {
+    version
+        .iter()
+        .filter_map(|(idx, seq)| Some((version.resolver().resolve(idx)?.0.clone(), seq)))
+        .collect()
+}
+
+/// `delivered` as a statement's frontier, or `None` when an origin is no key's id.
+fn key_frontier(delivered: &HashMap<String, Seq>) -> Option<Vec<([u8; 32], u64)>> {
+    let mut frontier = delivered
+        .iter()
+        .filter(|(_, seq)| **seq > 0)
+        .map(|(id, seq)| Some((unhex(id)?, *seq as u64)))
+        .collect::<Option<Vec<_>>>()?;
+    frontier.sort_unstable();
+    Some(frontier)
+}
+
+/// The digest of the descriptor `log` was opened with.
+fn rules_digest(log: &ModelLog) -> Option<String> {
+    let descriptor = serde_json::from_str(log.opened_descriptor()?).ok()?;
+    Some(metamodel_digest(&descriptor))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The statement and signature of a snapshot's [`TRANSFER`] value.
+fn read_statement(transfer: &Value) -> Option<(TransferStatement, [u8; 64])> {
+    let text = transfer["statement"].as_str()?;
+    let bytes: Vec<u8> = (0..text.len())
+        .step_by(2)
+        .map(|at| unhex::<1>(text.get(at..at + 2)?).map(|[byte]| byte))
+        .collect::<Option<_>>()?;
+    let signature = unhex(transfer["signature"].as_str()?)?;
+    Some((TransferStatement::from_bytes(&bytes)?, signature))
+}
 
 /// The governance heads an event was written under, the model events it
 /// names as predecessors (the fence's ties), and its writer's signature over
@@ -175,7 +240,7 @@ struct Gate {
     held: BTreeMap<String, BTreeMap<Seq, Held>>,
     /// The cut and name of each event sent or received here that is still in
     /// the outbox or inbox, and of each origin's latest delivered one.
-    cuts: HashMap<(String, Seq), (Cut, Option<Hash>)>,
+    cuts: Cuts,
     /// Members whose rows this log leaves out of the stable minimum: the ones
     /// the fold withdrew (a stranger the fold never decided about is counted).
     masked: BTreeSet<String>,
@@ -190,10 +255,14 @@ struct Gate {
     last_drop: Option<String>,
     /// Origins whose first drop was logged, at most [`MAX_HELD`].
     drop_logged: BTreeSet<String>,
-    /// Signed mode (`sign_as` was called): only a proven signature is admissible.
-    signed: bool,
-    /// Whether this log's authenticator can sign its writes (signed mode).
-    signs: bool,
+    /// Set in signed mode (`sign_as` was called): only a proven signature is
+    /// admissible, and transfers travel under a signed statement.
+    signer: Option<ModelSigner>,
+    /// The rules digest this log was joined under, when the join named one.
+    expected_rules: Option<String>,
+    /// State transfers refused since start, and the latest refusal.
+    transfers_refused: u64,
+    last_refused_transfer: Option<String>,
 }
 
 /// How many refusals a gate remembers: past it, the oldest is forgotten.
@@ -366,12 +435,7 @@ impl InterpReplica {
 
     /// The highest sequence of every origin delivered here.
     fn delivered_by_origin(&self) -> HashMap<String, Seq> {
-        let since = self.replica.since();
-        let version = since.since().version();
-        version
-            .iter()
-            .filter_map(|(idx, seq)| Some((version.resolver().resolve(idx)?.0.clone(), seq)))
-            .collect()
+        by_origin(self.replica.since().since().version())
     }
 
     /// The origin and sequence of every event in the outbox.
@@ -459,7 +523,7 @@ impl InterpReplica {
         } = attestation;
         // Signed, only a writer's proven signature is admissible: a missing or
         // forged one is refused visibly, never delivered or held.
-        if gate.signed && !authorship.is_proven() {
+        if gate.signer.is_some() && !authorship.is_proven() {
             if first_refusal(&mut gate.refusals, &origin, seq, name, true) {
                 gate.refused += 1;
                 let cause = match (cut.signature, &cut.malformed) {
@@ -665,7 +729,8 @@ impl InterpReplica {
                 .flat_map(BTreeMap::values)
                 .filter(|h| h.fenced)
                 .count();
-            gate.journal.borrow_mut().count(
+            let mut journal = gate.journal.borrow_mut();
+            journal.count(
                 &self.log,
                 held,
                 fenced,
@@ -673,7 +738,256 @@ impl InterpReplica {
                 gate.dropped,
                 gate.last_drop.as_deref(),
             );
+            journal.count_transfers(
+                &self.log,
+                gate.transfers_refused,
+                gate.last_refused_transfer.as_deref(),
+            );
         }
+    }
+
+    /// This replica's statement over the transfer of `snapshot` and the log's
+    /// `text` to `requester`, signed; `None` without a key, or for an id that is none.
+    fn sign_transfer(&self, requester: &str, snapshot: &Value, text: &str) -> Option<Value> {
+        let gate = self.gate.as_ref()?;
+        let signer = gate.signer.as_ref()?;
+        let plane = gate.plane.read();
+        let (snapshot_sha256, snapshot_len) = digest_of(snapshot.to_string().as_bytes());
+        let (log_sha256, log_len) = digest_of(text.as_bytes());
+        let statement = TransferStatement {
+            requester: unhex(requester)?,
+            donor: *signer.public()?.as_bytes(),
+            nonce: [0; 32],
+            log_id: self.log.clone(),
+            rules_digest: rules_digest(self.replica.log())
+                .and_then(|digest| unhex(&digest))
+                .unwrap_or_default(),
+            session: *plane.session_id().as_hash().as_bytes(),
+            donor_heads: plane.gref().heads().iter().map(|h| *h.as_bytes()).collect(),
+            frontier: key_frontier(&self.delivered_by_origin())?,
+            snapshot_sha256,
+            snapshot_len,
+            log_sha256,
+            log_len,
+        };
+        let signature = signer.sign_transfer(&statement)?;
+        Some(json!({ "statement": hex(&statement.to_bytes()), "signature": hex(&signature) }))
+    }
+
+    /// The statement of a signed transfer from `from`, for this requester, log
+    /// and session, and its signature, not verified yet.
+    fn addressed(
+        &self,
+        gate: &Gate,
+        from: &str,
+        transfer: Option<Value>,
+    ) -> Result<(TransferStatement, [u8; 64]), Refusal> {
+        let (statement, signature) = transfer
+            .as_ref()
+            .and_then(read_statement)
+            .ok_or_else(|| refusal(from, "bad_signature", "it carries no signed statement"))?;
+        let named = |check, what| {
+            let why = format!("its statement names another {what}");
+            Err(refusal(from, check, why))
+        };
+        if unhex(from) != Some(statement.donor) {
+            return named("wrong_donor", "donor");
+        }
+        if unhex(self.replica_id()) != Some(statement.requester) {
+            return named("wrong_requester", "requester");
+        }
+        if statement.log_id != self.log {
+            return named("wrong_log", "log");
+        }
+        if statement.session != *gate.plane.read().session_id().as_hash().as_bytes() {
+            return named("wrong_session", "session");
+        }
+        Ok((statement, signature))
+    }
+
+    /// Refuses a transfer whose carried `cuts` the fold refutes, or, signed, one
+    /// whose snapshot carries a delivered event without its writer's proven
+    /// signature; names the carried events anew. Records nothing in the plane.
+    fn attest_cuts(
+        &self,
+        gate: &Gate,
+        from: &str,
+        signed: Option<Carried>,
+        cuts: &mut Cuts,
+    ) -> Result<(), Refusal> {
+        let refused = |why: String| refusal(from, "cut_not_attested", why);
+        // Signed, a compacted event's cut has nothing to verify: judged on membership alone.
+        let authorship = match signed {
+            Some(_) => Authorship::Proven,
+            None => Authorship::Unproven,
+        };
+        if let Some(Carried { delivered, outbox }) = signed {
+            let delivered = by_origin(&delivered);
+            let mut events = Vec::with_capacity(outbox.len());
+            for event in outbox {
+                let key = (event.id().origin_id().0.clone(), event.id().seq());
+                // Pending at the donor: not adopted as delivered, its resent copy is gated.
+                if key.1 > delivered.get(&key.0).copied().unwrap_or(0) {
+                    continue;
+                }
+                let Some((cut, _)) = cuts.get(&key) else {
+                    let (origin, seq) = key;
+                    return Err(refused(format!("{origin}'s op {seq} has no cut")));
+                };
+                events.push((event, cut.clone()));
+            }
+            let attested = self.attest(&events);
+            for ((event, cut), Attestation { authorship, digest }) in
+                events.into_iter().zip(attested)
+            {
+                let key = (event.id().origin_id().0.clone(), event.id().seq());
+                if !authorship.is_proven() {
+                    let (origin, seq) = key;
+                    return Err(refused(format!(
+                        "{origin}'s op {seq} has no proven signature"
+                    )));
+                }
+                cuts.insert(key, (cut, digest));
+            }
+        }
+        let plane = gate.plane.read();
+        for ((origin, seq), (cut, name)) in &*cuts {
+            let mut table = Interner::new();
+            let (idx, _) = table.intern(&ReplicaId::from(origin.as_str()));
+            let id = EventId::new(idx, *seq, table.resolver());
+            let request = AdmissionRequest::new(&id, &cut.gref, &cut.predecessors)
+                .with_digest(*name)
+                .with_authorship(authorship);
+            if matches!(plane.verdict(&request), Verdict::Unauthorized) {
+                return Err(refused(format!(
+                    "the governance fold refutes {origin}'s op {seq}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// A transfer from `from`, read and, under governance, checked against the
+    /// fold as it is now; nothing here changes.
+    fn read_transfer(
+        &self,
+        from: &str,
+        mut body: Opaque,
+        mut log: LogPayload,
+    ) -> Result<(StateSnapshot<ModelOp>, ModelLog, Cuts), Refusal> {
+        let unreadable = |why: String| refusal(from, "unreadable", why);
+        let signed = self.gate.as_ref().filter(|gate| gate.signer.is_some());
+        let statement = match signed {
+            Some(gate) => {
+                let transfer = body.as_object_mut().and_then(|body| body.remove(TRANSFER));
+                Some(self.addressed(gate, from, transfer)?)
+            }
+            None => None,
+        };
+        if let Some(gate) = &self.gate {
+            let donor = Principal::from_display_id(from);
+            let plane = gate.plane.read();
+            if !donor.is_some_and(|donor| plane.view().is_member(&donor)) {
+                let why = "its donor is not a member of the governance fold";
+                return Err(refusal(from, "donor_not_admitted", why));
+            }
+        }
+        if let Some((statement, signature)) = &statement {
+            let signature = Signature::from_bytes(signature);
+            if !PublicKey::from_display_id(from)
+                .is_some_and(|key| key.verify(&statement.to_bytes(), &signature))
+            {
+                let why = "its statement does not verify under the donor's key";
+                return Err(refusal(from, "bad_signature", why));
+            }
+            if digest_of(body.to_string().as_bytes())
+                != (statement.snapshot_sha256, statement.snapshot_len)
+            {
+                let why = "it is not the snapshot its statement names";
+                return Err(refusal(from, "snapshot_mismatch", why));
+            }
+            let value = log
+                .decode_within(MAX_STATE_TRANSFER_LOG_BYTES as u64)
+                .ok_or_else(|| unreadable("its log does not decode".to_string()))?;
+            if value.as_str().map(|text| digest_of(text.as_bytes()))
+                != Some((statement.log_sha256, statement.log_len))
+            {
+                let why = "its log is not the one its statement names";
+                return Err(refusal(from, "log_mismatch", why));
+            }
+            log = LogPayload::Plain(value);
+        }
+        let carried: Vec<CarriedCut> = match (&self.gate, body.get(CUTS)) {
+            (None, _) => Vec::new(),
+            (Some(_), None) => {
+                return Err(unreadable(
+                    "it carries no cuts while governance is on".to_string(),
+                ));
+            }
+            (Some(_), Some(cuts)) => {
+                decode_remote(cuts).map_err(|e| unreadable(format!("its cuts {e}")))?
+            }
+        };
+        if let Some(e) = carried
+            .iter()
+            .find_map(|(_, _, cut, _)| cut.malformed.as_ref())
+        {
+            return Err(unreadable(format!("a cut's signature is malformed: {e}")));
+        }
+        let snapshot: StateSnapshot<ModelOp> = decode_remote(&body).map_err(|e| {
+            let why = format!("a malformed snapshot from {from}: {e}");
+            ("unreadable", why)
+        })?;
+        // Every member list must be the snapshot's, or adopting panics.
+        snapshot
+            .validate_members()
+            .map_err(|member| unreadable(format!("unknown snapshot member {member}")))?;
+        let value = log
+            .decode_within(MAX_STATE_TRANSFER_LOG_BYTES as u64)
+            .ok_or_else(|| unreadable("its log does not decode".to_string()))?;
+        // Event ids and versions in the log decode against the snapshot's members.
+        let state: ModelLog = snapshot
+            .resolver()
+            .with_members(|| match &value {
+                // Signed, the log is its text, read once: a float may not survive a second.
+                Value::String(text) if signed.is_some() => {
+                    with_network_id_validation(|| decode_json(text.as_bytes()))
+                }
+                value => decode_remote(value),
+            })
+            .map_err(|e| unreadable(format!("its log does not decode: {e}")))?;
+        let mut cuts: Cuts = carried
+            .into_iter()
+            .map(|(origin, seq, cut, name)| ((origin.0, seq), (cut, name)))
+            .collect();
+        if let Some(gate) = &self.gate {
+            if let Some(expected) = &gate.expected_rules {
+                let rules = rules_digest(&state);
+                if rules.as_ref() != Some(expected) {
+                    let why = format!(
+                        "its log is under rules {}, the join named {expected}",
+                        rules.as_deref().unwrap_or("that do not read")
+                    );
+                    return Err(refusal(from, "rules_mismatch", why));
+                }
+            }
+            let carried = match &statement {
+                Some((statement, _)) => {
+                    let carried: Carried =
+                        decode_remote(&body).map_err(|e| unreadable(e.to_string()))?;
+                    if key_frontier(&by_origin(&carried.delivered))
+                        != Some(statement.canonical_frontier())
+                    {
+                        let why = "its delivered frontier is not the one its statement names";
+                        return Err(refusal(from, "frontier_mismatch", why));
+                    }
+                    Some(carried)
+                }
+                None => None,
+            };
+            self.attest_cuts(gate, from, carried, &mut cuts)?;
+        }
+        Ok((snapshot, state, cuts))
     }
 
     /// A body of this log, or why not.
@@ -714,7 +1028,8 @@ impl ReplicaPort for InterpReplica {
                         heads.join(", ")
                     ));
                 }
-                if gate.signed && !gate.signs {
+                let keyless = |signer: &ModelSigner| signer.public().is_none();
+                if gate.signer.as_ref().is_some_and(keyless) {
                     return Err(format!(
                         "{me} holds no signing key: a write it cannot sign is refused here, as every peer would refuse it"
                     ));
@@ -909,7 +1224,9 @@ impl ReplicaPort for InterpReplica {
                 .cuts
                 .iter()
                 .filter(|((origin, seq), _)| *seq <= delivered.get(origin).copied().unwrap_or(0))
-                .map(|((origin, seq), (cut, name))| (origin.clone(), *seq, cut.clone(), *name))
+                .map(|((origin, seq), (cut, name))| {
+                    (origin.as_str().into(), *seq, cut.clone(), *name)
+                })
                 .collect();
             snapshot[CUTS] = to_json(cuts);
         }
@@ -969,7 +1286,7 @@ impl ReplicaPort for InterpReplica {
 
     /// The log is exported before the requester is admitted, as model_node does.
     fn state_transfer(&mut self, requester: &str) -> Option<Result<(Opaque, LogPayload), String>> {
-        let exported = match serde_json::to_value(self.replica.log()) {
+        let mut exported = match serde_json::to_value(self.replica.log()) {
             Ok(exported) => exported,
             Err(e) => {
                 return Some(Err(format!(
@@ -977,7 +1294,13 @@ impl ReplicaPort for InterpReplica {
                 )));
             }
         };
-        let raw = serde_json::to_vec(&exported).expect("a JSON value serializes");
+        let mut raw = serde_json::to_vec(&exported).expect("a JSON value serializes");
+        let signed = self.gate.as_ref().is_some_and(|gate| gate.signer.is_some());
+        if signed {
+            // The text itself travels, so that what is hashed is what was sent.
+            exported = Value::from(String::from_utf8(raw).expect("JSON is UTF-8"));
+            raw = serde_json::to_vec(&exported).expect("a JSON value serializes");
+        }
         let me = self.replica_id().to_string();
         if raw.len() > MAX_STATE_TRANSFER_LOG_BYTES {
             eprintln!(
@@ -997,8 +1320,19 @@ impl ReplicaPort for InterpReplica {
             self.log,
             raw.len()
         );
-        let snapshot = self.snapshot_for(requester)?;
-        Some(snapshot.map(|snapshot| (snapshot, LogPayload::encode(exported, &raw))))
+        let mut snapshot = match self.snapshot_for(requester)? {
+            Ok(snapshot) => snapshot,
+            Err(e) => return Some(Err(e)),
+        };
+        if let (true, Some(text)) = (signed, exported.as_str()) {
+            let Some(transfer) = self.sign_transfer(requester, &snapshot, text) else {
+                return Some(Err(format!(
+                    "this replica cannot sign a state transfer to {requester}: it holds no key, or an id is not a key's"
+                )));
+            };
+            snapshot[TRANSFER] = transfer;
+        }
+        Some(Ok((snapshot, LogPayload::encode(exported, &raw))))
     }
 
     /// Whether the snapshot's member order disagrees with the table this
@@ -1018,39 +1352,19 @@ impl ReplicaPort for InterpReplica {
         snapshot: Opaque,
         log: LogPayload,
     ) -> Result<(), String> {
-        let carried: Vec<CarriedCut> = match (&self.gate, snapshot.get(CUTS)) {
-            (None, _) => Vec::new(),
-            (Some(_), None) => {
-                return Err(format!(
-                    "a snapshot from {from} refused: it carries no cuts while governance is on"
-                ));
+        let (snapshot, state, cuts) = match self.read_transfer(from, snapshot, log) {
+            Ok(read) => read,
+            Err((check, why)) => {
+                let Some(gate) = &mut self.gate else {
+                    return Err(why);
+                };
+                let refused = format!("{check}: {why}");
+                gate.transfers_refused += 1;
+                gate.last_refused_transfer = Some(refused.clone());
+                self.count();
+                return Err(refused);
             }
-            (Some(_), Some(cuts)) => serde_json::from_value(cuts.clone())
-                .map_err(|e| format!("a snapshot from {from} refused: its cuts {e}"))?,
         };
-        if let Some(e) = carried
-            .iter()
-            .find_map(|(_, _, cut, _)| cut.malformed.as_ref())
-        {
-            return Err(format!(
-                "a snapshot from {from} refused: a cut's signature is malformed: {e}"
-            ));
-        }
-        let snapshot: StateSnapshot<ModelOp> = decode_remote(&snapshot)
-            .map_err(|e| format!("a malformed snapshot from {from}: {e}"))?;
-        // Every member list must be the snapshot's, or adopting panics.
-        snapshot.validate_members().map_err(|member| {
-            format!("a snapshot from {from} refused: unknown snapshot member {member}")
-        })?;
-        let refused = |why: String| format!("a snapshot from {from} refused: its log {why}");
-        let value = log
-            .decode_within(MAX_STATE_TRANSFER_LOG_BYTES as u64)
-            .ok_or_else(|| refused("does not decode".to_string()))?;
-        // Event ids and versions in the log decode against the snapshot's members.
-        let state: ModelLog = snapshot
-            .resolver()
-            .with_members(|| decode_remote(&value))
-            .map_err(|e| refused(format!("does not decode: {e}")))?;
         self.replica.adopt(snapshot, state);
         // Adopting drops the mask and the Tcsb inbox: the fold puts the mask back, and
         // every cut past the adopted delivered frontier goes (the adopted outbox may hold
@@ -1058,13 +1372,9 @@ impl ReplicaPort for InterpReplica {
         let delivered = self.delivered_by_origin();
         if let Some(gate) = &mut self.gate {
             gate.masked.clear();
+            gate.cuts.extend(cuts);
             gate.cuts
                 .retain(|key, _| key.1 <= delivered.get(&key.0).copied().unwrap_or(0));
-            gate.cuts.extend(
-                carried
-                    .into_iter()
-                    .map(|(origin, seq, cut, name)| ((origin, seq), (cut, name))),
-            );
             self.remask();
             self.drain();
             self.count();
@@ -1087,17 +1397,24 @@ impl Gated for InterpReplica {
             dropped: [0; 2],
             last_drop: None,
             drop_logged: BTreeSet::new(),
-            signed: false,
-            signs: false,
+            signer: None,
+            expected_rules: None,
+            transfers_refused: 0,
+            last_refused_transfer: None,
         });
         self.count();
     }
 
     fn sign_as(&mut self, signer: ModelSigner) {
         if let Some(gate) = &mut self.gate {
-            gate.signed = true;
-            gate.signs = signer.public().is_some();
-            gate.authenticator = Box::new(signer);
+            gate.authenticator = Box::new(signer.clone());
+            gate.signer = Some(signer);
+        }
+    }
+
+    fn expect_rules_digest(&mut self, digest: &str) {
+        if let Some(gate) = &mut self.gate {
+            gate.expected_rules = Some(digest.to_string());
         }
     }
 

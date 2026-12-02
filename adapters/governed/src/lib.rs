@@ -87,6 +87,13 @@ impl Journal {
         );
     }
 
+    /// `log`'s state transfers refused since start, and the latest refusal.
+    pub fn count_transfers(&mut self, log: &str, refused: u64, last: Option<&str>) {
+        if let Some(entry) = self.admission.get_mut(log) {
+            entry["transfers"] = json!({ "refused": refused, "last": last });
+        }
+    }
+
     /// Ask `peer` for G: it sent an op naming governance ops this node lacks.
     pub fn want_sync(&mut self, peer: &str) {
         self.wanted.insert(peer.to_string());
@@ -111,6 +118,9 @@ pub trait Gated: ReplicaPort {
     /// Signs this log's writes and verifies its remote ops with `signer` (signed mode).
     /// Required, not defaulted: a model log that cannot sign must not build into a signed node.
     fn sign_as(&mut self, signer: ModelSigner);
+    /// Adopts from now on only a transferred log opened with the descriptor of
+    /// `digest`; under governance only.
+    fn expect_rules_digest(&mut self, digest: &str);
 }
 
 /// Every model log a factory opened, for G to refold.
@@ -525,6 +535,15 @@ impl<R> Governed<R> {
         match self {
             Self::Model { .. } => None,
             Self::Gov(gov) => Some(gov),
+        }
+    }
+}
+
+impl<R: Gated> Governed<R> {
+    /// [`Gated::expect_rules_digest`] on a model log; nothing on G.
+    pub fn expect_rules_digest(&self, digest: &str) {
+        if let Self::Model { replica, .. } = self {
+            replica.borrow_mut().expect_rules_digest(digest);
         }
     }
 }

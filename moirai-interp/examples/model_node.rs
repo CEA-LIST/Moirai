@@ -1274,6 +1274,9 @@ impl Plane {
         };
         node.host_log(log_id.clone())
             .map_err(|_| already(&log_id))?;
+        if let Some(hosted) = node.hosted(&log_id) {
+            hosted.expect_rules_digest(&key);
+        }
         self.bindings.insert(
             log_id.clone(),
             Binding {

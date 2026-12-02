@@ -16,6 +16,8 @@ moirai-protocol = { path = "../../moirai-protocol", features = ["serde"] }
 # network: the reads are model_node's own (QueryableLog, moirai-state-json's trait).
 moirai-interp = { path = "../../moirai-interp", features = ["network"] }
 moirai-state-json = { path = "../../moirai-state-json" }
+# metamodel_digest: the rules digest a join names (GV.11).
+moirai-semantics = { path = "../../moirai-semantics" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
@@ -24,4 +26,3 @@ moirai-network = { path = "../../moirai-network" }
 moirai-netstack-node = { path = "../../moirai-netstack-node" }
 moirai-netstack-testkit = { path = "../../moirai-netstack-testkit" }
 moirai-netstack-transport = { path = "../../moirai-netstack-transport", default-features = false }
-moirai-semantics = { path = "../../moirai-semantics" }
