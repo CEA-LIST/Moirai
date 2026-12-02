@@ -184,6 +184,12 @@ struct Gate {
     /// reason (a bad signature, or not a member) counts once (an op without a
     /// name counts per copy); pruned at delivery, at most REFUSALS_KEPT.
     refusals: VecDeque<(String, Seq, Hash, bool)>,
+    /// Ops dropped past [`MAX_HELD_PER_ORIGIN`] and past [`MAX_HELD`], since start.
+    dropped: [u64; 2],
+    /// The latest drop's cause.
+    last_drop: Option<String>,
+    /// Origins whose first drop was logged, at most [`MAX_HELD`].
+    drop_logged: BTreeSet<String>,
     /// Signed mode (`sign_as` was called): only a proven signature is admissible.
     signed: bool,
     /// Whether this log's authenticator can sign its writes (signed mode).
@@ -192,6 +198,11 @@ struct Gate {
 
 /// How many refusals a gate remembers: past it, the oldest is forgotten.
 const REFUSALS_KEPT: usize = 4096;
+
+/// How many ops a gate holds per origin and in all: past either, an op is
+/// dropped, not held, and the catch-up fetches it again later.
+const MAX_HELD_PER_ORIGIN: usize = 1024;
+const MAX_HELD: usize = 16_384;
 
 /// Whether this refusal of `origin`'s op `seq` is its first here, remembering it.
 /// `forged` keeps a signature refusal apart from a membership one: the name
@@ -500,6 +511,27 @@ impl InterpReplica {
                 Verdict::Fenced => (true, fenced_cause(&origin)),
             },
         };
+        let cap = if gate.held.get(&origin).map_or(0, BTreeMap::len) >= MAX_HELD_PER_ORIGIN {
+            Some((0, "per-origin cap", MAX_HELD_PER_ORIGIN))
+        } else if gate.held.values().map(BTreeMap::len).sum::<usize>() >= MAX_HELD {
+            Some((1, "per-log cap", MAX_HELD))
+        } else {
+            None
+        };
+        if let Some((i, cap, size)) = cap {
+            gate.dropped[i] += 1;
+            let cause = format!(
+                "{origin}'s op {seq} dropped, not held: the {cap} of {size} held ops is reached"
+            );
+            if gate.drop_logged.len() < MAX_HELD && gate.drop_logged.insert(origin.clone()) {
+                eprintln!(
+                    "[{me}] log {} {cause} (later drops from {origin} are counted, not logged)",
+                    self.log
+                );
+            }
+            gate.last_drop = Some(cause);
+            return;
+        }
         let decision = if fenced { "fenced" } else { "held" };
         gate.journal
             .borrow_mut()
@@ -633,9 +665,14 @@ impl InterpReplica {
                 .flat_map(BTreeMap::values)
                 .filter(|h| h.fenced)
                 .count();
-            gate.journal
-                .borrow_mut()
-                .count(&self.log, held, fenced, gate.refused);
+            gate.journal.borrow_mut().count(
+                &self.log,
+                held,
+                fenced,
+                gate.refused,
+                gate.dropped,
+                gate.last_drop.as_deref(),
+            );
         }
     }
 
@@ -1047,6 +1084,9 @@ impl Gated for InterpReplica {
             masked: BTreeSet::new(),
             refused: 0,
             refusals: VecDeque::new(),
+            dropped: [0; 2],
+            last_drop: None,
+            drop_logged: BTreeSet::new(),
             signed: false,
             signs: false,
         });

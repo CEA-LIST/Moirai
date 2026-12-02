@@ -64,11 +64,26 @@ impl Journal {
         );
     }
 
-    /// `log`'s ops held now, of those fenced, and refused since start.
-    pub fn count(&mut self, log: &str, held: usize, fenced: usize, refused: u64) {
+    /// `log`'s ops held now, of those fenced, refused since start, dropped
+    /// since start past the per-origin and per-log hold caps, and the latest drop.
+    pub fn count(
+        &mut self,
+        log: &str,
+        held: usize,
+        fenced: usize,
+        refused: u64,
+        [per_origin, per_log]: [u64; 2],
+        last_drop: Option<&str>,
+    ) {
         self.admission.insert(
             log.to_string(),
-            json!({ "held": held, "fenced": fenced, "refused": refused }),
+            json!({
+                "held": held,
+                "fenced": fenced,
+                "refused": refused,
+                "dropped": { "per_origin": per_origin, "per_log": per_log },
+                "last_drop": last_drop,
+            }),
         );
     }
 
