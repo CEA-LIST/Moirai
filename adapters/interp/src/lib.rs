@@ -722,7 +722,11 @@ impl InterpReplica {
     /// Publishes this log's gate counts on G's read-out.
     fn count(&self) {
         if let Some(gate) = &self.gate {
-            let held = gate.held.values().map(BTreeMap::len).sum();
+            let held = gate
+                .held
+                .iter()
+                .map(|(origin, held)| (origin.as_str(), held.len()))
+                .collect();
             let fenced = gate
                 .held
                 .values()
@@ -732,7 +736,7 @@ impl InterpReplica {
             let mut journal = gate.journal.borrow_mut();
             journal.count(
                 &self.log,
-                held,
+                &held,
                 fenced,
                 gate.refused,
                 gate.dropped,

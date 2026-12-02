@@ -122,17 +122,21 @@
 //! it is) or `MOIRAI_GOV_SEED`'s (a phrase), never both; the file is refused
 //! under off and lite. `REPLICA_ID` must be
 //! its display id, G ops and model ops are signed with it and every remote one
-//! is verified, and admit and revoke name a principal by its display id.
+//! is verified, and invite, admit and revoke name a principal by its display id.
 //! Under `lite` or `signed`,
 //! `MOIRAI_GOVERNANCE_GENESIS` names a genesis minted by gov_bootstrap (its
 //! bare certificate, or its whole printed document, whose `ops` G takes before
 //! the node serves), the session is its hash (an explicit `SESSION_ID` must
 //! equal it), and the node hosts the governance log G beside its model logs: `GET /api/governance`,
-//! `POST /api/governance/admit` `{principal, role}` and `/revoke` `{principal}`.
+//! `POST /api/governance/invite` and `/admit` `{principal, role}` and `/revoke` `{principal}`.
 //! `POST /api/governance` `{ops}` imports operations signed elsewhere (`gov-mint`;
 //! 409 under lite) and answers one result per operation, `GET /api/governance/export`
 //! is every operation G holds, predecessors first and then lowest hash, and
 //! `GET /api/governance/ops/<hash>` is one of them.
+//! Under `signed`, `MOIRAI_GOV_ADMIN_SEED_FILE` (a seed file of the same form, owner-only)
+//! names the key that signs invite, admit and revoke in place of the node's own;
+//! whoever reaches the HTTP port then decides with it, so `HTTP_BIND_ADDR` must be
+//! a loopback address. Anything else about it wrong ends the process at start.
 //! Model logs do not read the fold yet. A genesis set while off is refused,
 //! and so is a `LOG_ID` equal to G's. G is not a model: `GET /api/models`
 //! leaves it out, `/api/model/<G>/...` answers 404, and `/api/metrics` names
@@ -277,6 +281,7 @@ use std::env;
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::thread;
@@ -893,7 +898,8 @@ impl Plane {
         Value::Object(logs)
     }
 
-    /// `POST /api/governance/admit` or `/revoke`: this replica's op on its heads.
+    /// `POST /api/governance/invite`, `/admit` or `/revoke`: an op on this replica's
+    /// heads, by the admin key if it has one, else its own.
     fn governance_op(node: &mut Node, gov: &LogId, verb: &str, body: &str) -> Answer {
         #[derive(Deserialize)]
         struct Body {
@@ -921,15 +927,27 @@ impl Plane {
             role.as_deref().map(str::to_ascii_lowercase).as_deref(),
         ) {
             ("revoke", _) => GovOp::Revoke { principal },
-            (_, Some(role @ ("admin" | "member" | "observer"))) => GovOp::Approve {
-                principal,
-                role: match role {
+            (verb, Some(role @ ("admin" | "member" | "observer"))) => {
+                let role = match role {
                     "admin" => Role::Admin,
                     "member" => Role::Member,
                     _ => Role::Observer,
-                },
-                credential: Credential::Human,
-            },
+                };
+                let credential = Credential::Human;
+                if verb == "invite" {
+                    GovOp::Invite {
+                        invitee: principal,
+                        role,
+                        credential,
+                    }
+                } else {
+                    GovOp::Approve {
+                        principal,
+                        role,
+                        credential,
+                    }
+                }
+            }
             (_, role) => {
                 return error(
                     400,
@@ -2234,7 +2252,8 @@ impl Routes<GovernedFactory<Factory>, AnyTransport> for Plane {
             }
             (
                 "POST",
-                route @ (["api", "governance"] | ["api", "governance", "admit" | "revoke"]),
+                route @ (["api", "governance"]
+                | ["api", "governance", "invite" | "admit" | "revoke"]),
             ) if gov.is_some() => {
                 let answer = match route {
                     [_, _, verb] => Self::governance_op(node, gov.as_ref()?, verb, body),
@@ -2451,7 +2470,11 @@ fn open_node(
     // governance() refused a signed genesis without a key, so only lite and off reach governed().
     let logs = match (genesis, node_key(&replica_id)) {
         (Some(genesis), Some(key)) if genesis.signed().is_signed() => {
-            moirai_netstack_governed::signed(factory(), genesis.clone(), key)
+            let mut logs = moirai_netstack_governed::signed(factory(), genesis.clone(), key);
+            if let Some(admin) = admin_key(&replica_id) {
+                logs.decide_as(admin);
+            }
+            logs
         }
         (genesis, _) => governed(factory(), genesis.cloned()),
     };
@@ -2634,10 +2657,48 @@ fn node_key(replica_id: &str) -> Option<ReplicaKeypair> {
                 ),
             );
         }
-        let key = seed_file_key(&path).unwrap_or_else(|why| {
+        let key = seed_file_key(&path, false).unwrap_or_else(|why| {
             refuse(
                 replica_id,
                 format!("{SEED_FILE_ENV} `{}` {why}", path.display()),
+            )
+        });
+        Some(key)
+    })
+    .clone()
+}
+
+/// The seed file of the key that signs this node's governance decisions in place
+/// of its own (GV.15).
+const ADMIN_SEED_FILE_ENV: &str = "MOIRAI_GOV_ADMIN_SEED_FILE";
+
+/// The admin key, read once from the file `MOIRAI_GOV_ADMIN_SEED_FILE` names, empty
+/// counting as unset. A file that cannot be read, is malformed or is open to others
+/// ends the process, and so does an HTTP address other hosts may reach.
+fn admin_key(replica_id: &str) -> Option<ReplicaKeypair> {
+    static KEY: OnceLock<Option<ReplicaKeypair>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let path = path_var(ADMIN_SEED_FILE_ENV)?;
+        let loopback = env::var("HTTP_BIND_ADDR").is_ok_and(|raw| {
+            raw.trim()
+                .parse::<IpAddr>()
+                .is_ok_and(|addr| addr.is_loopback())
+        });
+        if !loopback {
+            refuse(
+                replica_id,
+                format!(
+                    "{ADMIN_SEED_FILE_ENV} is set ({}) while HTTP_BIND_ADDR is not a loopback \
+                     address (unset, it is 0.0.0.0): set HTTP_BIND_ADDR=127.0.0.1, or unset the \
+                     admin seed file",
+                    path.display()
+                ),
+            );
+        }
+        let key = seed_file_key(&path, true).unwrap_or_else(|why| {
+            refuse(
+                replica_id,
+                format!("{ADMIN_SEED_FILE_ENV} `{}` {why}", path.display()),
             )
         });
         Some(key)
@@ -2649,10 +2710,19 @@ fn node_key(replica_id: &str) -> Option<ReplicaKeypair> {
 /// characters and at most one newline, the 32 bytes being the seed itself. The
 /// text is read into one buffer allocated at its full size and never grown, and
 /// it and the decoded bytes are wiped when dropped, on every path (DT.53).
-fn seed_file_key(path: &Path) -> Result<ReplicaKeypair, String> {
+/// `owner_only` refuses a file its group or others can access.
+fn seed_file_key(path: &Path, owner_only: bool) -> Result<ReplicaKeypair, String> {
     let unreadable = |e: std::io::Error| format!("cannot be read: {}", e.kind());
     let malformed = || "does not hold 64 lowercase hex characters and at most one newline";
     let mut file = std::fs::File::open(path).map_err(unreadable)?;
+    if owner_only {
+        let mode = file.metadata().map_err(unreadable)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "has mode {mode:04o}: group or others can access it, so make it 0600"
+            ));
+        }
+    }
     // 64 characters, a newline, and one byte more to see a longer file is longer.
     let mut buffer = zeroize::Zeroizing::new(vec![0u8; 2 * SEED_LENGTH + 2]);
     let mut len = 0;
@@ -2778,18 +2848,20 @@ fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)
     let genesis = env::var_os("MOIRAI_GOVERNANCE_GENESIS").filter(|path| !path.is_empty());
     let mode = env::var_os("MOIRAI_GOVERNANCE").map(|mode| mode.to_string_lossy().into_owned());
     // Only a signed node takes a key: a seed file elsewhere is a configuration error (Q.7).
-    if matches!(mode.as_deref(), None | Some("" | "off" | "lite"))
-        && let Some(path) = path_var(SEED_FILE_ENV)
-    {
-        refuse(
-            replica_id,
-            format!(
-                "{SEED_FILE_ENV} is set ({}) while MOIRAI_GOVERNANCE is {}; only a signed \
-                 replica takes a key, so unset it or set MOIRAI_GOVERNANCE=signed",
-                path.display(),
-                mode.as_deref().filter(|m| !m.is_empty()).unwrap_or("off")
-            ),
-        );
+    for name in [SEED_FILE_ENV, ADMIN_SEED_FILE_ENV] {
+        if matches!(mode.as_deref(), None | Some("" | "off" | "lite"))
+            && let Some(path) = path_var(name)
+        {
+            refuse(
+                replica_id,
+                format!(
+                    "{name} is set ({}) while MOIRAI_GOVERNANCE is {}; only a signed \
+                     replica takes a key, so unset it or set MOIRAI_GOVERNANCE=signed",
+                    path.display(),
+                    mode.as_deref().filter(|m| !m.is_empty()).unwrap_or("off")
+                ),
+            );
+        }
     }
     match mode.as_deref() {
         None | Some("" | "off") => {
@@ -2808,10 +2880,13 @@ fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)
         Some(mode @ ("lite" | "signed")) => {
             let signed = mode == "signed";
             let Some(path) = genesis.map(PathBuf::from) else {
+                let admin = path_var(ADMIN_SEED_FILE_ENV)
+                    .map(|_| format!(" with {ADMIN_SEED_FILE_ENV} set"))
+                    .unwrap_or_default();
                 refuse(
                     replica_id,
                     format!(
-                        "MOIRAI_GOVERNANCE={mode} needs MOIRAI_GOVERNANCE_GENESIS, the path of a \
+                        "MOIRAI_GOVERNANCE={mode}{admin} needs MOIRAI_GOVERNANCE_GENESIS, the path of a \
                          genesis minted by gov_bootstrap"
                     ),
                 );
@@ -2851,6 +2926,7 @@ fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)
                      seed of this replica's key, and REPLICA_ID its display id",
                     ),
                 }
+                admin_key(replica_id);
             }
             eprintln!("[{replica_id}] governance {mode}, session {session}");
             Some((genesis, ops))
