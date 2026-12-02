@@ -55,6 +55,8 @@ serde_json = { version = "1.0.128", features = ["raw_value"] }
 # Only the feature-network tests use moirai-network (GenericNode and its
 # messages); model_node builds without it.
 moirai-network = { path = "../moirai-network" }
+# GV.11's transfer statements are hashed by the oracle itself.
+sha2 = "0.10"
 
 [[example]]
 name = "model_node"
