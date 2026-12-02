@@ -155,8 +155,8 @@ pub struct GovPlane {
     /// the cut. Monotone, which is the honest shape — a principal that was
     /// revoked and later re-approved is in both sets, and the admit answer wins.
     decided: BTreeSet<String>,
-    /// The governance operation that withdrew each principal in
-    /// [`GovPlane::decided`] that was withdrawn by one.
+    /// The governance operations that withdrew each principal in
+    /// [`GovPlane::decided`] that was withdrawn by one, latest applied last.
     ///
     /// A strict subset of `decided`, which also holds every principal the fold
     /// currently admits. What the fence needs from it is one hash: *which*
@@ -167,7 +167,7 @@ pub struct GovPlane {
     /// Last writer wins on re-revocation, which is the honest reading: the
     /// operative revocation is the most recent one this replica applied, and an
     /// operation issued before *any* of them is concurrent with all of them.
-    revocations: BTreeMap<String, Hash>,
+    revocations: BTreeMap<String, Vec<Hash>>,
     /// What this replica remembers about fences: the evidence, and the record.
     ///
     /// See [`crate::fence`]. It is here rather than beside the DAG because it is
@@ -388,7 +388,7 @@ impl GovPlane {
         self.dag.insert(op)?;
         if let Some(principal) = withdrawn {
             self.decided.insert(principal.clone());
-            self.revocations.insert(principal, hash);
+            self.revocations.entry(principal).or_default().push(hash);
         }
         self.applied += 1;
         self.applied_bytes += bytes;
@@ -670,7 +670,8 @@ impl GovPlane {
     /// `revocations` are filled in the same statement, and which refuses rather
     /// than assuming a race.
     fn fence_verdict(&self, id: &str, request: &AdmissionRequest<'_>) -> Verdict {
-        let (Some(subject), Some(revocation)) = (request.digest(), self.revocations.get(id)) else {
+        let revocation = self.revocations.get(id).and_then(|ops| ops.last());
+        let (Some(subject), Some(revocation)) = (request.digest(), revocation) else {
             return Verdict::Unauthorized;
         };
         if self.fences.has_survived(&subject) {
@@ -713,6 +714,16 @@ impl GovPlane {
             // refuses, which is the direction every default at this boundary
             // takes.
             .is_ok_and(|cut| cut.contains(revocation))
+    }
+
+    /// Whether a declared cut contains every operation known here that withdraws a
+    /// principal no longer admitted. One that does not resolve contains none.
+    pub fn shows_revokes(&self, gref: &Gref) -> bool {
+        let cut = self.dag.cut(gref.heads()).unwrap_or_default();
+        self.revocations
+            .iter()
+            .filter(|(id, _)| !self.writers.contains(*id))
+            .all(|(_, ops)| ops.iter().all(|op| cut.contains(op)))
     }
 
     /// Record what an arriving operation says about other operations.
@@ -820,7 +831,8 @@ impl GovPlane {
         else {
             return;
         };
-        let Some(revocation) = self.revocations.get(&principal).copied() else {
+        let revocation = self.revocations.get(&principal).and_then(|ops| ops.last());
+        let Some(revocation) = revocation.copied() else {
             return;
         };
         let tag = Tag::new(request.origin().clone(), request.lamport());

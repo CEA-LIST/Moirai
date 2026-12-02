@@ -5,6 +5,7 @@
 //! remote one passes the fold's gate before `receive`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::{Deref, DerefMut};
 
 use moirai_governance::key::unhex;
 use moirai_governance::model::{TransferStatement, digest_of};
@@ -27,8 +28,9 @@ use moirai_protocol::broadcast::{
     internalizer::{Interner, Resolver, SharedInterner, lock_interner},
     message::{BatchMessage, EventMessage, SinceMessage},
     since::Since,
-    tcsb::{IsTcsb, StateSnapshot, Tcsb},
+    tcsb::{IsTcsb, StabilitySnapshot, StateSnapshot, Tcsb},
 };
+use moirai_protocol::clock::matrix_clock::MatrixClock;
 use moirai_protocol::clock::version_vector::{Seq, Version};
 use moirai_protocol::event::{Event, id::EventId};
 use moirai_protocol::replica::{
@@ -201,7 +203,8 @@ fn request<'a>(
         .with_authorship(authorship)
 }
 
-/// The fold's verdict on one remote event, its fence outcome recorded.
+/// The fold's verdict on one remote event, a fence recorded; a survival is recorded
+/// when the event is delivered.
 fn judge(
     plane: &SharedPlane,
     event: &Event<ModelOp>,
@@ -211,13 +214,13 @@ fn judge(
 ) -> Verdict {
     let request = request(event, cut, name, authorship);
     let verdict = plane.read().verdict(&request);
-    if verdict.is_fence_outcome() {
+    if matches!(verdict, Verdict::Fenced) {
         plane.write().record_fence(&request, &verdict);
     }
     verdict
 }
 
-/// A remote event kept back from `receive` with why.
+/// A remote event at the gate, with why when it is held.
 struct Held {
     /// The peer it came from, asked for G while it awaits governance.
     from: String,
@@ -228,6 +231,90 @@ struct Held {
     authorship: Authorship,
     fenced: bool,
     cause: String,
+    /// Whether `operations` lists it already: once, however often it is judged.
+    listed: bool,
+}
+
+impl Held {
+    /// Whether every event this one follows is `delivered`: the Tcsb's own test,
+    /// so that nothing handed to `receive` stays in the inbox.
+    fn ready(&self, delivered: &HashMap<String, Seq>) -> bool {
+        let origin = self.event.id().origin_id();
+        self.event.version().iter().all(|(idx, seq)| {
+            self.resolver.resolve(idx).is_some_and(|id| {
+                let have = delivered.get(&id.0).copied().unwrap_or(0);
+                if id == origin {
+                    have + 1 == seq
+                } else {
+                    have >= seq
+                }
+            })
+        })
+    }
+}
+
+/// Admitted events by origin and sequence, each waiting for one it follows. No
+/// peer gets one from here until it is delivered: it is in no outbox.
+type Waiting = BTreeMap<(String, Seq), Held>;
+
+/// One log's replica and, governance on, its waiting events: `receive` cannot
+/// be undone, so they stay out of it until they are judged again.
+pub struct Hosted {
+    replica: Model,
+    waiting: Waiting,
+}
+
+impl Hosted {
+    /// The replica's Tcsb. Only `stability` counts the waiting events as if they
+    /// were in its inbox; `inbox` and `inbox_len` read the replica's own.
+    pub fn tcsb(&self) -> HostedTcsb<'_> {
+        HostedTcsb {
+            tcsb: self.replica.tcsb(),
+            waiting: self.waiting.len(),
+        }
+    }
+}
+
+impl Deref for Hosted {
+    type Target = Model;
+
+    fn deref(&self) -> &Model {
+        &self.replica
+    }
+}
+
+impl DerefMut for Hosted {
+    fn deref_mut(&mut self) -> &mut Model {
+        &mut self.replica
+    }
+}
+
+/// What [`Hosted::tcsb`] answers.
+pub struct HostedTcsb<'a> {
+    tcsb: &'a Tcsb<ModelOp>,
+    waiting: usize,
+}
+
+impl<'a> HostedTcsb<'a> {
+    /// Not through `Deref`, whose borrow would end with this view.
+    pub fn matrix_clock(&self) -> &'a MatrixClock {
+        self.tcsb.matrix_clock()
+    }
+
+    pub fn stability(&self) -> StabilitySnapshot {
+        let mut stability = self.tcsb.stability();
+        stability.pending += self.waiting;
+        stability.retained += self.waiting;
+        stability
+    }
+}
+
+impl Deref for HostedTcsb<'_> {
+    type Target = Tcsb<ModelOp>;
+
+    fn deref(&self) -> &Tcsb<ModelOp> {
+        self.tcsb
+    }
 }
 
 /// One model log's admission gate (governance on).
@@ -240,17 +327,18 @@ struct Gate {
     /// Held events by origin and sequence: a suffix per origin, so that nothing
     /// relayed from here has a gap.
     held: BTreeMap<String, BTreeMap<Seq, Held>>,
-    /// The cut and name of each event sent or received here that is still in
-    /// the outbox or inbox, and of each origin's latest delivered one.
+    /// The cut and name of each event sent or delivered here that is still in
+    /// the outbox, and of each origin's latest delivered one.
     cuts: Cuts,
     /// Members whose rows this log leaves out of the stable minimum: the ones
-    /// the fold withdrew (a stranger the fold never decided about is counted).
+    /// the fold withdrew (a stranger the fold never decided about is counted), from
+    /// when every other writer showed their revoke ([`InterpReplica::remask`]).
     masked: BTreeSet<String>,
     refused: u64,
     /// The ops refused here, oldest first, so a copy refused again for the same
-    /// reason (a bad signature, or not a member) counts once (an op without a
+    /// reason (a bad signature, not a member, or stale) counts once (an op without a
     /// name counts per copy); pruned at delivery, at most REFUSALS_KEPT.
-    refusals: VecDeque<(String, Seq, Hash, bool)>,
+    refusals: VecDeque<(String, Seq, Hash, &'static str)>,
     /// Ops dropped past [`MAX_HELD_PER_ORIGIN`] and past [`MAX_HELD`], since start.
     dropped: [u64; 2],
     /// The latest drop's cause.
@@ -276,26 +364,26 @@ const MAX_HELD_PER_ORIGIN: usize = 1024;
 const MAX_HELD: usize = 16_384;
 
 /// Whether this refusal of `origin`'s op `seq` is its first here, remembering it.
-/// `forged` keeps a signature refusal apart from a membership one: the name
-/// ignores the signature, and a genuine copy refused after a forged one is news.
+/// `reason` keeps a signature refusal apart from the others: the name ignores
+/// the signature, and a genuine copy refused after a forged one is news.
 fn first_refusal(
-    refusals: &mut VecDeque<(String, Seq, Hash, bool)>,
+    refusals: &mut VecDeque<(String, Seq, Hash, &'static str)>,
     origin: &str,
     seq: Seq,
     name: Option<Hash>,
-    forged: bool,
+    reason: &'static str,
 ) -> bool {
     let Some(name) = name else { return true };
     if refusals
         .iter()
-        .any(|(o, s, n, f)| o == origin && *s == seq && *n == name && *f == forged)
+        .any(|(o, s, n, r)| o == origin && *s == seq && *n == name && *r == reason)
     {
         return false;
     }
     if refusals.len() == REFUSALS_KEPT {
         refusals.pop_front();
     }
-    refusals.push_back((origin.to_string(), seq, name, forged));
+    refusals.push_back((origin.to_string(), seq, name, reason));
     true
 }
 
@@ -352,7 +440,10 @@ impl ReplicaFactory for Factory {
             }
         };
         InterpReplica {
-            replica,
+            replica: Hosted {
+                replica,
+                waiting: Waiting::new(),
+            },
             log: log.to_string(),
             operations: Vec::new(),
             gate: None,
@@ -398,7 +489,7 @@ pub fn installed(install: ModelOp) -> Factory {
 
 /// One model log behind the port.
 pub struct InterpReplica {
-    replica: Model,
+    replica: Hosted,
     log: String,
     /// Every operation submitted here or received, as model_node lists them.
     operations: Vec<ModelOp>,
@@ -411,7 +502,7 @@ pub struct InterpReplica {
 
 impl InterpReplica {
     /// The replica itself, for what the port does not read.
-    pub fn model(&self) -> &Model {
+    pub fn model(&self) -> &Hosted {
         &self.replica
     }
 
@@ -515,7 +606,7 @@ impl InterpReplica {
             return;
         }
         {
-            let mut table = lock_interner(self.replica.tcsb().shared_interner());
+            let mut table = lock_interner(self.replica.replica.tcsb().shared_interner());
             table.intern(origin);
             for id in resolver.into_vec() {
                 table.intern(&id);
@@ -529,58 +620,98 @@ impl InterpReplica {
 
     fn receive(&mut self, event: Event<ModelOp>, resolver: Resolver) {
         self.hold_frontier_before(event.id().origin_id(), &resolver);
-        self.operations.push(event.op().clone());
         self.replica.receive(EventMessage::new(event, resolver));
         self.hold_frontier();
     }
 
-    /// Hands an admitted event to the replica and keeps its cut.
-    fn deliver(&mut self, event: Event<ModelOp>, resolver: Resolver, cut: Cut, name: Option<Hash>) {
-        let key = (event.id().origin_id().0.clone(), event.id().seq());
-        self.receive(event, resolver);
-        if let Some(gate) = &mut self.gate {
-            gate.cuts.insert(key, (cut, name));
+    /// Whether the Tcsb drops `op` as stale: it does not follow everything stable here.
+    fn stale(&self, op: &Held) -> bool {
+        let tcsb = self.replica.tcsb();
+        let stable = tcsb.last_stable_version();
+        let follows = |id| {
+            let idx = op.resolver.get(id)?;
+            Some(op.event.version().seq_by_idx(idx))
+        };
+        stable.iter().any(|(idx, seq)| {
+            let id = stable.resolver().resolve(idx);
+            seq > id.and_then(follows).unwrap_or(0)
+        })
+    }
+
+    /// Hands an admitted event to the replica, keeping its cut and, when it `survived`
+    /// a revoke, its survival; or keeps the event while one it follows is missing.
+    fn deliver(&mut self, mut op: Held, survived: bool) {
+        let key = (op.event.id().origin_id().0.clone(), op.event.id().seq());
+        if !op.listed {
+            op.listed = true;
+            self.operations.push(op.event.op().clone());
+        }
+        // A stale one would wait for good behind an event refused as stale.
+        if !op.ready(&self.delivered_by_origin()) && !self.stale(&op) {
+            self.replica.waiting.insert(key, op);
+            return;
+        }
+        let survivor = survived.then(|| op.event.clone());
+        self.receive(op.event, op.resolver);
+        let taken = self.delivered(&key.0) >= key.1;
+        let me = self.replica_id().to_string();
+        let Some(gate) = &mut self.gate else { return };
+        if taken {
+            if let Some(event) = survivor {
+                let request = request(&event, &op.cut, op.name, op.authorship);
+                gate.plane
+                    .write()
+                    .record_fence(&request, &Verdict::Survived);
+            }
+            gate.cuts.insert(key, (op.cut, op.name));
+            return;
+        }
+        // The Tcsb drops a stale event without a word.
+        let (origin, seq) = key;
+        if first_refusal(&mut gate.refusals, &origin, seq, op.name, "stale") {
+            gate.refused += 1;
+            let cause =
+                format!("{origin}'s op {seq} is stale: it does not follow ops already stable here");
+            gate.journal
+                .borrow_mut()
+                .record(&me, &self.log, &origin, "refused", &cause);
         }
     }
 
-    /// Whether `event` is neither delivered here nor already admitted (a copy
-    /// still in the Tcsb inbox keeps its cut) or held.
+    /// Whether `event` is neither delivered here nor waiting nor held.
     fn unseen(&self, event: &Event<ModelOp>) -> bool {
         let origin = &event.id().origin_id().0;
         let seq = event.id().seq();
         let Some(gate) = &self.gate else { return true };
         seq > self.delivered(origin)
-            && !gate.cuts.contains_key(&(origin.clone(), seq))
+            && !self.replica.waiting.contains_key(&(origin.clone(), seq))
             && !gate
                 .held
                 .get(origin)
                 .is_some_and(|held| held.contains_key(&seq))
     }
 
-    /// Admits, holds or refuses one remote event from `from`, attested at the frame.
-    fn admit(
-        &mut self,
-        from: &str,
-        event: Event<ModelOp>,
-        cut: Cut,
-        resolver: Resolver,
-        attestation: Attestation,
-    ) {
-        if !self.unseen(&event) {
+    /// Admits, holds or refuses one remote event, attested at the frame.
+    fn admit(&mut self, op: Held) {
+        if !self.unseen(&op.event) {
             return;
         }
-        let origin = event.id().origin_id().0.clone();
-        let seq = event.id().seq();
+        let origin = op.event.id().origin_id().0.clone();
+        let seq = op.event.id().seq();
         let me = self.replica_id().to_string();
         let Some(gate) = &mut self.gate else { return };
-        let Attestation {
+        let Held {
+            event,
+            cut,
+            name,
             authorship,
-            digest: name,
-        } = attestation;
+            ..
+        } = &op;
+        let (name, authorship) = (*name, *authorship);
         // Signed, only a writer's proven signature is admissible: a missing or
         // forged one is refused visibly, never delivered or held.
         if gate.signer.is_some() && !authorship.is_proven() {
-            if first_refusal(&mut gate.refusals, &origin, seq, name, true) {
+            if first_refusal(&mut gate.refusals, &origin, seq, name, "signature") {
                 gate.refused += 1;
                 let cause = match (cut.signature, &cut.malformed) {
                     (None, Some(e)) => format!("{origin}'s op signature is malformed: {e}"),
@@ -605,20 +736,20 @@ impl InterpReplica {
             .and_then(|held| held.keys().next().copied());
         {
             // A survivor's tie counts whatever becomes of the event that carries it.
-            let request = request(&event, &cut, name, authorship);
+            let request = request(event, cut, name, authorship);
             if !request.predecessors().is_empty() && !gate.plane.read().knows_all_ties(&request) {
                 gate.plane.write().witness(&request);
             }
         }
         let (fenced, cause) = match behind.filter(|first| *first < seq) {
             Some(first) => (false, format!("behind {origin}'s held op {first}")),
-            None => match judge(&gate.plane, &event, &cut, name, authorship) {
-                Verdict::Admit | Verdict::Survived => {
-                    return self.deliver(event, resolver, cut, name);
+            None => match judge(&gate.plane, event, cut, name, authorship) {
+                verdict @ (Verdict::Admit | Verdict::Survived) => {
+                    return self.deliver(op, matches!(verdict, Verdict::Survived));
                 }
                 // Judged on every copy, since the fold may have re-admitted the origin since.
                 Verdict::Unauthorized => {
-                    if !first_refusal(&mut gate.refusals, &origin, seq, name, false) {
+                    if !first_refusal(&mut gate.refusals, &origin, seq, name, "membership") {
                         return;
                     }
                     gate.refused += 1;
@@ -629,7 +760,7 @@ impl InterpReplica {
                     return;
                 }
                 Verdict::AwaitingGovernance { missing } => {
-                    gate.journal.borrow_mut().want_sync(from);
+                    gate.journal.borrow_mut().want_sync(&op.from);
                     (false, awaiting(&missing))
                 }
                 Verdict::Fenced => (true, fenced_cause(&origin)),
@@ -663,14 +794,9 @@ impl InterpReplica {
         gate.held.entry(origin).or_default().insert(
             seq,
             Held {
-                from: from.to_string(),
-                event,
-                resolver,
-                cut,
-                name,
-                authorship,
                 fenced,
                 cause,
+                ..op
             },
         );
     }
@@ -687,13 +813,23 @@ impl InterpReplica {
         }
     }
 
-    /// Delivers, origin by origin and in sequence, the held events the fold now
-    /// admits, and stops each origin at its first one still held.
+    /// Releases until nothing moves: one delivered event may make another ready.
+    /// Masks only then, so nothing released goes stale before it is delivered.
     fn drain(&mut self) {
+        while self.release() {}
+        self.remask();
+    }
+
+    /// Delivers, origin by origin and in sequence, the held events the fold now
+    /// admits, and stops each origin at its first one still held. Then judges
+    /// again each waiting event that is ready. Answers whether any event moved.
+    fn release(&mut self) -> bool {
         let me = self.replica_id().to_string();
         let delivered = self.delivered_by_origin();
         let mut released = Vec::new();
-        let Some(gate) = &mut self.gate else { return };
+        let Some(gate) = &mut self.gate else {
+            return false;
+        };
         for (origin, held) in &mut gate.held {
             // An adopted snapshot may cover a held op, whose fence nothing here can lift.
             let covered = delivered.get(origin).copied().unwrap_or(0);
@@ -707,13 +843,14 @@ impl InterpReplica {
                     entry.name,
                     entry.authorship,
                 ) {
-                    Verdict::Admit | Verdict::Survived => {
-                        released.push(first.remove());
+                    verdict @ (Verdict::Admit | Verdict::Survived) => {
+                        released.push((first.remove(), matches!(verdict, Verdict::Survived)));
                         continue;
                     }
                     Verdict::Unauthorized => {
                         let (seq, entry) = first.remove_entry();
-                        if !first_refusal(&mut gate.refusals, origin, seq, entry.name, false) {
+                        if !first_refusal(&mut gate.refusals, origin, seq, entry.name, "membership")
+                        {
                             continue;
                         }
                         gate.refused += 1;
@@ -740,26 +877,54 @@ impl InterpReplica {
             }
         }
         gate.held.retain(|_, held| !held.is_empty());
-        for Held {
-            event,
-            resolver,
-            cut,
-            name,
-            ..
-        } in released
-        {
-            self.deliver(event, resolver, cut, name);
+        let mut moved = !released.is_empty();
+        for (op, survived) in released {
+            self.deliver(op, survived);
         }
+        let delivered = self.delivered_by_origin();
+        let ready: Vec<(String, Seq)> = self
+            .replica
+            .waiting
+            .iter()
+            .filter(|(_, op)| op.ready(&delivered))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in ready {
+            if let Some(op) = self.replica.waiting.remove(&key) {
+                moved = true;
+                self.admit(op);
+            }
+        }
+        moved
     }
 
-    /// Masks exactly the members of this log's table the fold withdrew, each
-    /// change re-stabilizing at once (Replica::set_masked).
+    /// Whether the latest event delivered from every other writer was written under a
+    /// cut that holds every revoke known here.
+    fn revokes_shown(&self, gate: &Gate) -> bool {
+        let delivered = self.delivered_by_origin();
+        let writers = fold_writers(&gate.plane);
+        let plane = gate.plane.read();
+        let none = Gref::default();
+        writers
+            .into_iter()
+            .filter(|id| id != self.replica.id())
+            .all(|ReplicaId(id)| {
+                let seq = delivered.get(&id).copied().unwrap_or(0);
+                let cut = gate.cuts.get(&(id, seq));
+                plane.shows_revokes(cut.map_or(&none, |(cut, _)| &cut.gref))
+            })
+    }
+
+    /// Masks the withdrawn members of this log's table, in one step, once every other
+    /// writer showed every revoke: from then on no survivor can tie an event of theirs
+    /// that is not delivered here, so their waiting and held events go. One readmitted
+    /// is counted again. Each change re-stabilizes at once (Replica::set_masked).
     fn remask(&mut self) {
-        let Some(gate) = &mut self.gate else { return };
+        let Some(gate) = &self.gate else { return };
         let table = lock_interner(self.replica.tcsb().shared_interner())
             .resolver()
             .into_vec();
-        let changes: Vec<(ReplicaId, bool)> = {
+        let mut changes: Vec<(ReplicaId, bool)> = {
             let plane = gate.plane.read();
             table
                 .into_iter()
@@ -769,9 +934,27 @@ impl InterpReplica {
                 })
                 .collect()
         };
+        if changes.iter().any(|(_, masked)| *masked) && !self.revokes_shown(gate) {
+            changes.retain(|(_, masked)| !masked);
+        }
+        let me = self.replica_id().to_string();
+        let Some(gate) = &mut self.gate else { return };
         for (id, masked) in changes {
             if masked {
                 gate.masked.insert(id.0.clone());
+                let waited = self.replica.waiting.len();
+                self.replica.waiting.retain(|(o, _), _| *o != id.0);
+                let held = gate.held.remove(&id.0).map_or(0, |held| held.len());
+                let dropped = waited - self.replica.waiting.len() + held;
+                if dropped > 0 {
+                    gate.refused += dropped as u64;
+                    let cause = format!(
+                        "{id} is no longer admitted and every other writer showed the revoke: {dropped} op(s) of theirs dropped"
+                    );
+                    gate.journal
+                        .borrow_mut()
+                        .record(&me, &self.log, &id.0, "refused", &cause);
+                }
             } else {
                 gate.masked.remove(&id.0);
             }
@@ -1155,11 +1338,20 @@ impl ReplicaPort for InterpReplica {
                 .collect();
             let attested = self.attest(&events);
             for ((event, cut), attestation) in events.into_iter().zip(attested) {
-                self.admit(from, event, cut, resolver.clone(), attestation);
+                self.admit(Held {
+                    from: from.to_string(),
+                    event,
+                    resolver: resolver.clone(),
+                    cut,
+                    name: attestation.digest,
+                    authorship: attestation.authorship,
+                    fenced: false,
+                    cause: String::new(),
+                    listed: false,
+                });
             }
-            // A survivor's tie in this frame may lift a fence.
+            // This frame may lift a fence (a survivor's tie) or make a waiting event ready.
             self.drain();
-            self.remask();
             self.prune_cuts();
             self.count();
             return Ok(());
@@ -1169,6 +1361,7 @@ impl ReplicaPort for InterpReplica {
             Payload::Event(event) | Payload::Governed(event, _) => {
                 // Its own event is dropped: the Tcsb panics on it.
                 if event.id().origin_id() != self.replica.id() {
+                    self.operations.push(event.op().clone());
                     self.receive(event, resolver);
                 }
             }
@@ -1198,7 +1391,18 @@ impl ReplicaPort for InterpReplica {
 
     fn frontier(&self) -> Opaque {
         let message = self.replica.since();
-        self.message(Payload::Since(message.since().clone()), message.resolver())
+        let version = message.since().version();
+        let table = version.resolver();
+        // A waiting event is not asked for again, as one in the inbox is not.
+        let waiting = self.replica.waiting.keys().filter_map(|(origin, seq)| {
+            let idx = table.get(&ReplicaId::from(origin.as_str()))?;
+            Some(EventId::new(idx, *seq, table.clone()))
+        });
+        #[allow(clippy::mutable_key_type)]
+        let mut except = message.since().except().clone();
+        except.extend(waiting);
+        let since = Since::new(version.clone(), except);
+        self.message(Payload::Since(since), message.resolver())
     }
 
     fn ops_since(&mut self, frontier: Opaque) -> Result<Opaque, String> {
@@ -1297,7 +1501,7 @@ impl ReplicaPort for InterpReplica {
             Err(e) => return Some(Err(format!("the snapshot does not serialize: {e}"))),
         };
         if let Some(gate) = &self.gate {
-            // The joiner's inbox is empty: carry no cut of an event past its delivered.
+            // Nothing waits at the joiner: carry no cut of an event past its delivered.
             let delivered = self.delivered_by_origin();
             let cuts: Vec<CarriedCut> = gate
                 .cuts
@@ -1446,16 +1650,16 @@ impl ReplicaPort for InterpReplica {
         };
         self.replica.adopt(snapshot, state);
         self.floored = false;
-        // Adopting drops the mask and the Tcsb inbox: the fold puts the mask back, and
-        // every cut past the adopted delivered frontier goes (the adopted outbox may hold
-        // the donor's pending events), so their resent copies are admitted again.
+        // Adopting drops the mask, and the waiting events go with it: the carried cuts may put
+        // the mask back, and every cut past the adopted delivered frontier goes (the adopted
+        // outbox may hold the donor's pending events), so their resent copies are admitted again.
+        self.replica.waiting.clear();
         let delivered = self.delivered_by_origin();
         if let Some(gate) = &mut self.gate {
             gate.masked.clear();
             gate.cuts.extend(cuts);
             gate.cuts
                 .retain(|key, _| key.1 <= delivered.get(&key.0).copied().unwrap_or(0));
-            self.remask();
             self.drain();
             self.count();
         }
@@ -1535,7 +1739,6 @@ impl Gated for InterpReplica {
             let since = self.replica.since();
             self.replica.pull(since);
         }
-        self.remask();
         self.drain();
         self.prune_cuts();
         self.count();
