@@ -12,27 +12,10 @@ description = "Network replica binary for distributed Moirai CRDT replicas"
 name = "moirai_network"
 path = "src/lib.rs"
 
-# DT.16: note 27 section 10's verifier on a version directory, v0 and v1
-# (`moirai_network::version::verify`). Signed build only, since a v1
-# attestation is checked with `verify_strict` through the governance crate.
-[[bin]]
-name = "verify-version"
-path = "src/bin/verify-version.rs"
-required-features = ["crypto"]
-
 [dependencies]
 moirai-crdt = { path = "../moirai-crdt", features = ["serde"] }
 moirai-protocol = { path = "../moirai-protocol", features = ["serde"] }
-# The governance plane every hosted log is judged against (DT.13, ported from
-# `eab1c73`): `GenericNode` holds one `SharedPlane` and hands its oracle to
-# every log it hosts, so a governance operation is applied once per node and
-# not once per log. The arrow runs one way: nothing in `moirai-governance`
-# knows this crate exists.
-#
-# Default features off, with `crypto` routed through this crate's own `crypto`
-# feature (on by default), so the network library still builds against the
-# D2-lite kernel: `cargo check -p moirai-network --no-default-features`.
-moirai-governance = { path = "../moirai-governance", default-features = false }
+moirai-state-json = { path = "../moirai-state-json" }
 rustc-hash = "2.1.1"
 serde = { version = "1.0", features = ["derive"] }
 # Node boundaries use json_decode's own depth limit instead of serde's 128.
@@ -50,23 +33,6 @@ flate2 = { version = "1.0", default-features = false, features = ["rust_backend"
 # Already in the tree via `reqwest`; named here because this crate now uses it
 # directly. Deflate output is binary and a `TransportMessage` is a line of JSON.
 base64 = "0.22"
-# DT.20, a state transfer's statement (note 28 section 3.4): the donor binds
-# the SHA-256 of the exact snapshot and log bytes it sends, and a joiner checks
-# them before parsing either. Already in the tree through `moirai-governance`,
-# at the same version, for the same hash.
-sha2 = "0.10"
-# DT.20, a state request's nonce: 32 bytes from the operating system's random
-# source (note 28 section 3.3). Already in the tree at this version through
-# `moirai-governance`'s crypto build; named here because the lite build needs
-# fresh nonces too, and a nonce seeded from a clock is not one.
-getrandom = "0.3"
-# Declared at DT.164a P5a so the `crypto` feature line matches 388715b; first
-# used from P5c by DT.16's verifier (`version::verify`, `VerifyingKey::verify_strict`,
-# note 27 section 6). Already in the
-# tree at this version through `moirai-governance`'s crypto build, and on
-# only with this crate's `crypto` feature, so the lite build stays free of
-# curve crates.
-ed25519-dalek = { version = "2.2", optional = true }
 # The size of what a node holds per hosted log, for the model plane's M-E2
 # measurement (`experiments/mp2-dispatch-cost/` in the vault) and nothing else:
 # optional, so
@@ -93,14 +59,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 zenoh = { version = "=1.10.1", default-features = false, features = ["transport_tcp", "unstable"], optional = true }
 
 [features]
-# `crypto` and `zenoh` on by default; `--no-default-features` builds the lite,
-# TCP-only library.
-default = ["crypto", "zenoh"]
-# The signed build: Ed25519 model signatures on every governed log, the
-# signing identity `GenericNode::subscribe_to_plane` takes, and the membership
-# head discovery presents (`DiscoveryConfig::membership`). Off is the lite
-# build, which carries none of the curve crates.
-crypto = ["moirai-governance/crypto", "dep:ed25519-dalek"]
+# `zenoh` on by default; `--no-default-features` builds a TCP-only library.
+default = ["zenoh"]
 zenoh = ["dep:zenoh"]
 # The measurement surface: deep sizes of the hosted logs and the check that
 # they hold one member table. Named like the sibling crates' feature, and off
@@ -129,8 +89,3 @@ serde_json = "1.0.133"
 sha2 = "0.10"
 testcontainers = { version = "0.27", features = ["blocking"] }
 tokio = { version = "1", features = ["rt"] }
-# DT.164a5a oracle (388715b's dev-dependency): a real governance plane, signed
-# build, behind the ported network tests; and the protocol's test accessors
-# (port design section 2.1, S4: model-store's protocol has no default features).
-moirai-governance = { path = "../moirai-governance" }
-moirai-protocol = { path = "../moirai-protocol", features = ["serde", "test_utils"] }

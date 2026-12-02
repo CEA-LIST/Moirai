@@ -1,6 +1,6 @@
 //! Everything that can go wrong on the governance side, as one enumeration.
 
-use moirai_protocol::governance::hash::Hash;
+use crate::seam::hash::Hash;
 use thiserror::Error;
 
 use crate::session::SessionId;
@@ -34,7 +34,7 @@ pub enum GovernanceError {
 
     /// The signature over an operation's canonical bytes does not verify
     /// against the author's public key.
-    #[cfg(feature = "crypto")]
+    #[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
     #[error("operation {hash} does not verify under the key it names as its author")]
     InvalidSignature {
         /// The operation, by its content hash.
@@ -42,12 +42,21 @@ pub enum GovernanceError {
     },
 
     /// A public key is not a point on the curve.
-    #[cfg(feature = "crypto")]
+    #[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
     #[error("{context}: not a valid Ed25519 public key")]
     MalformedPublicKey {
         /// Where the bytes came from, so the message names something a reader
         /// can go and look at.
         context: &'static str,
+    },
+
+    /// A signed operation names a principal that is no key's display id
+    /// (runtime-signed build): one JSON form for a key, the 64-hex id.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    #[error("`{id}` is not a key: a key is written as its 64-character lowercase hex display id")]
+    NotAKeyId {
+        /// The principal as it arrived.
+        id: String,
     },
 
     /// An operation names a predecessor the DAG does not hold.
@@ -77,28 +86,6 @@ pub enum GovernanceError {
         head: Hash,
     },
 
-    /// A roster was to be pinned at a cut that names no governance operation.
-    ///
-    /// The roster a governed node starts from comes from configuration
-    /// (DT.40, the readiness contract): an empty cut is a missing
-    /// configuration, and pinning the plane's current heads in its place would
-    /// make a restart after an approval pin a different roster.
-    #[error("the configured roster cut names no governance operation")]
-    EmptyRosterCut,
-
-    /// A roster was to be pinned at other heads than the plane already pinned.
-    ///
-    /// The first pin stands. Refused whether or not the other heads fold to
-    /// the same writers: the pinned cut is a configured identity, and two
-    /// configurations for one node are a mistake to report, not to merge.
-    #[error("a roster is already pinned at {pinned:?}; refusing to pin {offered:?}")]
-    RosterAlreadyPinned {
-        /// The heads the plane pinned first.
-        pinned: Vec<Hash>,
-        /// The heads offered now.
-        offered: Vec<Hash>,
-    },
-
     /// A genesis operation was offered somewhere a genesis cannot go, or a
     /// non-genesis was offered where one was required.
     #[error("{0}")]
@@ -115,13 +102,24 @@ pub enum GovernanceError {
         hash: Hash,
     },
 
+    /// An operation whose mode is not its session's (runtime-signed build): a
+    /// signed session takes only signed operations, a lite one only unsigned ones.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    #[error(
+        "operation {hash} is not of its session's mode: a signed session takes only signed operations, a lite one only unsigned"
+    )]
+    MixedModes {
+        /// The operation, by its content hash.
+        hash: Hash,
+    },
+
     /// The operating system refused to produce entropy for a fresh keypair.
     ///
     /// Fatal by construction: a replica with no key has no identity, and D2's
     /// identity *is* the key. There is no degraded mode to fall back to, which
     /// is why this is returned rather than papered over with a clock-derived
     /// seed.
-    #[cfg(feature = "crypto")]
+    #[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
     #[error("could not obtain operating-system entropy for a signing key: {source}")]
     Entropy {
         /// The underlying failure.

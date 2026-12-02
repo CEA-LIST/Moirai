@@ -12,11 +12,7 @@ description = "One log that merges any metamodel a MetamodelSemantics table can 
 moirai-protocol = { path = "../moirai-protocol" }
 moirai-crdt = { path = "../moirai-crdt" }
 moirai-semantics = { path = "../moirai-semantics" }
-moirai-network = { path = "../moirai-network", optional = true }
-# `model_node` reads a replica's seed file into a buffer that is wiped when it
-# is dropped (DT.53). Already in the lockfile through `ed25519-dalek`; on with
-# `network`, as the example is.
-zeroize = { version = "1", optional = true }
+moirai-state-json = { path = "../moirai-state-json", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0.128" }
 quick-xml = "0.42.0"
@@ -34,24 +30,31 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "blocking",
 ] }
-# DT.16's oracle (tests/dt16_*): SHA-256 of the exact bytes a node serves and
-# the base64 its capture route answers in, computed by the test and not read
-# from the code under test. Both already in the lockfile, through
-# moirai-governance and moirai-network; no new crate enters the tree.
-sha2 = "0.10"
-base64 = "0.22"
 # NW.16a's loopback tests read Zenoh from outside the nodes: a raw session
 # that must see a node's liveliness token at the port the node reported, and
 # an observer of the frames nodes put. The same pin and features as
 # `moirai-network`'s, so the lock gains no package.
 zenoh = { version = "=1.10.1", default-features = false, features = ["transport_tcp", "unstable"] }
+# model_node runs on the netstack library (NW.31x). Dev-dependencies because
+# moirai-netstack-interp depends on this crate; the example is their one user.
+moirai-netstack = { path = "../moirai-netstack" }
+moirai-netstack-node = { path = "../moirai-netstack-node" }
+moirai-netstack-http = { path = "../moirai-netstack-http" }
+# model_node takes discovery and the dashboard sink from netstack (NW.32).
+moirai-netstack-transport = { path = "../moirai-netstack-transport", features = ["bootnode"] }
+moirai-netstack-start = { path = "../moirai-netstack-start", features = ["dashboard"] }
+moirai-netstack-interp = { path = "../adapters/interp" }
+# The governance log G and its genesis, hosted when MOIRAI_GOVERNANCE=lite (GV.02).
+moirai-netstack-governed = { path = "../adapters/governed" }
+moirai-governance = { path = "../moirai-governance" }
+# model_node's AdmittedOp reads each operation as a RawValue (NW.32).
+serde_json = { version = "1.0.128", features = ["raw_value"] }
+# Only the feature-network tests use moirai-network (GenericNode and its
+# messages); model_node builds without it.
+moirai-network = { path = "../moirai-network" }
 
 [[example]]
 name = "model_node"
-required-features = ["network"]
-
-[[example]]
-name = "audit_replay"
 required-features = ["network"]
 
 [[test]]
@@ -106,44 +109,38 @@ required-features = ["network"]
 name = "si16_rebased_joiner_l3"
 required-features = ["network"]
 
-# DT.15's oracle: dt-xavier's writer runs inside a container of the governed
-# image (bookworm, glibc 2.36). A test harness links `std::process`, whose
-# `pidfd_spawnp` needs glibc 2.39, so this one target has no harness; without
-# `DT15_XAVIER_WRITER` its `main` exits 0 at once.
 [[test]]
-name = "dt15_xavier_writer"
-path = "tests/dt15_xavier_writer.rs"
-harness = false
-
-# NW.20's oracle: three programs run inside containers or DT.25b's isolated
-# container, with no harness for dt15_xavier_writer's reason; each exits 0 at
-# once without its own variable.
-[[test]]
-name = "nw20_xavier_writer_zenoh"
-path = "tests/nw20_xavier_writer_zenoh.rs"
-harness = false
+name = "gv04_admission"
+required-features = ["network"]
 
 [[test]]
-name = "nw20_router_witness"
-path = "tests/nw20_router_witness.rs"
-harness = false
+name = "gv05_cost"
+required-features = ["network"]
 
 [[test]]
-name = "nw20_iplus"
-path = "tests/nw20_iplus.rs"
-harness = false
+name = "gv06_signed"
+required-features = ["network"]
+
+[[test]]
+name = "gv06_cost"
+required-features = ["network"]
 
 [features]
 # `serde` because the table travels inside the log (decision D2), `test_utils`
 # because the PO-Log lengths of `ip11` are read through `IsLogTest`. Neither
 # widens the workspace build: `moirai-network` already turns `serde` on and
 # `moirai-crdt`'s own default turns `test_utils` on.
-default = ["serde", "test_utils"]
+default = ["serde", "test_utils", "gov-crypto"]
 serde = ["moirai-protocol/serde", "moirai-crdt/serde"]
 # Forwarded to both crates at once: `IsLog::effect`'s arity is gated on each
 # crate's own `sink` feature, so turning it on for one and not the other does
 # not compile.
 sink = ["moirai-protocol/sink", "moirai-crdt/sink"]
 fuzz = ["dep:moirai-fuzz", "dep:rand", "test_utils", "moirai-semantics/deepsize"]
-network = ["dep:moirai-network", "dep:zeroize", "serde"]
+network = ["dep:moirai-state-json", "serde"]
 test_utils = ["dep:deepsize", "moirai-protocol/test_utils", "moirai-crdt/test_utils"]
+# On by default and with no effect of its own since GV.08 (Cam 2026-11-30, one
+# binary): model_node runs off, lite or signed at run time, the signing coming
+# from moirai-governance's default `signing` feature. Kept so GV.06's signed
+# tests (`#![cfg(feature = "gov-crypto")]`) build in the default build.
+gov-crypto = []

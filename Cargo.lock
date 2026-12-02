@@ -1156,24 +1156,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gov-mint"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.3.4",
- "moirai-governance",
- "moirai-protocol",
- "serde_json",
-]
-
-[[package]]
-name = "gov-submit"
-version = "0.1.0"
-dependencies = [
- "moirai-governance",
- "serde_json",
-]
-
-[[package]]
 name = "h2"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1945,29 +1927,34 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
- "zeroize",
 ]
 
 [[package]]
 name = "moirai-interp"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "deepsize",
  "moirai-crdt",
  "moirai-fuzz",
+ "moirai-governance",
+ "moirai-netstack",
+ "moirai-netstack-governed",
+ "moirai-netstack-http",
+ "moirai-netstack-interp",
+ "moirai-netstack-node",
+ "moirai-netstack-start",
+ "moirai-netstack-transport",
  "moirai-network",
  "moirai-protocol",
  "moirai-semantics",
+ "moirai-state-json",
  "quick-xml",
  "rand 0.10.3",
  "rand_chacha 0.10.0",
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
  "zenoh",
- "zeroize",
 ]
 
 [[package]]
@@ -2008,6 +1995,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-netstack-governed"
+version = "0.8.3"
+dependencies = [
+ "moirai-governance",
+ "moirai-netstack",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "moirai-netstack-http"
 version = "0.8.3"
 dependencies = [
@@ -2018,6 +2015,25 @@ dependencies = [
  "serde",
  "serde_json",
  "tiny_http",
+]
+
+[[package]]
+name = "moirai-netstack-interp"
+version = "0.8.3"
+dependencies = [
+ "moirai-governance",
+ "moirai-interp",
+ "moirai-netstack",
+ "moirai-netstack-governed",
+ "moirai-netstack-node",
+ "moirai-netstack-testkit",
+ "moirai-netstack-transport",
+ "moirai-network",
+ "moirai-protocol",
+ "moirai-semantics",
+ "moirai-state-json",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2047,6 +2063,8 @@ dependencies = [
  "moirai-netstack-node",
  "moirai-netstack-testkit",
  "moirai-netstack-transport",
+ "reqwest",
+ "serde",
  "serde_json",
 ]
 
@@ -2065,6 +2083,7 @@ name = "moirai-netstack-transport"
 version = "0.1.0"
 dependencies = [
  "moirai-netstack",
+ "reqwest",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -2079,12 +2098,10 @@ dependencies = [
  "base64 0.22.1",
  "bollard",
  "deepsize",
- "ed25519-dalek",
  "flate2",
- "getrandom 0.3.4",
  "moirai-crdt",
- "moirai-governance",
  "moirai-protocol",
+ "moirai-state-json",
  "reqwest",
  "rustc-hash",
  "serde",
@@ -2101,7 +2118,6 @@ dependencies = [
 name = "moirai-protocol"
 version = "0.8.3"
 dependencies = [
- "base64 0.22.1",
  "bimap",
  "castaway",
  "deepsize",
@@ -2138,6 +2154,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "smallvec",
+]
+
+[[package]]
+name = "moirai-state-json"
+version = "0.8.3"
+dependencies = [
+ "moirai-protocol",
+ "serde_json",
 ]
 
 [[package]]
@@ -3151,7 +3175,6 @@ version = "1.0.151"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
 dependencies = [
- "indexmap 2.14.0",
  "itoa",
  "memchr",
  "serde",

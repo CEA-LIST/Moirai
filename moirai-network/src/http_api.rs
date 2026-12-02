@@ -19,20 +19,11 @@ use serde::Deserialize;
 use serde_json::json;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use moirai_governance::wire::decode_submitted;
-#[cfg(feature = "crypto")]
-use moirai_governance::{Credential, GovOp, Principal, Role};
-use moirai_protocol::governance::hash::Hash;
-
-#[cfg(feature = "crypto")]
-use crate::generic::CaptureRead;
 use crate::generic::{
     BatchEnvelope, BatchOutcome, BatchResult, BoundDescriptor, Claim, Claimed, ControlCmd, Intake,
     MigrateRefused, Migrated, NetworkOp, OpEnvelope, OpResult, Rebased, RegisterRefused,
     ServeRefused, ServedDescriptor, StateRead,
 };
-use crate::governance_api::Submitted;
-use crate::state_transfer::key_bytes_of;
 
 /// How long a request waits for the node's event loop to take it before it
 /// gives up with a 504.
@@ -97,21 +88,6 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   again when that history brought a different one, because a node that
 ///   cannot say what a model is written in must not guess
 /// - `GET  /api/model/{id}/metrics`   that model's counters, `foreign_log_refusals` included
-/// - `GET  /api/model/{id}/version`   that model's delivered frontier as exactly
-///   its RFC 8785 (JCS) bytes and nothing else: an object from each replica
-///   id with at least one delivered event to the number of them, keys
-///   sorted, no whitespace, `{}` when nothing is delivered; a replica with no
-///   delivered event is absent, never `0` (note 27 section 4). Received but
-///   undelivered events are not counted, adopted ones are
-/// - `GET  /api/model/{id}/capture`   one Detune version of that model, v1
-///   (DT.16; note 27 sections 4 to 6), on a governed node with a signing
-///   key: `{export, payload, attestation, version_digest, signer, model_id}`
-///   where `export` is base64 of the exact state bytes the state route
-///   serves at the capture's cut, `payload` base64 of the v1 payload's JCS
-///   bytes, `attestation` base64 of the node's signed attestation file, and
-///   the state, the delivered frontier and the governance heads come from
-///   one pass of the event loop. 501 on an ungoverned node, 409 when the node
-///   has no signing key or the model no rules digest to name
 /// - `POST /api/model/{id}/migrate`   migrate that model to a new one under the
 ///   descriptor `{"metamodel_id": ...}` names (SI.12): once the cut is
 ///   written, 201 with the new model's id under `model_id` when its copy is
@@ -153,20 +129,6 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `POST /api/resume-all`      resume all peers
 /// - `GET  /api/peers`           list peers and status
 /// - `POST /api/leave`           deregister from the bootnode session
-///
-/// Governance endpoints (DT.21; note 28 sections 4.3 and 4.4), answered 501 by
-/// a node without a plane; every hash and principal is 64 lowercase hex:
-/// - `POST /api/governance`      `{"ops": [...]}`, at most 32 signed
-///   operations: 200 with one result per operation, `receipt`, `authority`
-///   and `effect` apart; 400 when the body is not JSON or `ops` not an array
-/// - `GET  /api/governance`      the read-only governance view
-/// - `GET  /api/governance/export` the whole admitted DAG as `{"ops":[...]}`,
-///   genesis first, in Kahn order with the lowest-hash ready operation first
-/// - `GET  /api/governance/ops/{hash}` `present` (with `op`), `parked` or `unknown`
-/// - `POST /api/governance/invite|approve|revoke` local admin decisions:
-///   `{"principal": "<64 lowercase hex>", "role": "member"}`; role defaults
-///   to member and is ignored for revoke. Requires a configured admin key
-///   and a loopback peer; no further caller authentication is provided.
 ///
 /// Every request passes the [`OriginPolicy`] before any route reads its body
 /// or sends anything to the event loop (NW.11): a request whose `Origin` the
@@ -331,10 +293,6 @@ enum ModelLeaf {
     Migrate,
     /// `GET migration`: the model's migration status.
     Migration,
-    /// `version`: the delivered frontier, as JCS bytes.
-    Version,
-    /// `capture`: one v1 version of the model, in a base64 envelope.
-    Capture,
 }
 
 /// The route a request names. Parsed from the path split on `/`, so that
@@ -360,20 +318,7 @@ enum Route<'a> {
     Register,
     Metamodels,
     AddMetamodel,
-    Model {
-        id: &'a str,
-        leaf: ModelLeaf,
-    },
-    /// `GET /api/governance`.
-    GovernanceView,
-    /// `GET /api/governance/export`.
-    GovernanceExport,
-    /// `POST /api/governance`.
-    GovernanceSubmit,
-    /// A local decision signed with the optional admin key.
-    GovernanceAdmin(&'a str),
-    /// `GET /api/governance/ops/{hash}`.
-    GovernanceOp(&'a str),
+    Model { id: &'a str, leaf: ModelLeaf },
     Unknown,
 }
 
@@ -407,13 +352,6 @@ fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
         (&Method::Post, ["api", "models"]) => Route::Register,
         (&Method::Get, ["api", "metamodels"]) => Route::Metamodels,
         (&Method::Post, ["api", "metamodels"]) => Route::AddMetamodel,
-        (&Method::Get, ["api", "governance"]) => Route::GovernanceView,
-        (&Method::Get, ["api", "governance", "export"]) => Route::GovernanceExport,
-        (&Method::Post, ["api", "governance"]) => Route::GovernanceSubmit,
-        (&Method::Post, ["api", "governance", verb @ ("invite" | "approve" | "revoke")]) => {
-            Route::GovernanceAdmin(verb)
-        }
-        (&Method::Get, ["api", "governance", "ops", hash]) => Route::GovernanceOp(hash),
         (&Method::Get, ["api", "model", id, "state"]) => Route::Model {
             id,
             leaf: ModelLeaf::State,
@@ -446,14 +384,6 @@ fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
             id,
             leaf: ModelLeaf::Migration,
         },
-        (&Method::Get, ["api", "model", id, "version"]) => Route::Model {
-            id,
-            leaf: ModelLeaf::Version,
-        },
-        (&Method::Get, ["api", "model", id, "capture"]) => Route::Model {
-            id,
-            leaf: ModelLeaf::Capture,
-        },
         _ => Route::Unknown,
     }
 }
@@ -481,107 +411,8 @@ fn not_found() -> Reply {
     error(404, "not found")
 }
 
-/// The governance routes on a node without a plane.
-fn not_governed() -> Reply {
-    error(501, "this node runs without a governance plane")
-}
-
-/// The most operations one `POST /api/governance` answers (note 28 section
-/// 4.3): bigger bodies are refused whole with 413.
-const MAX_GOVERNANCE_SUBMISSION: usize = 32;
-
-/// The largest count a frontier may carry: 2^53 - 1, where JavaScript stops
-/// representing integers exactly (note 27 section 5).
-const MAX_FRONTIER_COUNT: usize = (1 << 53) - 1;
-
-/// RFC 8785 (JCS) for a delivered frontier: an object from replica id to
-/// delivered count, keys sorted by UTF-16 code units, no whitespace, `{}`
-/// when empty. Zero counts are omitted, since absence is the only spelling
-/// of zero; a count above [`MAX_FRONTIER_COUNT`] is refused, never rounded.
-fn frontier_jcs(mut frontier: Vec<(String, usize)>) -> Result<String, String> {
-    frontier.retain(|(_, count)| *count > 0);
-    if let Some((id, count)) = frontier
-        .iter()
-        .find(|(_, count)| *count > MAX_FRONTIER_COUNT)
-    {
-        return Err(format!(
-            "the delivered count {count} of {id} is above 2^53 - 1"
-        ));
-    }
-    frontier.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
-    let entries: Vec<String> = frontier
-        .iter()
-        .map(|(id, count)| {
-            // serde_json escapes a string as JCS does: the two-character
-            // escapes, `\u00xx` in lowercase for other controls, and nothing
-            // else.
-            let key = serde_json::Value::from(id.as_str()).to_string();
-            format!("{key}:{count}")
-        })
-        .collect();
-    Ok(format!("{{{}}}", entries.join(",")))
-}
-
 fn timeout() -> Reply {
     error(504, "timeout")
-}
-
-/// The capture envelope of one [`CaptureRead`] (DT.16): the export is the
-/// state serialized exactly as the state route serializes it, and the
-/// payload, digest and attestation are written by
-/// [`crate::version`]'s producer, the functions note 27's vectors are
-/// checked against. `Err` holds the status and the reason.
-#[cfg(feature = "crypto")]
-fn capture_envelope(model_id: &str, read: CaptureRead) -> Result<serde_json::Value, (u16, String)> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-
-    use crate::version;
-
-    let Some(session) = read.session else {
-        return Err((501, "this node runs without a governance plane".into()));
-    };
-    let Some(signer) = read.signer else {
-        return Err((
-            409,
-            "this node has no signing key, so it attests nothing".into(),
-        ));
-    };
-    let Some(rules) = read.rules_digest else {
-        return Err((
-            409,
-            "the model is not bound to a rules digest this node can name".into(),
-        ));
-    };
-    let export = read.state.to_string().into_bytes();
-    let frontier: Vec<(String, u64)> = read
-        .frontier
-        .into_iter()
-        .map(|(id, count)| (id, u64::try_from(count).unwrap_or(u64::MAX)))
-        .collect();
-    let payload = version::payload_v1(model_id, &rules, &export, &frontier, &session)
-        .map_err(|e| (500, format!("no v1 payload: {e}")))?;
-    let digest = version::version_digest(&payload);
-    let attestation = version::attestation(&signer, &digest, &session, &read.heads)
-        .map_err(|e| (500, format!("no attestation: {e}")))?;
-    Ok(json!({
-        "model_id": model_id,
-        "export": STANDARD.encode(&export),
-        "payload": STANDARD.encode(&payload),
-        "attestation": STANDARD.encode(&attestation),
-        "version_digest": digest,
-        "signer": signer.public().display_id(),
-    }))
-}
-
-fn expired_governance() -> Reply {
-    json_value(
-        504,
-        &json!({
-            "outcome": "expired",
-            "message": "the node did not take this submission in time; none of it was \
-                        applied, and none of it ever will be",
-        }),
-    )
 }
 
 fn op_result(result: &OpResult) -> Reply {
@@ -939,29 +770,6 @@ impl<O: NetworkOp> Api<O> {
                 Route::Ops => self.submit_batch(&mut request, None),
                 Route::Register => self.register(&mut request),
                 Route::Model { id, leaf } => self.model(&mut request, id, leaf),
-                Route::GovernanceView => {
-                    self.governed(self.ask(|reply| ControlCmd::GovernanceView { reply }))
-                }
-                Route::GovernanceExport => {
-                    match self.ask(|reply| ControlCmd::GovernanceExport { reply }) {
-                        Some(Some(Ok(text))) => json_text(200, text),
-                        Some(Some(Err(_))) => error(500, "could not serialize governance export"),
-                        Some(None) => not_governed(),
-                        None => timeout(),
-                    }
-                }
-                Route::GovernanceSubmit => self.submit_governance(&mut request),
-                Route::GovernanceAdmin(verb) => self.admin_governance(&mut request, verb),
-                Route::GovernanceOp(hash) => match key_bytes_of(hash) {
-                    Some(bytes) => self.governed(self.ask(|reply| ControlCmd::GovernanceOp {
-                        hash: Hash::from_bytes(bytes),
-                        reply,
-                    })),
-                    None => error(
-                        400,
-                        "a governance hash is 64 lowercase hexadecimal characters",
-                    ),
-                },
                 Route::Pause(peer) => self.control(|reply| ControlCmd::Pause {
                     peer_id: peer.to_string(),
                     reply,
@@ -1191,128 +999,6 @@ impl<O: NetworkOp> Api<O> {
         }
     }
 
-    /// A governance answer: 200 with the value, 501 from a node without a
-    /// plane, 504 when the event loop did not answer in time.
-    fn governed(&self, answer: Option<Option<serde_json::Value>>) -> Reply {
-        match answer {
-            Some(Some(value)) => json_value(200, &value),
-            Some(None) => not_governed(),
-            None => timeout(),
-        }
-    }
-
-    /// Refuse a non-loopback peer before reading any decision or asking the
-    /// event loop to sign. Forwarded address headers cannot change the peer.
-    fn admin_governance(&self, request: &mut Request, verb: &str) -> Reply {
-        if !request
-            .remote_addr()
-            .is_some_and(|addr| addr.ip().is_loopback())
-        {
-            return error(403, "admin-routes-loopback-only");
-        }
-        #[cfg(not(feature = "crypto"))]
-        {
-            let _ = verb;
-            error(403, "admin-key-not-configured")
-        }
-        #[cfg(feature = "crypto")]
-        {
-            let body = match read_body(request) {
-                Ok(body) => body,
-                Err(reply) => return reply,
-            };
-            let body: serde_json::Value = match serde_json::from_str(&body) {
-                Ok(body) => body,
-                Err(_) => return error(400, "invalid admin decision JSON"),
-            };
-            let Some(principal) = body["principal"]
-                .as_str()
-                .and_then(Principal::from_display_id)
-            else {
-                return error(
-                    400,
-                    "principal must be a public key in 64 lowercase hex characters",
-                );
-            };
-            let op = if verb == "revoke" {
-                GovOp::Revoke { principal }
-            } else {
-                let role = match body.get("role") {
-                    None => Role::Member,
-                    Some(value) => match value.as_str().map(str::to_ascii_lowercase).as_deref() {
-                        Some("member") => Role::Member,
-                        Some("admin") => Role::Admin,
-                        Some("observer") => Role::Observer,
-                        _ => return error(400, "role must be admin, member or observer"),
-                    },
-                };
-                match verb {
-                    "invite" => GovOp::Invite {
-                        invitee: principal,
-                        role,
-                        credential: Credential::Human,
-                    },
-                    _ => GovOp::Approve {
-                        principal,
-                        role,
-                        credential: Credential::Human,
-                    },
-                }
-            };
-            match self.ask_claimed(|reply| ControlCmd::GovernanceAdmin {
-                op: Box::new(op),
-                reply,
-            }) {
-                Settled::Answered(Ok(Some(result))) => json_value(200, &result),
-                Settled::Answered(Ok(None)) => not_governed(),
-                Settled::Answered(Err(reason)) => error(403, reason),
-                Settled::Expired => expired_governance(),
-                Settled::Gone => error(500, "the node's event loop stopped before it answered"),
-            }
-        }
-    }
-
-    /// `POST /api/governance` (DT.21; note 28 section 4.3): the body is
-    /// `{"ops": [...]}`, at most [`MAX_GOVERNANCE_SUBMISSION`] signed
-    /// operations, each decoded here through the governance crate's checked
-    /// door, so a bad signature and a malformed value reach the event loop as
-    /// refusals and never as operations. 400 when the body is not JSON or its
-    /// `ops` is not an array; 501 on a node without a plane; 504 `expired`
-    /// when the event loop did not take the submission in time, which it then
-    /// never applies.
-    fn submit_governance(&self, request: &mut Request) -> Reply {
-        let body = match read_body(request) {
-            Ok(body) => body,
-            Err(reply) => return reply,
-        };
-        let body: serde_json::Value = match serde_json::from_str(&body) {
-            Ok(body) => body,
-            Err(e) => return error(400, format!("Invalid JSON: {e}")),
-        };
-        let Some(items) = body.get("ops").and_then(serde_json::Value::as_array) else {
-            return error(
-                400,
-                "`ops` must be an array of signed governance operations",
-            );
-        };
-        if items.len() > MAX_GOVERNANCE_SUBMISSION {
-            return error(
-                413,
-                format!(
-                    "one submission answers at most {MAX_GOVERNANCE_SUBMISSION} operations, got {}",
-                    items.len()
-                ),
-            );
-        }
-        let ops: Vec<Submitted> = items.iter().cloned().map(decode_submitted).collect();
-        match self.ask_claimed(|reply| ControlCmd::GovernanceSubmit { ops, reply }) {
-            Settled::Answered(Some(results)) => json_value(200, &results),
-            Settled::Answered(None) => not_governed(),
-            Settled::Expired => expired_governance(),
-            Settled::Gone => error(500, "the node's event loop stopped before it answered"),
-        }
-    }
-
     /// `POST /api/models`.
     fn register(&self, request: &mut Request) -> Reply {
         let body = match read_body(request) {
@@ -1359,7 +1045,6 @@ impl<O: NetworkOp> Api<O> {
                 error(422, refused)
             }
             Settled::Answered(Err(refused @ RegisterRefused::NotEnabled)) => error(501, refused),
-            Settled::Answered(Err(refused @ RegisterRefused::History(_))) => error(500, refused),
             Settled::Expired | Settled::Gone => timeout(),
         }
     }
@@ -1390,30 +1075,6 @@ impl<O: NetworkOp> Api<O> {
                     None => timeout(),
                 }
             }
-            ModelLeaf::Version => {
-                match self.ask(|reply| ControlCmd::LogFrontier { log_id, reply }) {
-                    Some(Some(frontier)) => match frontier_jcs(frontier) {
-                        Ok(body) => json_text(200, body),
-                        Err(refused) => error(500, refused),
-                    },
-                    Some(None) => not_found(),
-                    None => timeout(),
-                }
-            }
-            #[cfg(feature = "crypto")]
-            ModelLeaf::Capture => {
-                let model_id = log_id.as_str().to_owned();
-                match self.ask(|reply| ControlCmd::Capture { log_id, reply }) {
-                    Some(Some(read)) => match capture_envelope(&model_id, read) {
-                        Ok(envelope) => json_value(200, &envelope),
-                        Err((status, refused)) => error(status, refused),
-                    },
-                    Some(None) => not_found(),
-                    None => timeout(),
-                }
-            }
-            #[cfg(not(feature = "crypto"))]
-            ModelLeaf::Capture => not_governed(),
             ModelLeaf::Metamodel => match self.ask(|reply| ControlCmd::Binding { log_id, reply }) {
                 Some(Some(BoundDescriptor::Key(key))) => self.descriptor_for(Some(&key)),
                 Some(Some(BoundDescriptor::Unbound)) => self.descriptor_for(None),

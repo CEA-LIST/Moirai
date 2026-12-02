@@ -9,14 +9,10 @@ homepage.workspace = true
 description = "The governance plane: one signed membership log governing many Moirai model logs"
 
 [dependencies]
-# One direction only. This crate takes `Hash`, `Gref` and the admission-oracle
-# trait from the protocol crate; the protocol crate takes nothing from here and
-# must never be made to, or the workspace stops building. `cargo tree` is the
-# check.
-# `serde` is on because the governance stream travels: a `Hash` inside a
-# governance operation's predecessor list has to encode the same way it does
-# inside a gref, and that codec lives behind the protocol crate's own feature.
-# It adds no cryptography there and no arrow back to this crate.
+# One direction only: the protocol crate takes nothing from here. The seam
+# types (`Hash`, `Gref`, the admission oracle) live in this crate's `seam`
+# module, so model-store's protocol crate is unchanged. `serde` is on for the
+# event types the seam names.
 moirai-protocol = { path = "../moirai-protocol", features = ["serde"] }
 # The reference Ed25519 implementation, pure Rust, and the only signature crate
 # in the workspace. `ring`'s Ed25519 is already in the lockfile through
@@ -33,7 +29,7 @@ moirai-protocol = { path = "../moirai-protocol", features = ["serde"] }
 # `rand_core`, which nothing here calls: keypairs are still built from an
 # explicit 32-byte seed, so the entropy decision remains this crate's and is
 # visible in `key.rs` rather than buried in a dependency's default.
-ed25519-dalek = { version = "2.2", features = ["batch"], optional = true }
+ed25519-dalek = { version = "2.2", optional = true, features = ["batch"] }
 # The two checks `verify_strict` makes and the batch equation does not: a
 # signature commitment that is not a curve point, and one of small order. Not a
 # new tree — `ed25519-dalek` is built on it — and named here because
@@ -53,10 +49,6 @@ sha2 = "0.10"
 # source of ours; without it the failure would have to be flattened into a
 # string and the operating system's own reason lost.
 getrandom = { version = "0.3", features = ["std"], optional = true }
-# Wipes the seed `ReplicaKeypair::from_seed_hex` decodes, on every path out of
-# it. Not a new tree: `ed25519-dalek`'s default `zeroize` feature already
-# brings it, and its `SigningKey` wipes itself with it.
-zeroize = { version = "1", optional = true }
 # Library error types are enumerations with messages; writing the `Display` arm
 # by hand is how one drifts from its variant. Already in the lockfile.
 thiserror = "2.0"
@@ -74,25 +66,24 @@ serde_json = "1.0"
 base64 = "0.22"
 
 [features]
-# Full D2, the default: Ed25519 identity, per-operation governance signing,
-# batch-verified model signing, the equivocation void rule and the signed
-# membership head. Turning it off is D2-lite — the unsigned safety kernel
-# (membership DAG, fold, mask, fence) for a closed deployment of mutually
-# trusting replicas, and the paper's ablation baseline. The lite build must
-# carry none of the curve crates, which `cargo tree` can check in one line.
-default = ["crypto"]
-crypto = ["dep:ed25519-dalek", "dep:curve25519-dalek", "dep:getrandom", "dep:zeroize"]
+# D2-lite, the default since the port to model-store (plan D3, step S1): the
+# unsigned safety kernel (membership DAG, fold, mask, fence), which carries none
+# of the curve crates, as `cargo tree` checks in one line. `gov-crypto` is full
+# D2: Ed25519 identity, per-operation governance signing, batch-verified model
+# signing, the equivocation void rule and the signed membership head.
+#
+# `signing`, the default since GV.08 (Cam 2026-11-30, one binary): the lite
+# definitions above plus Ed25519 signing chosen at run time, per session: a
+# session whose genesis is signed takes only signed operations, a lite one only
+# unsigned ones. `--no-default-features` is still GV.01's lite library. The
+# crate's own unit tests stay the lite build (the signed path is compiled only
+# outside `cfg(test)`, where `key_lite` stands in for `key`); `gov-crypto`
+# remains the signed-only build its inline signed tests run under.
+default = ["signing"]
+signing = ["dep:ed25519-dalek", "dep:curve25519-dalek", "dep:getrandom"]
+gov-crypto = ["signing"]
 
-# The tests read the replica's inherent test accessors (inbox, outbox, matrix
-# clock), which model-store's protocol crate keeps behind `test_utils`
-# (DT.164a3; design section 2.1, S4).
-[dev-dependencies]
-moirai-protocol = { path = "../moirai-protocol", features = ["serde", "test_utils"] }
-
-# DT.164a4's differential runs only through tests/dt164/a4/run.sh (--test
-# dt164_trace); test = false keeps it out of --tests, so DT.164a3's registered
-# test names are unchanged.
-[[test]]
-name = "dt164_trace"
-path = "tests/dt164_trace.rs"
-test = false
+# The bootstrap tool mints in the mode it is built in: unsigned lite operations
+# by default, signed ones under `gov-crypto`, one command either way, because
+# the two arms' hash spaces never meet and a rig must be able to mint for
+# whichever build its replicas run.

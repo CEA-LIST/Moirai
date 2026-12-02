@@ -3,10 +3,13 @@
 //!
 //! Runs one replica with peer-to-peer sync (Zenoh by default, TCP under
 //! `MOIRAI_TRANSPORT=tcp`) and an HTTP API, hosting one
-//! [`ModelLog`] per model it is asked to. Its generated twin,
-//! `arachne/generated/json_crdt/examples/network_node.rs`, is the same file
-//! for the same `GenericNode`; everything below is written against that one,
-//! and the three differences are named where they are.
+//! [`ModelLog`] per model it is asked to. It runs on the netstack library
+//! (NW.31x): `moirai-netstack-node`'s node over `moirai-netstack-interp`'s
+//! replicas, netstack's transports and HTTP API, and the model plane below
+//! (registration, descriptors, migration) as moirai-network's `GenericNode`
+//! ran it at b35602e. Its generated twin,
+//! `arachne/generated/json_crdt/examples/network_node.rs`, still runs on
+//! `GenericNode`; the differences from it are named where they are.
 //!
 //! # Usage
 //!
@@ -96,11 +99,36 @@
 //! its peers without a bootnode and refuses `BOOTNODE_URL` at start, naming
 //! `MOIRAI_TRANSPORT=tcp`.
 //!
+//! A TCP node with `BOOTNODE_URL` and neither `PEERS` nor `PEERS_FILE` starts
+//! unjoined: it refuses every local write (create, op, ops, migrate) with a
+//! message naming the join and its session, until its first three rosters name
+//! no other peer, or it adopts a peer's state or has one of its history on any
+//! hosted log. Joining a model by id writes nothing and is accepted meanwhile.
+//!
 //! - `BOOTNODE_URL`   — unset means no discovery at all
 //! - `SESSION_ID`     — session to join, default `default`
 //! - `ADVERTISE_ADDR` — `host:port` peers dial, default `$HOSTNAME:<the port
 //!   the replication listener holds>`, which is `LISTEN_PORT` unless that is 0
 //! - `RECONCILE_SECS` — re-register interval, default `5`
+//!
+//! # Governance
+//!
+//! `MOIRAI_GOVERNANCE` is `off` (unset or empty), `lite` or `signed`, chosen
+//! at run time by the one build (GV.08); the genesis must be of the same mode
+//! (gov_bootstrap `--mode`), else the process ends naming both.
+//! Under `signed` the node's key is `MOIRAI_GOV_SEED`'s, `REPLICA_ID` must be
+//! its display id, G ops and model ops are signed with it and every remote one
+//! is verified, and admit and revoke name a principal by its display id.
+//! Under `lite` or `signed`,
+//! `MOIRAI_GOVERNANCE_GENESIS` names a genesis minted by gov_bootstrap (its
+//! bare certificate, or its whole printed document, whose `ops` G takes before
+//! the node serves), the session is its hash (an explicit `SESSION_ID` must
+//! equal it), and the node hosts the governance log G beside its model logs: `GET /api/governance`,
+//! `POST /api/governance/admit` `{principal, role}` and `/revoke` `{principal}`.
+//! Model logs do not read the fold yet. A genesis set while off is refused,
+//! and so is a `LOG_ID` equal to G's. G is not a model: `GET /api/models`
+//! leaves it out, `/api/model/<G>/...` answers 404, and `/api/metrics` names
+//! it as `governance_log` (its `hosted_logs` counts it).
 //!
 //! # Monitoring
 //!
@@ -200,54 +228,6 @@
 //! applied, or counted in `unresolved`, which is the log's business and not
 //! this file's.
 //!
-//! # Governance
-//!
-//! Set `GOV_GENESIS` to run this replica under a governance plane (ported from
-//! the generated `network_node` at Arachne `97b841a`). Unset or empty, the
-//! replica is ungoverned exactly as before, and the governance routes answer
-//! 501.
-//!
-//! - `GOV_GENESIS`     — the session's genesis, one signed operation in the
-//!   governance wire shape; its presence is the whole of the switch
-//! - `GOV_OPS`         — a JSON array of signed operations, applied at start in
-//!   any order (merged, so one that names a later one's predecessor is parked
-//!   until it arrives); the roster is pinned at the heads they leave
-//! - `MOIRAI_GOV_SEED_FILE` — a file holding this replica's seed as
-//!   `gov-mint keygen` writes it (64 lowercase hex characters, optionally one
-//!   newline); the key is `ReplicaKeypair::from_seed` of those 32 bytes, so the
-//!   principal is the one `keygen` printed. The deployment's way: the operator
-//!   mounts the file read-only into this replica alone, and the seed is never
-//!   in its environment. A file that cannot be read or is not of that form
-//!   stops the process, and its content is never echoed. Set without
-//!   `GOV_GENESIS` (unset or blank) it stops the process too, before the file
-//!   is read: a replica handed a key is meant to run governed, and starting it
-//!   ungoverned would leave its operator believing a gate is standing. The
-//!   file's text is read into one buffer allocated at its full size and wiped
-//!   when it is dropped, on every path
-//! - `MOIRAI_GOV_SEED` — the phrase this replica's key is derived from
-//!   (`ReplicaKeypair::from_phrase`); unset, a fresh key is drawn. For rigs and
-//!   tests, which must name a principal before it exists; the phrase decides
-//!   the private key outright, so it is never a deployment's secret. Setting
-//!   both variables is refused
-//!
-//! A governed replica's id is its key's principal (64 lowercase hex), and
-//! `REPLICA_ID` is then only a display name: peers name it by its principal in
-//! `PEERS`, and its ports report carries the principal. Its default log starts
-//! with itself alone as a bootstrap member: every remote writer signs (note 28
-//! section 4.1). A configured governance that cannot be opened stops the
-//! process rather than leaving it ungoverned.
-//!
-//! - `POST /api/governance`           — submit signed governance operations
-//! - `GET  /api/governance`           — the read-only governance view
-//! - `GET  /api/governance/ops/<hash>` — one operation: present, parked or unknown
-//!
-//! `MOIRAI_GOV_ADMIN_SEED_FILE` optionally names a private seed file in
-//! `gov-mint keygen`'s form for the loopback-only
-//! `POST /api/governance/invite|approve|revoke` routes. It is separate from
-//! this replica's own key. Group or other permissions and invalid seeds stop
-//! startup before ports are reported, as does a seed file configured without
-//! `GOV_GENESIS`. Loopback callers are not otherwise authenticated.
-//!
 //! # Log identity
 //!
 //! Every replica of a session must host the same default log, and `LOG_ID`
@@ -270,8 +250,6 @@
 //! - `POST /api/model/<id>/op`        — submit an operation to that model
 //! - `GET  /api/model/<id>/metamodel` — that model's descriptor
 //! - `GET  /api/model/<id>/metrics`   — that model's counters
-//! - `GET  /api/model/<id>/version`   — that model's delivered frontier, as
-//!   JCS bytes: replica id to delivered count, zero entries omitted
 //! - `POST /api/op`        — submit an operation to the default log
 //! - `GET  /api/state`     — query the default log's state
 //! - `GET  /api/metamodel` — the first metamodel descriptor, when configured
@@ -284,31 +262,38 @@
 //! - `POST /api/pause-all`   — pause all peers
 //! - `POST /api/resume-all`  — resume all peers
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
-use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use moirai_governance::policy::{Credential, Role};
+use moirai_governance::{GenesisCertificate, GovOp, Principal, SharedPlane, SignedGovOp};
+use moirai_governance::{GovernanceError, PublicKey, ReplicaKeypair, Signature, key::SEED_ENV};
+use moirai_interp::ModelOp;
 use moirai_interp::migrate::{adapter_refusal, migrate, rebase};
-use moirai_interp::network::transfer_header;
-use moirai_interp::{ModelLog, ModelOp};
-use moirai_network::HashMap;
-use moirai_network::any_transport::AnyTransport;
-use moirai_network::dashboard::DashboardConfig;
-use moirai_network::discovery::DiscoveryConfig;
-use moirai_network::generic::{LogReplica, Node, ServedDescriptor};
-use moirai_network::governance::key::{SEED_ENV, SEED_FILE_ENV};
-use moirai_network::governance::{GenesisCertificate, ReplicaKeypair, SharedPlane, SignedGovOp};
-use moirai_network::log_id::LogId;
-use moirai_network::transport::TransportError;
-use moirai_network::transport_config::{TransportConfig, TransportKind};
+use moirai_netstack::{LogId, ReplicaPort, decode_json};
+use moirai_netstack_governed::{Governed, GovernedFactory, governed};
+use moirai_netstack_http::{
+    Answer, HttpApi, Routes, Takeover, batch_answer, error, json_answer, not_found, op_answer,
+    state_answer,
+};
+use moirai_netstack_interp::{Factory, InterpReplica, Model, factory, fold_writers};
+use moirai_netstack_node::{BatchOutcome, BatchResult, OpResult};
+use moirai_netstack_start::dashboard::{DashboardConfig, DashboardSink, SnapshotRecord, now_ms};
+use moirai_netstack_transport::HashMap;
+use moirai_netstack_transport::any_transport::AnyTransport;
+use moirai_netstack_transport::discovery::{Discovery, DiscoveryConfig};
+use moirai_netstack_transport::transport::{CrdtTransport, PeerStatus, TransportError};
+use moirai_netstack_transport::transport_config::{TransportConfig, TransportKind};
+use moirai_protocol::replica::with_network_id_validation;
 use moirai_semantics::{from_descriptor, metamodel_digest};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zeroize::Zeroizing;
 
 /// How other replicas reach this one's replication listener.
 ///
@@ -401,14 +386,14 @@ fn descriptor_key(metamodel_id: &Value) -> Option<String> {
 ///
 /// The descriptor the log was opened with, which is what a key names: a
 /// rebase since (SI.14) is followed through [`descriptor_in_force`].
-fn adopt_descriptor(replica: &LogReplica<ModelLog>) -> Option<String> {
+fn adopt_descriptor(replica: &Model) -> Option<String> {
     replica.state().opened_descriptor().map(str::to_string)
 }
 
 /// The descriptor a hosted model is under now, which a rebase changes
 /// (SI.14): what the node lists the model under and serves on its metamodel
 /// route.
-fn descriptor_in_force(replica: &LogReplica<ModelLog>) -> Option<String> {
+fn descriptor_in_force(replica: &Model) -> Option<String> {
     replica.state().descriptor().map(str::to_string)
 }
 
@@ -436,7 +421,7 @@ fn install_ops(model_id: &LogId, descriptor: &ServedDescriptor) -> Vec<ModelOp> 
 /// The migration hook: the cut and the successor's operations, planned on
 /// this node's replica of the model; see [`moirai_interp::migrate`].
 fn migrate_model(
-    replica: &LogReplica<ModelLog>,
+    replica: &Model,
     successor: &LogId,
     descriptor: &ServedDescriptor,
 ) -> Result<(ModelOp, Vec<ModelOp>), String> {
@@ -449,7 +434,7 @@ fn migrate_model(
 /// names, planned against this node's replica of the model (SI.14); see
 /// [`moirai_interp::migrate::rebase`].
 fn rebase_model(
-    replica: &LogReplica<ModelLog>,
+    replica: &Model,
     descriptor: &ServedDescriptor,
     drops: &[String],
 ) -> Result<ModelOp, String> {
@@ -458,182 +443,1683 @@ fn rebase_model(
 
 /// How many times the descriptor a hosted model is under has changed:
 /// [`ModelLog::descriptor_generation`].
-fn descriptor_generation(replica: &LogReplica<ModelLog>) -> u64 {
+fn descriptor_generation(replica: &Model) -> u64 {
     replica.state().descriptor_generation()
 }
 
 /// The migration status a hosted model reads: [`ModelLog::migration`].
-fn migration_status(replica: &LogReplica<ModelLog>) -> Value {
+fn migration_status(replica: &Model) -> Value {
     replica.state().migration()
 }
 
-/// This process's governance: the one plane every hosted log reads, and the
-/// key this replica is.
-struct Governance {
-    plane: SharedPlane,
-    identity: ReplicaKeypair,
-    admin_identity: Option<ReplicaKeypair>,
+/// How long a request waits for the event loop, model_node's as before.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long one pass of the event loop spends on the copies still being
+/// written; the rest of the loop is served between two steps.
+const COPY_STEP: Duration = Duration::from_millis(50);
+
+/// How long a peer an ask for G could not reach waits before it is asked again.
+const GOV_RETRY: Duration = Duration::from_secs(1);
+
+/// How many events of a copy go out in one frame.
+const COPY_BROADCAST_EVERY: usize = 512;
+
+/// The deepest one operation an HTTP route takes: the transport frame and the
+/// state transfer wrap it, and must stay under the shared 1024.
+const MAX_OPERATION_DEPTH: usize = 768;
+
+/// The node: the library's, over the interp adapter and the transport
+/// `MOIRAI_TRANSPORT` names.
+type Node = moirai_netstack_node::Node<GovernedFactory<Factory>, AnyTransport>;
+
+/// A metamodel descriptor the node serves: the key a registration's
+/// `metamodel_id` resolves to, what `GET /api/metamodels` lists for it
+/// (`Null` keeps it off the list), and the text, served verbatim.
+#[derive(Debug, Clone)]
+struct ServedDescriptor {
+    key: String,
+    listing: Value,
+    text: String,
 }
 
-const ADMIN_SEED_FILE_ENV: &str = "MOIRAI_GOV_ADMIN_SEED_FILE";
-
-/// An environment variable set to something other than blanks: Compose passes
-/// an unset variable through as `FOO=""`, which must mean ungoverned.
-fn non_empty(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|value| !value.trim().is_empty())
+/// What [`Plane::add_metamodel`] answers.
+struct Served {
+    key: String,
+    listing: Value,
+    added: bool,
 }
 
-/// Open this process's governance from `GOV_GENESIS`, `GOV_OPS` and
-/// `MOIRAI_GOV_SEED`, or answer that it has none. `Err` is a configured
-/// governance that could not be opened: the caller stops rather than run
-/// ungoverned while its operator believes a gate is standing.
-fn governance_from_env() -> Result<Option<Governance>, String> {
-    let Some(certificate) = non_empty("GOV_GENESIS") else {
-        for name in [SEED_FILE_ENV, ADMIN_SEED_FILE_ENV] {
-            if let Some(path) = path_var(name) {
-                return Err(format!(
-                    "{name} names a seed file ({}) but GOV_GENESIS is unset or blank; \
-                     a replica given a key does not start ungoverned",
-                    path.display()
-                ));
+/// The metamodel a hosted model was registered under. A join by id alone has
+/// no key until its own history names one.
+#[derive(Debug, Clone)]
+struct Binding {
+    key: Option<String>,
+    metamodel_id: Value,
+    state: BindingState,
+    /// Whether the model's own history has been read against `key` yet.
+    confirmed: bool,
+    /// The descriptor generation the binding follows (SI.14).
+    generation: u64,
+}
+
+/// Whether a bound model's metamodel is one this node can serve: held, not
+/// arrived yet, or contradicted by the model's own history (terminal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindingState {
+    Held,
+    Pending,
+    Foreign,
+}
+
+/// A copy this node planned (SI.13 D1), kept once finished so the source's
+/// status goes on reporting it.
+struct CopyJob {
+    successor: LogId,
+    applied: usize,
+    of: usize,
+    failed: Option<String>,
+    /// The operations still to apply and when the migration began; `None`
+    /// once the copy is finished.
+    writing: Option<(std::vec::IntoIter<ModelOp>, Instant)>,
+}
+
+impl CopyJob {
+    fn finished(&self) -> bool {
+        self.applied == self.of || self.failed.is_some()
+    }
+
+    fn progress(&self) -> Value {
+        let mut progress = json!({ "applied": self.applied, "of": self.of });
+        if let Some(failed) = &self.failed {
+            progress["failed"] = json!(failed);
+        }
+        progress
+    }
+}
+
+/// A migration planned against this node's replica of a model, nothing of it
+/// written yet.
+struct MigrationPlan {
+    successor: LogId,
+    key: String,
+    metamodel_id: Value,
+    cut: ModelOp,
+    ops: Vec<ModelOp>,
+    started: Instant,
+    planned: Duration,
+}
+
+/// Reporting to a `moirai-dashboard`, when `DASHBOARD_URL` is set.
+struct Dashboard {
+    sink: DashboardSink<EventRecord>,
+    /// The operations submitted here and not yet reported, in order: each is
+    /// one local delivery of the trace, in the same order.
+    local: VecDeque<ModelOp>,
+    last_report: Option<Instant>,
+    last_state_render: Option<Instant>,
+}
+
+/// One delivery as model_node reports it: the fork's delivery trace in full,
+/// wider than netstack's own record, so the dashboard sees what it saw before.
+#[derive(Serialize)]
+struct EventRecord {
+    id: String,
+    origin: String,
+    seq: usize,
+    lamport: usize,
+    /// The replica's own clock at delivery.
+    ts_ms: u64,
+    local: bool,
+    applied: bool,
+    redundant_on_arrival: bool,
+    reset: bool,
+    /// The operations this delivery removed.
+    superseded: Vec<Superseded>,
+    op: Option<ModelOp>,
+}
+
+#[derive(Serialize)]
+struct Superseded {
+    id: String,
+    concurrent: bool,
+}
+
+/// A refusal answered with its status and sentence.
+type Refused = (u16, String);
+
+fn unknown_metamodel(metamodel_id: &Value) -> Refused {
+    (
+        422,
+        format!("this node holds no descriptor for metamodel {metamodel_id}"),
+    )
+}
+
+fn not_hosted(log_id: &LogId) -> Refused {
+    (404, format!("model {log_id} is not hosted here"))
+}
+
+/// One operation of an HTTP body, its own text checked against
+/// [`MAX_OPERATION_DEPTH`] before it is decoded.
+struct AdmittedOp(ModelOp);
+
+impl<'de> Deserialize<'de> for AdmittedOp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        let input = raw.get().as_bytes();
+        let depth = text_depth(input);
+        if depth > MAX_OPERATION_DEPTH {
+            return Err(D::Error::custom(format!(
+                "JSON depth {depth} exceeds limit {MAX_OPERATION_DEPTH}"
+            )));
+        }
+        decode_json(input).map(Self).map_err(D::Error::custom)
+    }
+}
+
+/// The deepest container nesting of a JSON text, quoted brackets aside.
+fn text_depth(input: &[u8]) -> usize {
+    let (mut current, mut maximum, mut quoted, mut escaped) = (0usize, 0, false, false);
+    for &byte in input {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b'[' | b'{' => {
+                    current += 1;
+                    maximum = maximum.max(current);
+                }
+                b']' | b'}' => current = current.saturating_sub(1),
+                _ => (),
             }
         }
-        return Ok(None);
-    };
-    let genesis: SignedGovOp = serde_json::from_str(&certificate)
-        .map_err(|e| format!("GOV_GENESIS is not a signed governance operation: {e}"))?;
-    let genesis = GenesisCertificate::from_signed(genesis)
-        .map_err(|e| format!("GOV_GENESIS is not a genesis certificate: {e}"))?;
-    let plane = SharedPlane::from_genesis(genesis);
-    if let Some(ops) = non_empty("GOV_OPS") {
-        let ops: Vec<SignedGovOp> = serde_json::from_str(&ops)
-            .map_err(|e| format!("GOV_OPS is not a list of signed governance operations: {e}"))?;
-        let offered = ops.len();
-        let merged = plane.merge(ops);
-        if !merged.refused().is_empty() {
-            return Err(format!(
-                "GOV_OPS carries {} operation(s) this plane refuses outright: a roster \
-                 signed against another session, or a second root",
-                merged.refused().len()
-            ));
+    }
+    maximum
+}
+
+/// A batch body: the operations and the version they were computed against.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchBody {
+    ops: Vec<AdmittedOp>,
+    #[serde(default)]
+    base: Option<String>,
+}
+
+/// An HTTP body decoded under the shared depth rule and the network id
+/// grammar.
+fn parse_lifted<T: DeserializeOwned>(body: &str) -> Result<T, serde_json::Error> {
+    with_network_id_validation(|| decode_json(body.as_bytes()))
+        .inspect_err(|e| eprintln!("Refusing an unreadable operation body: {e}"))
+}
+
+/// The routes model_node answers itself; the library answers health, log-id,
+/// state, peers, pause and resume.
+fn claims(method: &str, path: &str) -> Option<Takeover> {
+    let segments: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+    match (method, segments.as_slice()) {
+        ("POST", ["api", "op"]) | ("POST", ["api", "model", _, "op"]) => Some(Takeover::Op),
+        ("POST", ["api", "ops"]) | ("POST", ["api", "model", _, "ops"]) => Some(Takeover::Batch),
+        ("POST", ["api", "leave"]) => Some(Takeover::Control),
+        ("GET", ["api", "metrics" | "models"]) | (_, ["api", "model", ..]) => Some(Takeover::Read),
+        _ => None,
+    }
+}
+
+/// What model_node keeps beside the library's node: the descriptors it
+/// serves, what each hosted model is bound to, its migrations' copies, and
+/// discovery and the dashboard.
+struct Plane {
+    replica_id: String,
+    descriptors: Vec<ServedDescriptor>,
+    bindings: BTreeMap<LogId, Binding>,
+    /// Operations originated here and accepted, per log.
+    local_ops: BTreeMap<LogId, usize>,
+    copies: BTreeMap<LogId, CopyJob>,
+    discovery: Option<Discovery>,
+    dashboard: Option<Dashboard>,
+    started_at: Instant,
+    /// G's log id when governance is on.
+    governance: Option<LogId>,
+    /// Peers an ask for G could not reach, with when to ask them again.
+    gov_retry: BTreeMap<String, Instant>,
+    /// J1 counts this node's first rosters while they name no other peer; None once one
+    /// does (NW.37's rule, as moirai_netstack_start::run).
+    self_only_rosters: Option<u32>,
+    /// While the node awaits its join (NW.39): the ops G held when it last grew from this node
+    /// alone, so G growing past it means a peer's ops arrived.
+    awaiting_join: Option<u64>,
+}
+
+fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<std::cell::Ref<'a, InterpReplica>> {
+    node.hosted(log_id).and_then(Governed::model)
+}
+
+impl Plane {
+    fn new(replica_id: &str, descriptors: Vec<ServedDescriptor>) -> Self {
+        Self {
+            replica_id: replica_id.to_string(),
+            descriptors,
+            bindings: BTreeMap::new(),
+            local_ops: BTreeMap::new(),
+            copies: BTreeMap::new(),
+            discovery: None,
+            dashboard: None,
+            started_at: Instant::now(),
+            governance: None,
+            gov_retry: BTreeMap::new(),
+            self_only_rosters: Some(0),
+            awaiting_join: None,
+        }
+    }
+
+    /// The ops G holds, 0 when governance is off.
+    fn gov_ops(&self, node: &Node) -> u64 {
+        self.governance
+            .as_ref()
+            .and_then(|gov| node.hosted(gov))
+            .map_or(0, |g| g.progress().delivered)
+    }
+
+    /// J2 on any hosted log (NW.39): Node joins only on its default log's adoption or answer,
+    /// so a model log holding another member's history, or G holding a peer's ops, joins it too.
+    fn join_on_peer_history(&mut self, node: &mut Node) {
+        let Some(seen) = self.awaiting_join else {
+            return;
+        };
+        let default = node.log_id().clone();
+        let how = node
+            .hosted_logs()
+            .filter(|id| **id != default)
+            .find_map(|id| {
+                let log = node.hosted(id)?;
+                let peer = log
+                    .members()
+                    .into_iter()
+                    .find(|m| *m != self.replica_id && log.has_history_from(m))?;
+                Some(format!("log {id} holds {peer}'s history"))
+            })
+            .or_else(|| (self.gov_ops(node) > seen).then(|| "G holds a peer's ops".to_string()));
+        if let Some(how) = how {
+            node.join(&how);
+            self.awaiting_join = None;
+        }
+    }
+
+    /// Node refuses a local write on its default log until it has joined (NW.35); an empty
+    /// batch there asks it without writing, so writes on every hosted log wait for that join.
+    fn join_refusal(node: &mut Node) -> Option<String> {
+        let probe = node.submit_batch(None, Vec::new(), None);
+        (probe.outcome == BatchOutcome::Refused).then_some(probe.message)
+    }
+
+    /// Asks the sender of an op held for governance ops this node lacks for G,
+    /// so the hold lifts without more model traffic.
+    /// A peer the ask could not reach is asked again after GOV_RETRY, while an
+    /// op here is still held unfenced.
+    fn sync_governance(&mut self, node: &mut Node) {
+        let Some(gov) = &self.governance else {
+            return;
+        };
+        let Some(log) = node.hosted(gov) else {
+            return;
+        };
+        let Some(g) = log.gov() else {
+            return;
+        };
+        let mut wanted = g.take_wanted();
+        let now = Instant::now();
+        if g.awaiting() {
+            self.gov_retry.retain(|peer, at| {
+                let due = *at <= now;
+                if due {
+                    wanted.push(peer.clone());
+                }
+                !due
+            });
+        } else {
+            self.gov_retry.clear();
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let since = log.sync_body(gov);
+        for peer in wanted {
+            let ask = moirai_netstack::TransportMessage::SyncRequest {
+                since: since.clone(),
+            };
+            if let Err(e) = node.transport_mut().send(&peer, ask) {
+                eprintln!("[{}] could not ask {peer} for G: {e}", self.replica_id);
+                self.gov_retry.insert(peer, now + GOV_RETRY);
+            }
+        }
+    }
+
+    /// Whether G is a signed session (its genesis is signed).
+    fn signed(node: &Node, gov: &LogId) -> bool {
+        node.hosted(gov)
+            .and_then(Governed::gov)
+            .is_some_and(|log| log.plane().read().dag().is_signed())
+    }
+
+    /// `GET /api/governance`: G as this node holds it.
+    fn governance_view(node: &Node, gov: &LogId) -> Answer {
+        match node.hosted(gov).and_then(Governed::gov) {
+            Some(log) => {
+                let mut view = log.describe();
+                let signed = log.plane().read().dag().is_signed();
+                view["mode"] = json!(if signed { "signed" } else { "lite" });
+                view["pinning"] = Self::pinning(node, gov, log.plane());
+                json_answer(200, &view)
+            }
+            None => not_found(),
+        }
+    }
+
+    /// Per hosted model log, the writers of the fold besides this node whose
+    /// matrix-clock row lags this node's delivered version for some origin (a
+    /// row never heard from is all zero): whom the stable frontier waits for.
+    fn pinning(node: &Node, gov: &LogId, plane: &SharedPlane) -> Value {
+        let writers = fold_writers(plane);
+        let logs: serde_json::Map<String, Value> = node
+            .hosted_logs()
+            .filter(|log_id| *log_id != gov)
+            .filter_map(|log_id| {
+                let hosted = replica(node, log_id)?;
+                let clock = hosted.model().tcsb().matrix_clock();
+                let own = clock.origin_version();
+                let lagging: Vec<&str> = writers
+                    .iter()
+                    .filter(|writer| *writer != own.origin_id())
+                    .filter(|writer| {
+                        let row = own
+                            .resolver()
+                            .get(writer)
+                            .and_then(|idx| clock.version_by_idx(idx));
+                        own.iter()
+                            .any(|(idx, seq)| row.map_or(0, |row| row.seq_by_idx(idx)) < seq)
+                    })
+                    .map(|writer| writer.0.as_str())
+                    .collect();
+                Some((log_id.as_str().to_string(), json!(lagging)))
+            })
+            .collect();
+        Value::Object(logs)
+    }
+
+    /// `POST /api/governance/admit` or `/revoke`: this replica's op on its heads.
+    fn governance_op(node: &mut Node, gov: &LogId, verb: &str, body: &str) -> Answer {
+        #[derive(Deserialize)]
+        struct Body {
+            principal: String,
+            role: Option<String>,
+        }
+        let Body { principal, role } = match serde_json::from_str(body) {
+            Ok(body) => body,
+            Err(e) => return error(400, format!("expected {{principal, role}}: {e}")),
+        };
+        if Self::signed(node, gov) && PublicKey::from_display_id(&principal).is_none() {
+            return error(
+                400,
+                format!(
+                    "principal `{principal}` is not a key: a key is written as its 64-character \
+                     lowercase hex display id"
+                ),
+            );
+        }
+        let Some(principal) = Principal::new(principal) else {
+            return error(400, "an empty principal");
+        };
+        let op = match (
+            verb,
+            role.as_deref().map(str::to_ascii_lowercase).as_deref(),
+        ) {
+            ("revoke", _) => GovOp::Revoke { principal },
+            (_, Some(role @ ("admin" | "member" | "observer"))) => GovOp::Approve {
+                principal,
+                role: match role {
+                    "admin" => Role::Admin,
+                    "member" => Role::Member,
+                    _ => Role::Observer,
+                },
+                credential: Credential::Human,
+            },
+            (_, role) => {
+                return error(
+                    400,
+                    format!("role {role:?} is not admin, member or observer"),
+                );
+            }
+        };
+        let op = serde_json::to_value(op).expect("a governance op serializes");
+        op_answer(&node.apply_op_to(gov, op))
+    }
+
+    /// Serve one more descriptor, now: `added: false` when this key is held.
+    fn add_metamodel(&mut self, text: String) -> Result<Served, String> {
+        let descriptor = describe_descriptor(&text)
+            .map_err(|why| format!("not a descriptor this node can serve: {why}"))?;
+        if self
+            .descriptors
+            .iter()
+            .any(|held| held.key == descriptor.key)
+        {
+            return Ok(Served {
+                key: descriptor.key,
+                listing: descriptor.listing,
+                added: false,
+            });
+        }
+        let served = Served {
+            key: descriptor.key.clone(),
+            listing: descriptor.listing.clone(),
+            added: true,
+        };
+        self.descriptors.push(descriptor);
+        eprintln!(
+            "[{}] now serving metamodel descriptor {}",
+            self.replica_id, served.key
+        );
+        Ok(served)
+    }
+
+    fn held(&self, key: &str) -> Option<ServedDescriptor> {
+        self.descriptors
+            .iter()
+            .find(|held| held.key == key)
+            .cloned()
+    }
+
+    fn listing_entries(&self) -> Vec<Value> {
+        self.descriptors
+            .iter()
+            .filter(|descriptor| !descriptor.listing.is_null())
+            .map(|descriptor| descriptor.listing.clone())
+            .collect()
+    }
+
+    /// The descriptor a key names, or the first one for a model with no
+    /// binding (the default log), as `/api/metamodel` serves it.
+    fn descriptor_for(&self, key: Option<&str>) -> Answer {
+        let found = match key {
+            Some(key) => self.descriptors.iter().find(|d| d.key == key),
+            None => self.descriptors.first(),
+        };
+        match found {
+            Some(descriptor) => Answer {
+                status: 200,
+                headers: Vec::new(),
+                body: descriptor.text.clone(),
+            },
+            None => not_found(),
+        }
+    }
+
+    /// Check every unconfirmed binding against the descriptor the model's own
+    /// history carries, once it carries one, then follow rebases.
+    fn resolve_bindings(&mut self, node: &Node) {
+        let arrived: Vec<(LogId, Option<String>, BindingState, String)> = self
+            .bindings
+            .iter()
+            .filter(|(_, binding)| binding.state != BindingState::Foreign && !binding.confirmed)
+            .filter_map(|(log_id, binding)| {
+                let text = adopt_descriptor(replica(node, log_id)?.model())?;
+                Some((log_id.clone(), binding.key.clone(), binding.state, text))
+            })
+            .collect();
+        for (log_id, key, was, text) in arrived {
+            let outcome = self.add_metamodel(text);
+            let Some(key) = key else {
+                self.bind_to_history(&log_id, outcome);
+                continue;
+            };
+            let state = match &outcome {
+                Ok(served) if served.key == key => BindingState::Held,
+                _ => BindingState::Foreign,
+            };
+            if let Some(binding) = self.bindings.get_mut(&log_id) {
+                binding.state = state;
+                binding.confirmed = true;
+            }
+            match outcome {
+                Ok(_) if state == BindingState::Held && was == BindingState::Held => {}
+                Ok(served) if state == BindingState::Held => eprintln!(
+                    "[{}] model {} brought its own metamodel {}: now served here",
+                    self.replica_id, log_id, served.key
+                ),
+                Ok(served) if was == BindingState::Held => eprintln!(
+                    "[{}] model {} was joined under metamodel {}, which this node holds, but \
+                     the model is written in {}: the binding is wrong and this node serves no \
+                     descriptor for the model",
+                    self.replica_id, log_id, key, served.key
+                ),
+                Ok(served) => eprintln!(
+                    "[{}] model {} was joined under metamodel {} and carries {} instead; \
+                     its descriptor is not served for it",
+                    self.replica_id, log_id, key, served.key
+                ),
+                Err(refused) => eprintln!(
+                    "[{}] the descriptor model {} carries cannot be served here: {}",
+                    self.replica_id, log_id, refused
+                ),
+            }
+        }
+        self.follow_descriptors(node);
+    }
+
+    /// Bind a model joined by id alone to the descriptor its history brought.
+    fn bind_to_history(&mut self, log_id: &LogId, outcome: Result<Served, String>) {
+        let Some(binding) = self.bindings.get_mut(log_id) else {
+            return;
+        };
+        binding.confirmed = true;
+        match outcome {
+            Ok(served) => {
+                binding.key = Some(served.key.clone());
+                binding.metamodel_id = served.listing;
+                binding.state = BindingState::Held;
+                eprintln!(
+                    "[{}] model {} was joined by its id alone and brought its own metamodel {}: \
+                     bound to it{}",
+                    self.replica_id,
+                    log_id,
+                    served.key,
+                    if served.added {
+                        ", now served here"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Err(refused) => eprintln!(
+                "[{}] model {} was joined by its id alone and carries a descriptor that cannot \
+                 be served here, so it stays unbound: {}",
+                self.replica_id, log_id, refused
+            ),
+        }
+    }
+
+    /// Let every confirmed, held binding follow the descriptor its model has
+    /// in force once a rebase changed it (SI.14, M21).
+    fn follow_descriptors(&mut self, node: &Node) {
+        let moved: Vec<(LogId, u64, Option<String>)> = self
+            .bindings
+            .iter()
+            .filter(|(_, binding)| binding.confirmed && binding.state == BindingState::Held)
+            .filter_map(|(log_id, binding)| {
+                let hosted = replica(node, log_id)?;
+                let model = hosted.model();
+                let now = descriptor_generation(model);
+                (now != binding.generation)
+                    .then(|| (log_id.clone(), now, descriptor_in_force(model)))
+            })
+            .collect();
+        for (log_id, now, text) in moved {
+            let outcome = text.map(|text| self.add_metamodel(text));
+            let Some(binding) = self.bindings.get_mut(&log_id) else {
+                continue;
+            };
+            binding.generation = now;
+            match outcome {
+                Some(Ok(served)) => {
+                    eprintln!(
+                        "[{}] model {} is now under metamodel {}{}",
+                        self.replica_id,
+                        log_id,
+                        served.key,
+                        if served.added {
+                            ", now served here"
+                        } else {
+                            ""
+                        }
+                    );
+                    binding.key = Some(served.key);
+                    binding.metamodel_id = served.listing;
+                }
+                Some(Err(refused)) => eprintln!(
+                    "[{}] model {} is now under a descriptor that cannot be served here: {}",
+                    self.replica_id, log_id, refused
+                ),
+                None => {}
+            }
+        }
+    }
+
+    /// A fresh id for a model created under `descriptor`, named after its
+    /// package when it has one.
+    fn mint_model_id(descriptor: &ServedDescriptor) -> LogId {
+        match model_name(descriptor) {
+            Some(name) => LogId::generate_named(&name),
+            None => LogId::generate(),
+        }
+    }
+
+    /// Register a model: create one under a held descriptor, join one by id
+    /// (hosted with a pending binding when the descriptor is not held), or
+    /// join by id alone.
+    fn register(
+        &mut self,
+        node: &mut Node,
+        model_id: Option<LogId>,
+        metamodel_id: Value,
+    ) -> Result<(LogId, bool), Refused> {
+        let gov = self.governance.clone();
+        let already = |log_id: &LogId| match &gov {
+            Some(gov) if gov == log_id => {
+                (409, format!("{log_id} is the governance log, not a model"))
+            }
+            _ => (409, format!("model {log_id} is already hosted here")),
+        };
+        if let (Some(log_id), Value::Null) = (&model_id, &metamodel_id) {
+            let log_id = log_id.clone();
+            node.host_log(log_id.clone())
+                .map_err(|_| already(&log_id))?;
+            self.bindings.insert(
+                log_id.clone(),
+                Binding {
+                    key: None,
+                    metamodel_id: Value::Null,
+                    state: BindingState::Pending,
+                    confirmed: false,
+                    generation: 0,
+                },
+            );
+            eprintln!(
+                "[{}] joined model {} by its id alone: waiting for its own history to name its \
+                 metamodel",
+                self.replica_id, log_id
+            );
+            return Ok((log_id, false));
+        }
+        if model_id.is_none()
+            && let Some(why) = Self::join_refusal(node)
+        {
+            return Err((503, why));
+        }
+        let key = descriptor_key(&metamodel_id).ok_or_else(|| unknown_metamodel(&metamodel_id))?;
+        let held = self.held(&key);
+        let (log_id, created) = match (model_id, &held) {
+            (Some(log_id), _) => (log_id, false),
+            (None, Some(held)) => (Self::mint_model_id(held), true),
+            (None, None) => return Err(unknown_metamodel(&metamodel_id)),
+        };
+        node.host_log(log_id.clone())
+            .map_err(|_| already(&log_id))?;
+        self.bindings.insert(
+            log_id.clone(),
+            Binding {
+                key: Some(key),
+                metamodel_id: metamodel_id.clone(),
+                state: if held.is_some() {
+                    BindingState::Held
+                } else {
+                    BindingState::Pending
+                },
+                confirmed: false,
+                generation: 0,
+            },
+        );
+        if let (true, Some(descriptor)) = (created, &held) {
+            for op in install_ops(&log_id, descriptor) {
+                let result = self.apply_op_to(node, &log_id, op);
+                if !result.success {
+                    eprintln!(
+                        "[{}] an opening operation of model {} was refused: {}",
+                        self.replica_id, log_id, result.message
+                    );
+                }
+            }
         }
         eprintln!(
-            "governance: {} of {offered} operation(s) applied, {} parked awaiting predecessors",
-            merged.applied().len(),
-            plane.pending()
+            "[{}] {} model {} under metamodel {}{}",
+            self.replica_id,
+            if created { "created" } else { "joined" },
+            log_id,
+            metamodel_id,
+            if held.is_some() {
+                ""
+            } else {
+                ", whose descriptor this node does not hold: waiting for it to arrive with the model"
+            }
         );
+        Ok((log_id, created))
     }
-    // The roster this node starts from, pinned before it hosts any traffic.
-    let heads = plane.gref().heads().to_vec();
-    plane
-        .write()
-        .pin_roster(&heads)
-        .map_err(|e| format!("the configured roster cannot be pinned: {e}"))?;
-    let identity = identity_from_env()?;
-    let admin_identity = admin_identity_from_env()?;
-    Ok(Some(Governance {
-        plane,
-        identity,
-        admin_identity,
-    }))
-}
 
-/// Read the optional admin key without including seed contents in any error.
-/// Check permissions on the same open file whose bytes are decoded.
-fn admin_identity_from_env() -> Result<Option<ReplicaKeypair>, String> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let Some(path) = path_var(ADMIN_SEED_FILE_ENV) else {
-        return Ok(None);
-    };
-    let read = || -> std::io::Result<Zeroizing<Vec<u8>>> {
-        let file = std::fs::File::open(&path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "admin seed must be a private regular file (mode 0600)",
-            ));
+    /// Apply one operation to `log_id` here, broadcasting nothing: the event,
+    /// or the refusal, said for a model whose metamodel has not arrived.
+    fn apply_local(
+        &mut self,
+        node: &mut Node,
+        log_id: &LogId,
+        op: ModelOp,
+    ) -> Result<Value, String> {
+        let value = serde_json::to_value(&op).map_err(|e| format!("op refused: {e}"))?;
+        match node.apply_local(log_id, value) {
+            Ok(event) => {
+                *self.local_ops.entry(log_id.clone()).or_default() += 1;
+                if let Some(dashboard) = &mut self.dashboard {
+                    dashboard.local.push_back(op);
+                }
+                Ok(event)
+            }
+            Err(reason) if !node.hosts(log_id) => Err(reason),
+            Err(reason) => Err(
+                match self
+                    .bindings
+                    .get(log_id)
+                    .filter(|binding| binding.state != BindingState::Held)
+                    .map(|binding| binding.key.clone())
+                {
+                    Some(None) => format!(
+                        "model {log_id} was joined by its id alone and its metamodel has not \
+                         arrived yet: a local write waits for it"
+                    ),
+                    Some(Some(key)) => format!(
+                        "model {log_id} was joined under metamodel {key}, which this node \
+                         holds no descriptor for: the model's metamodel has not arrived yet, \
+                         and a local write waits for it"
+                    ),
+                    None => reason,
+                },
+            ),
         }
-        read_seed(file)
-    };
-    let bytes = read().map_err(|e| {
-        format!(
-            "{ADMIN_SEED_FILE_ENV}: the seed file {} cannot be read: {e}",
-            path.display()
-        )
-    })?;
-    let seed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    std::str::from_utf8(seed)
-        .ok()
-        .and_then(ReplicaKeypair::from_seed_hex)
-        .map(Some)
-        .ok_or_else(|| {
-            format!("{ADMIN_SEED_FILE_ENV}: expected 64 lowercase hex characters and at most one newline")
-        })
-}
-
-/// This replica's key: from the seed file `MOIRAI_GOV_SEED_FILE` names, else
-/// as `ReplicaKeypair::from_env_or_generate` draws it. No error names the
-/// file's content, only its path.
-fn identity_from_env() -> Result<ReplicaKeypair, String> {
-    let Some(path) = path_var(SEED_FILE_ENV) else {
-        return ReplicaKeypair::from_env_or_generate()
-            .map_err(|e| format!("this replica has no signing identity: {e}"));
-    };
-    if non_empty(SEED_ENV).is_some() {
-        return Err(format!(
-            "both {SEED_FILE_ENV} and {SEED_ENV} are set; a replica has one key"
-        ));
     }
-    let bytes = read_seed_file(&path).map_err(|e| {
-        format!(
-            "{SEED_FILE_ENV}: the seed file {} cannot be read: {}",
-            path.display(),
-            e.kind()
+
+    /// Apply one operation to `log_id` and broadcast it.
+    fn apply_op_to(&mut self, node: &mut Node, log_id: &LogId, op: ModelOp) -> OpResult {
+        match self.apply_local(node, log_id, op) {
+            Ok(event) => {
+                node.broadcast_events(log_id, vec![event]);
+                OpResult {
+                    success: true,
+                    message: "Applied and broadcasted".to_string(),
+                }
+            }
+            Err(message) => OpResult {
+                success: false,
+                message,
+            },
+        }
+    }
+
+    /// The intake for one operation an HTTP route submits; `None` names the
+    /// default log.
+    fn submit_op(&mut self, node: &mut Node, log_id: Option<LogId>, op: ModelOp) -> OpResult {
+        let log_id = log_id.unwrap_or_else(|| node.log_id().clone());
+        let refused = Self::join_refusal(node)
+            .or_else(|| adapter_refusal(&op).err())
+            .or_else(|| self.copy_in_progress(&log_id));
+        if let Some(message) = refused {
+            return OpResult {
+                success: false,
+                message,
+            };
+        }
+        self.apply_op_to(node, &log_id, op)
+    }
+
+    /// The intake for a batch: applied in one step against `base`, stopping
+    /// at the first refusal, and broadcast as one frame when it fits.
+    fn submit_batch(
+        &mut self,
+        node: &mut Node,
+        log_id: Option<LogId>,
+        ops: Vec<ModelOp>,
+        base: Option<&str>,
+    ) -> BatchResult {
+        let log_id = log_id.unwrap_or_else(|| node.log_id().clone());
+        let of = ops.len();
+        let answer = |outcome, applied, refused_at, message: String, version| BatchResult {
+            outcome,
+            applied,
+            of,
+            refused_at,
+            message,
+            version,
+        };
+        let Some(version) = node.version_of(&log_id) else {
+            return answer(
+                BatchOutcome::NotHosted,
+                0,
+                None,
+                format!("log {log_id} is not hosted here"),
+                None,
+            );
+        };
+        if let Some(base) = base
+            && base != version
+        {
+            return answer(
+                BatchOutcome::Stale,
+                0,
+                None,
+                format!(
+                    "the model moved since the read this batch was computed against: it \
+                     was at {base} and is at {version}; nothing was applied"
+                ),
+                Some(version),
+            );
+        }
+        if let Some(reason) = Self::join_refusal(node) {
+            return answer(BatchOutcome::Refused, 0, Some(0), reason, Some(version));
+        }
+        for (index, op) in ops.iter().enumerate() {
+            if let Err(reason) = adapter_refusal(op) {
+                return answer(
+                    BatchOutcome::Refused,
+                    0,
+                    Some(index),
+                    format!(
+                        "operation {} of {of} refused, so none was applied: {reason}",
+                        index + 1
+                    ),
+                    Some(version),
+                );
+            }
+        }
+        if let Some(reason) = self.copy_in_progress(&log_id) {
+            return answer(BatchOutcome::Refused, 0, Some(0), reason, Some(version));
+        }
+        let mut events = Vec::with_capacity(of);
+        for (index, op) in ops.into_iter().enumerate() {
+            match self.apply_local(node, &log_id, op) {
+                Ok(event) => events.push(event),
+                Err(reason) => {
+                    node.broadcast_events(&log_id, events);
+                    return answer(
+                        BatchOutcome::Refused,
+                        index,
+                        Some(index),
+                        format!(
+                            "operation {} of {of} refused after {index} applied: {reason}",
+                            index + 1
+                        ),
+                        node.version_of(&log_id),
+                    );
+                }
+            }
+        }
+        node.broadcast_events(&log_id, events);
+        answer(
+            BatchOutcome::Applied,
+            of,
+            None,
+            format!("{of} operations applied in one step"),
+            node.version_of(&log_id),
         )
-    })?;
-    let seed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    std::str::from_utf8(seed)
-        .ok()
-        .and_then(ReplicaKeypair::from_seed_hex)
-        .ok_or_else(|| {
+    }
+
+    /// The copy this node is still writing into `log_id`.
+    fn copy_writing(&self, log_id: &LogId) -> Option<&CopyJob> {
+        self.copies
+            .values()
+            .find(|job| job.successor == *log_id && !job.finished())
+    }
+
+    fn copy_in_progress(&self, log_id: &LogId) -> Option<String> {
+        self.copy_writing(log_id).map(|job| {
             format!(
-                "{SEED_FILE_ENV}: the seed file {} does not hold 64 lowercase hex characters \
-             and at most one newline",
-                path.display()
+                "model {log_id} is a migration's copy still being written here ({} of {} \
+                 operations): a local write waits until it is whole",
+                job.applied, job.of
             )
         })
-}
+    }
 
-/// The most bytes read from a seed file: 64 characters and one newline, and
-/// one more, so that a longer file is seen to be longer and refused.
-const SEED_FILE_READ: usize = 67;
+    fn copy_refusal(&self, log_id: &LogId) -> Option<Refused> {
+        self.copy_writing(log_id).map(|job| {
+            (
+                409,
+                format!(
+                    "the migration was refused: model {log_id} is a migration's copy still \
+                     being written here ({} of {} operations): it can be migrated once its \
+                     copy is whole",
+                    job.applied, job.of
+                ),
+            )
+        })
+    }
 
-/// The first [`SEED_FILE_READ`] bytes of the seed file at `path`, read
-/// straight into one heap buffer allocated at its full size and never grown,
-/// so no reallocation hands a block holding part of the text back to the
-/// allocator; the buffer is wiped when it is dropped, whatever the caller
-/// makes of its content. `std::fs::read_to_string` would do neither: its
-/// buffer grows, and on a file that is not UTF-8 it frees what it read.
-fn read_seed_file(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
-    read_seed(std::fs::File::open(path)?)
-}
+    /// Rebase a hosted model in place onto the revision `metamodel_id` names.
+    fn rebase(
+        &mut self,
+        node: &mut Node,
+        log_id: &LogId,
+        metamodel_id: &Value,
+        drops: &[String],
+    ) -> Result<(), Refused> {
+        let Some(hosted) = replica(node, log_id) else {
+            return Err(not_hosted(log_id));
+        };
+        if let Some(refused) = self.copy_refusal(log_id) {
+            return Err(refused);
+        }
+        let key = descriptor_key(metamodel_id).ok_or_else(|| unknown_metamodel(metamodel_id))?;
+        let held = self
+            .held(&key)
+            .ok_or_else(|| unknown_metamodel(metamodel_id))?;
+        let op = rebase_model(hosted.model(), &held, drops)
+            .map_err(|why| (422, format!("the migration was refused: {why}")))?;
+        drop(hosted);
+        let event = self.apply_local(node, log_id, op).map_err(|reason| {
+            (
+                422,
+                format!(
+                    "the migration was refused: the rebase was refused, so nothing was \
+                     written: {reason}"
+                ),
+            )
+        })?;
+        node.broadcast_events(log_id, vec![event]);
+        self.follow_descriptors(node);
+        eprintln!(
+            "[{}] rebased model {} in place onto metamodel {}",
+            self.replica_id, log_id, held.key
+        );
+        Ok(())
+    }
 
-fn read_seed(mut file: std::fs::File) -> std::io::Result<Zeroizing<Vec<u8>>> {
-    let mut buffer = Zeroizing::new(vec![0u8; SEED_FILE_READ]);
-    let mut len = 0;
-    while len < buffer.len() {
-        match file.read(&mut buffer[len..]) {
-            Ok(0) => break,
-            Ok(read) => len += read,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+    /// Plan a migration against this node's replica of the model, writing
+    /// nothing.
+    fn plan_migration(
+        &self,
+        node: &Node,
+        log_id: &LogId,
+        metamodel_id: Value,
+    ) -> Result<MigrationPlan, Refused> {
+        let Some(hosted) = replica(node, log_id) else {
+            return Err(not_hosted(log_id));
+        };
+        if let Some(refused) = self.copy_refusal(log_id) {
+            return Err(refused);
+        }
+        let key = descriptor_key(&metamodel_id).ok_or_else(|| unknown_metamodel(&metamodel_id))?;
+        let held = self
+            .held(&key)
+            .ok_or_else(|| unknown_metamodel(&metamodel_id))?;
+        let successor = Self::mint_model_id(&held);
+        let started = Instant::now();
+        let (cut, ops) = migrate_model(hosted.model(), &successor, &held)
+            .map_err(|why| (422, format!("the migration was refused: {why}")))?;
+        Ok(MigrationPlan {
+            successor,
+            key,
+            metamodel_id,
+            cut,
+            ops,
+            started,
+            planned: started.elapsed(),
+        })
+    }
+
+    /// Write the cut and host the successor, keeping its operations as a copy
+    /// to apply.
+    fn begin_migration(
+        &mut self,
+        node: &mut Node,
+        log_id: &LogId,
+        plan: MigrationPlan,
+    ) -> Result<LogId, Refused> {
+        let MigrationPlan {
+            successor,
+            key,
+            metamodel_id,
+            cut,
+            ops,
+            started,
+            planned,
+        } = plan;
+        if node.hosts(&successor) {
+            return Err((
+                422,
+                format!("the migration was refused: log {successor} is already hosted here"),
+            ));
+        }
+        // The cut first: refused, nothing was written and nothing is hosted.
+        let cut = self.apply_local(node, log_id, cut).map_err(|reason| {
+            (
+                422,
+                format!(
+                    "the migration was refused: the cut was refused, so nothing was written: \
+                     {reason}"
+                ),
+            )
+        })?;
+        node.host_log(successor.clone())
+            .expect("the successor's id was checked free");
+        self.bindings.insert(
+            successor.clone(),
+            Binding {
+                key: Some(key),
+                metamodel_id: metamodel_id.clone(),
+                state: BindingState::Held,
+                confirmed: false,
+                generation: 0,
+            },
+        );
+        node.broadcast_events(log_id, vec![cut]);
+        eprintln!(
+            "[{}] migrated model {} to {} under metamodel {}: the cut is written, {} operations \
+             to copy (planned in {} ms, cut in {} ms)",
+            self.replica_id,
+            log_id,
+            successor,
+            metamodel_id,
+            ops.len(),
+            planned.as_millis(),
+            (started.elapsed() - planned).as_millis()
+        );
+        self.copies.insert(
+            log_id.clone(),
+            CopyJob {
+                successor: successor.clone(),
+                of: ops.len(),
+                applied: 0,
+                failed: None,
+                writing: Some((ops.into_iter(), started)),
+            },
+        );
+        Ok(successor)
+    }
+
+    /// Apply the copy of `source`'s migration until it is whole or `until`
+    /// passes, at least one operation when any is left; whether it is whole.
+    fn advance_copy(&mut self, node: &mut Node, source: &LogId, until: Option<Instant>) -> bool {
+        let Some(mut job) = self.copies.remove(source) else {
+            return true;
+        };
+        let Some((mut pending, started)) = job.writing.take() else {
+            let whole = job.applied == job.of;
+            self.copies.insert(source.clone(), job);
+            return whole;
+        };
+        let mut events = Vec::new();
+        while !job.finished() {
+            let Some(op) = pending.next() else {
+                break;
+            };
+            match self.apply_local(node, &job.successor, op) {
+                Ok(event) => {
+                    events.push(event);
+                    job.applied += 1;
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "[{}] the copy of model {} into {} stopped at operation {} of {}: {}",
+                        self.replica_id,
+                        source,
+                        job.successor,
+                        job.applied + 1,
+                        job.of,
+                        reason
+                    );
+                    job.failed = Some(format!(
+                        "operation {} of {} was refused: {reason}",
+                        job.applied + 1,
+                        job.of
+                    ));
+                }
+            }
+            if events.len() >= COPY_BROADCAST_EVERY {
+                node.broadcast_events(&job.successor, std::mem::take(&mut events));
+            }
+            if until.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
+        }
+        node.broadcast_events(&job.successor, events);
+        let whole = job.applied == job.of;
+        if whole {
+            eprintln!(
+                "[{}] the copy of model {} into {} is whole: {} operations, {} ms after the \
+                 migration began",
+                self.replica_id,
+                source,
+                job.successor,
+                job.of,
+                started.elapsed().as_millis()
+            );
+        }
+        if !job.finished() {
+            job.writing = Some((pending, started));
+        }
+        self.copies.insert(source.clone(), job);
+        whole
+    }
+
+    /// One step of every copy still being applied, [`COPY_STEP`] at most.
+    fn advance_copies(&mut self, node: &mut Node) {
+        let open: Vec<LogId> = self
+            .copies
+            .iter()
+            .filter(|(_, job)| !job.finished())
+            .map(|(source, _)| source.clone())
+            .collect();
+        let until = Instant::now() + COPY_STEP;
+        for source in open {
+            self.advance_copy(node, &source, Some(until));
+            if Instant::now() >= until {
+                break;
+            }
         }
     }
-    // Shortening keeps the allocation, and the wipe covers its whole capacity.
-    buffer.truncate(len);
-    Ok(buffer)
+
+    /// Migrate a hosted model by copy, answered once the cut is written: 201
+    /// when the copy is whole by the deadline, 202 otherwise.
+    fn migrate(&mut self, node: &mut Node, log_id: &LogId, metamodel_id: Value) -> Answer {
+        let from = log_id.as_str().to_string();
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        let plan = match self.plan_migration(node, log_id, metamodel_id.clone()) {
+            Ok(plan) => plan,
+            Err((status, message)) => return error(status, message),
+        };
+        if Instant::now() + plan.planned > deadline {
+            eprintln!(
+                "[{}] not taking the migration of model {}: planning it took {} ms, more than is \
+                 left of its deadline",
+                self.replica_id,
+                log_id,
+                plan.planned.as_millis()
+            );
+            return error(504, "timeout");
+        }
+        let model_id = match self.begin_migration(node, log_id, plan) {
+            Ok(model_id) => model_id,
+            Err((status, message)) => return error(status, message),
+        };
+        let whole = self.advance_copy(node, log_id, Some(deadline));
+        let job = self.copies.get(log_id);
+        if let Some((job, (_, started))) = job.and_then(|job| Some((job, job.writing.as_ref()?))) {
+            eprintln!(
+                "[{}] answering the migration of model {} at its deadline: {} of {} operations \
+                 copied, {} ms after it began",
+                self.replica_id,
+                log_id,
+                job.applied,
+                job.of,
+                started.elapsed().as_millis()
+            );
+        }
+        let stopped = job.and_then(|job| job.failed.clone());
+        let mut body = json!({
+            "model_id": model_id.as_str(),
+            "metamodel_id": metamodel_id,
+            "migrated_from": from,
+            "copy": match (whole, &stopped) {
+                (true, _) => "whole",
+                (false, None) => "in progress",
+                (false, Some(_)) => "stopped",
+            },
+        });
+        if let Some(failed) = stopped {
+            body["failed"] = json!(failed);
+        }
+        json_answer(if whole { 201 } else { 202 }, &body)
+    }
+
+    /// A hosted model's migration status, with its copy's progress on the
+    /// node that planned it.
+    fn migration_status(&self, node: &Node, log_id: &LogId) -> Result<Value, Refused> {
+        let hosted = replica(node, log_id).ok_or_else(|| not_hosted(log_id))?;
+        let mut answer = migration_status(hosted.model());
+        if let (Some(job), Some(fields)) = (self.copies.get(log_id), answer.as_object_mut()) {
+            fields.insert("copy".to_string(), job.progress());
+        }
+        Ok(answer)
+    }
+
+    /// `GET /api/models`: every hosted model with what it was registered
+    /// under, and the ids seen but not hosted.
+    fn models(&self, node: &Node) -> Value {
+        let models: Vec<Value> = node
+            .hosted_logs()
+            .filter(|log_id| self.governance.as_ref() != Some(*log_id))
+            .map(|log_id| {
+                json!({
+                    "model_id": log_id.as_str(),
+                    "metamodel_id": self
+                        .bindings
+                        .get(log_id)
+                        .map(|binding| binding.metamodel_id.clone())
+                        .unwrap_or(Value::Null),
+                })
+            })
+            .collect();
+        let seen: Vec<&str> = node.seen_not_hosted().map(LogId::as_str).collect();
+        json!({ "models": models, "seen": seen })
+    }
+
+    /// One hosted log's counters.
+    fn log_metrics(&self, node: &Node, log_id: &LogId) -> Option<Value> {
+        let stability = replica(node, log_id)?.model().tcsb().stability();
+        let stable_version: serde_json::Map<String, Value> = stability
+            .stable_version
+            .iter()
+            .map(|(id, seq)| (id.clone(), json!(seq)))
+            .collect();
+        let refusals = node.log_metrics(log_id)?["foreign_log_refusals"].clone();
+        Some(json!({
+            "replica_id": self.replica_id,
+            "log_id": log_id.as_str(),
+            "stable_prefix": stability.stable_prefix,
+            "stable_version": stable_version,
+            "delivered_ops": stability.delivered,
+            "retained_ops": stability.retained,
+            "pending_ops": stability.pending,
+            "known_replicas": stability.known_replicas,
+            "ops_applied": self.local_ops.get(log_id).copied().unwrap_or(0),
+            "foreign_log_refusals": refusals,
+        }))
+    }
+
+    /// The default log's counters beside the node's.
+    fn metrics(&self, node: &Node) -> Value {
+        let mut metrics = self
+            .log_metrics(node, node.log_id())
+            .unwrap_or_else(|| json!({ "replica_id": self.replica_id }));
+        let transport = node.transport();
+        let peers = transport.peers();
+        let routes: serde_json::Map<String, Value> = transport
+            .routes()
+            .into_iter()
+            .map(|(peer, route)| (peer, json!(route)))
+            .collect();
+        if let Some(fields) = metrics.as_object_mut() {
+            fields.insert(
+                "peer_count".to_string(),
+                json!(
+                    peers
+                        .iter()
+                        .filter(|p| p.status == PeerStatus::Connected)
+                        .count()
+                ),
+            );
+            fields.insert("peers_known".to_string(), json!(peers.len()));
+            fields.insert("routes".to_string(), json!(routes));
+            fields.insert("hosted_logs".to_string(), json!(node.hosted_logs().count()));
+            // Governance on (lite or signed): hosted_logs counts G, named here apart from the models.
+            if let Some(gov) = &self.governance {
+                fields.insert("governance_log".to_string(), json!(gov.as_str()));
+            }
+            fields.insert(
+                "frames_not_hosted".to_string(),
+                json!(node.frames_not_hosted()),
+            );
+        }
+        metrics
+    }
+
+    /// `GET /api/operations`: the default log's operations, display only.
+    fn operations(node: &Node) -> Value {
+        let operations: Vec<Value> = replica(node, node.log_id())
+            .map(|hosted| {
+                hosted
+                    .operations()
+                    .iter()
+                    .filter_map(|op| serde_json::to_value(op).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        json!({ "operations": operations, "count": operations.len() })
+    }
+
+    fn enable_discovery(&mut self, config: DiscoveryConfig) {
+        eprintln!(
+            "[{}] discovery on: {} session `{}` as {} every {:?}",
+            self.replica_id,
+            config.bootnode_url,
+            config.session,
+            config.advertise_addr,
+            config.interval
+        );
+        self.discovery = Some(Discovery::spawn(config));
+    }
+
+    /// Fold the newest bootnode roster into the transport and dial it.
+    fn reconcile_discovered_peers(&mut self, node: &mut Node) {
+        let Some(discovery) = &self.discovery else {
+            return;
+        };
+        let Some(roster) = discovery.latest_roster() else {
+            return;
+        };
+        if let Some(seen) = self.self_only_rosters {
+            let alone = roster.peers.iter().all(|peer| peer.id == self.replica_id);
+            self.self_only_rosters = (alone && seen + 1 < 3).then_some(seen + 1);
+            if alone && seen + 1 == 3 {
+                node.join("its first three rosters name no other peer");
+                self.awaiting_join = None;
+            }
+        }
+        let session = discovery.session().to_string();
+        if let Some(relay) = &roster.relay {
+            node.transport_mut().set_relay(&session, relay);
+        }
+        for peer in roster.peers {
+            node.transport_mut().add_peer(peer.id, peer.addr);
+        }
+        node.connect();
+    }
+
+    /// `POST /api/leave`: stop re-registering with the bootnode.
+    fn leave(&mut self) -> OpResult {
+        match self.discovery.take() {
+            Some(discovery) => {
+                discovery.leave();
+                OpResult {
+                    success: true,
+                    message: "deregistered from the bootnode session".to_string(),
+                }
+            }
+            None => OpResult {
+                success: false,
+                message: "discovery is not enabled; nothing to leave".to_string(),
+            },
+        }
+    }
+
+    fn enable_dashboard(&mut self, config: DashboardConfig) {
+        self.dashboard = Some(Dashboard {
+            sink: DashboardSink::spawn(config),
+            local: VecDeque::new(),
+            last_report: None,
+            last_state_render: None,
+        });
+    }
+
+    /// Hand every delivery since the last pass to the dashboard's sender.
+    fn collect_deliveries(&mut self) {
+        let Some(dashboard) = &mut self.dashboard else {
+            return;
+        };
+        let deliveries = moirai_protocol::state::trace::drain();
+        if deliveries.is_empty() {
+            return;
+        }
+        let ts_ms = now_ms();
+        for delivery in deliveries {
+            let origin = delivery.id.origin_id().to_string();
+            let seq = delivery.id.seq();
+            let local = origin == self.replica_id;
+            let op = if local {
+                dashboard.local.pop_front()
+            } else {
+                None
+            };
+            dashboard.sink.offer_event(EventRecord {
+                local,
+                superseded: delivery
+                    .superseded
+                    .into_iter()
+                    .map(|s| Superseded {
+                        id: format!("{}:{}", s.id.origin_id(), s.id.seq()),
+                        concurrent: s.concurrent,
+                    })
+                    .collect(),
+                id: format!("{origin}:{seq}"),
+                origin,
+                seq,
+                lamport: delivery.lamport,
+                ts_ms,
+                applied: delivery.applied,
+                redundant_on_arrival: delivery.redundant_on_arrival,
+                reset: delivery.reset,
+                op,
+            });
+        }
+    }
+
+    /// A fresh view of the default log for the dashboard, when one is due.
+    fn report_to_dashboard(&mut self, node: &Node) {
+        let Some(dashboard) = &self.dashboard else {
+            return;
+        };
+        let now = Instant::now();
+        if dashboard
+            .last_report
+            .is_some_and(|last| now.duration_since(last) < dashboard.sink.interval())
+        {
+            return;
+        }
+        let render_due = dashboard
+            .last_state_render
+            .is_none_or(|last| now.duration_since(last) >= dashboard.sink.state_interval());
+        let state = render_due
+            .then(|| replica(node, node.log_id()).map(|hosted| hosted.read_state()))
+            .flatten();
+        let snapshot = SnapshotRecord {
+            uptime_ms: now.duration_since(self.started_at).as_millis() as u64,
+            metrics: self.metrics(node),
+            state,
+            peers: node
+                .transport()
+                .peers()
+                .into_iter()
+                .map(|p| (p.id, format!("{:?}", p.status)))
+                .collect(),
+        };
+        if let Some(dashboard) = &mut self.dashboard {
+            dashboard.last_report = Some(now);
+            if render_due {
+                dashboard.last_state_render = Some(now);
+            }
+            dashboard.sink.offer_snapshot(snapshot);
+        }
+    }
+
+    /// `POST /api/models`.
+    fn register_route(&mut self, node: &mut Node, body: &str) -> Answer {
+        let body: Value = match serde_json::from_str(body) {
+            Ok(body) => body,
+            Err(e) => return error(400, format!("Invalid JSON: {e}")),
+        };
+        let model_id = match body.get("model_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => match LogId::parse(id) {
+                Ok(id) => Some(id),
+                Err(e) => return error(400, format!("`model_id`: {e}")),
+            },
+            Some(_) => return error(400, "`model_id` must be a string"),
+        };
+        let metamodel_id = match (body.get("metamodel_id").cloned(), &model_id) {
+            (Some(metamodel_id), _) => metamodel_id,
+            (None, Some(_)) => Value::Null,
+            (None, None) => return error(400, "`metamodel_id` is required"),
+        };
+        match self.register(node, model_id, metamodel_id.clone()) {
+            Ok((model_id, created)) => json_answer(
+                if created { 201 } else { 200 },
+                &json!({
+                    "model_id": model_id.as_str(),
+                    "metamodel_id": metamodel_id,
+                    "created": created,
+                }),
+            ),
+            Err((status, message)) => error(status, message),
+        }
+    }
+
+    /// `POST /api/metamodels`: the body is one descriptor's text.
+    fn add_metamodel_route(&mut self, body: &str) -> Answer {
+        match self.add_metamodel(body.to_string()) {
+            Ok(served) => json_answer(
+                if served.added { 201 } else { 200 },
+                &json!({
+                    "added": served.added,
+                    "metamodel": served.listing,
+                    "metamodels": self.listing_entries(),
+                }),
+            ),
+            Err(refused) => error(422, refused),
+        }
+    }
+
+    fn op_route(&mut self, node: &mut Node, log_id: Option<LogId>, body: &str) -> Answer {
+        match parse_lifted::<AdmittedOp>(body) {
+            Ok(AdmittedOp(op)) => op_answer(&self.submit_op(node, log_id, op)),
+            Err(e) => error(400, format!("Invalid op JSON: {e}")),
+        }
+    }
+
+    fn ops_route(&mut self, node: &mut Node, log_id: Option<LogId>, body: &str) -> Answer {
+        match parse_lifted::<BatchBody>(body) {
+            Ok(BatchBody { ops, base }) => {
+                let ops = ops.into_iter().map(|AdmittedOp(op)| op).collect();
+                batch_answer(&self.submit_batch(node, log_id, ops, base.as_deref()))
+            }
+            Err(e) => error(400, format!("Invalid batch JSON: {e}")),
+        }
+    }
+
+    /// `POST /api/model/{id}/migrate`: copy, or rebase in place.
+    fn migrate_route(&mut self, node: &mut Node, log_id: LogId, body: &str) -> Answer {
+        if let Some(why) = Self::join_refusal(node) {
+            return error(503, why);
+        }
+        let body: Value = match serde_json::from_str(body) {
+            Ok(body) => body,
+            Err(e) => return error(400, format!("Invalid JSON: {e}")),
+        };
+        let Some(metamodel_id) = body.get("metamodel_id").cloned() else {
+            return error(400, "`metamodel_id` is required");
+        };
+        match body.get("strategy") {
+            None | Some(Value::Null) => self.migrate(node, &log_id, metamodel_id),
+            Some(Value::String(strategy)) if strategy == "copy" => {
+                self.migrate(node, &log_id, metamodel_id)
+            }
+            Some(Value::String(strategy)) if strategy == "rebase" => {
+                let drops = match body.get("drops") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(names)) => match names
+                        .iter()
+                        .map(|name| name.as_str().map(str::to_string))
+                        .collect::<Option<Vec<String>>>()
+                    {
+                        Some(names) => names,
+                        None => return error(400, "`drops` is an array of names"),
+                    },
+                    Some(_) => return error(400, "`drops` is an array of names"),
+                };
+                match self.rebase(node, &log_id, &metamodel_id, &drops) {
+                    Ok(()) => json_answer(
+                        200,
+                        &json!({
+                            "model_id": log_id.as_str(),
+                            "strategy": "rebase",
+                            "metamodel_id": metamodel_id,
+                        }),
+                    ),
+                    Err((status, message)) => error(status, message),
+                }
+            }
+            Some(_) => error(400, "`strategy` is `copy` or `rebase`"),
+        }
+    }
+
+    /// `/api/model/{id}/...`; `None` for a leaf no route has.
+    fn model_route(
+        &mut self,
+        node: &mut Node,
+        method: &str,
+        id: &str,
+        leaf: &[&str],
+        body: &str,
+    ) -> Option<Answer> {
+        let known = matches!(
+            (method, leaf),
+            (
+                "GET",
+                ["state"] | ["state", "identified"] | ["metamodel"] | ["metrics"] | ["migration"]
+            ) | ("POST", ["op"] | ["ops"] | ["migrate"])
+        );
+        if !known {
+            return None;
+        }
+        let log_id = match LogId::parse(id) {
+            Ok(log_id) => log_id,
+            Err(e) => return Some(error(400, e)),
+        };
+        // G is no model: its routes answer as for an unknown one.
+        if self.governance.as_ref() == Some(&log_id) {
+            return Some(not_found());
+        }
+        Some(match (method, leaf) {
+            ("GET", ["state"]) => match replica(node, &log_id) {
+                Some(hosted) => state_answer(hosted.read_state(), node.version_of(&log_id)),
+                None => not_found(),
+            },
+            ("GET", ["state", "identified"]) => match replica(node, &log_id) {
+                Some(hosted) => state_answer(hosted.read_identified(), node.version_of(&log_id)),
+                None => not_found(),
+            },
+            ("GET", ["metrics"]) => match self.log_metrics(node, &log_id) {
+                Some(metrics) => json_answer(200, &metrics),
+                None => not_found(),
+            },
+            ("GET", ["metamodel"]) if !node.hosts(&log_id) => not_found(),
+            ("GET", ["metamodel"]) => match self.bindings.get(&log_id) {
+                None => self.descriptor_for(None),
+                Some(binding) if binding.state == BindingState::Foreign => not_found(),
+                Some(Binding { key: Some(key), .. }) => self.descriptor_for(Some(key.as_str())),
+                Some(_) => not_found(),
+            },
+            ("GET", ["migration"]) => match self.migration_status(node, &log_id) {
+                Ok(status) => json_answer(200, &status),
+                Err((status, message)) => error(status, message),
+            },
+            ("POST", ["op"]) if !node.hosts(&log_id) => not_found(),
+            ("POST", ["op"]) => self.op_route(node, Some(log_id), body),
+            ("POST", ["ops"]) => self.ops_route(node, Some(log_id), body),
+            _ => self.migrate_route(node, log_id, body),
+        })
+    }
+}
+
+impl Routes<GovernedFactory<Factory>, AnyTransport> for Plane {
+    fn reply(&mut self, node: &mut Node, method: &str, path: &str, body: &str) -> Option<Answer> {
+        let segments: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+        // Off, the governance paths fall through to the 404 they always had.
+        let gov = self.governance.clone();
+        Some(match (method, segments.as_slice()) {
+            ("GET", ["api", "governance"]) if gov.is_some() => {
+                Self::governance_view(node, gov.as_ref()?)
+            }
+            ("POST", ["api", "governance", verb @ ("admit" | "revoke")]) if gov.is_some() => {
+                let answer = Self::governance_op(node, gov.as_ref()?, verb, body);
+                // This node's own op is no peer's history.
+                if self.awaiting_join.is_some() {
+                    self.awaiting_join = Some(self.gov_ops(node));
+                }
+                answer
+            }
+            ("GET", ["api", "metamodel"]) => self.descriptor_for(None),
+            ("GET", ["api", "metrics"]) => json_answer(200, &self.metrics(node)),
+            ("GET", ["api", "operations"]) => json_answer(200, &Self::operations(node)),
+            ("GET", ["api", "models"]) => json_answer(200, &self.models(node)),
+            ("POST", ["api", "models"]) => self.register_route(node, body),
+            ("GET", ["api", "metamodels"]) => {
+                json_answer(200, &json!({ "metamodels": self.listing_entries() }))
+            }
+            ("POST", ["api", "metamodels"]) => self.add_metamodel_route(body),
+            ("POST", ["api", "op"]) => self.op_route(node, None, body),
+            ("POST", ["api", "ops"]) => self.ops_route(node, None, body),
+            ("POST", ["api", "leave"]) => op_answer(&self.leave()),
+            (_, ["api", "model", id, leaf @ ..]) => {
+                return self.model_route(node, method, id, leaf, body);
+            }
+            _ => return None,
+        })
+    }
 }
 
 /// How long a node told `PEERS_FILE` waits for the file to appear.
@@ -794,23 +2280,46 @@ fn read_peers(replica_id: &str, peers_file: Option<&Path>) -> Peers {
     Peers { addresses, members }
 }
 
-/// The log's bootstrap members, this node first. A governed log's only
-/// bootstrap member is this replica: every remote writer signs (note 28
-/// section 4.1). The peers stay addresses of the transport, on TCP and on
-/// Zenoh alike, and never become members of a governed log.
-fn bootstrap_members(mut members: Vec<String>, governed: bool) -> Vec<String> {
-    if governed {
-        members.truncate(1);
-    }
-    members
-}
-
 /// What the transport set-up hands the rest of `main`.
 struct Started {
-    node: Node<ModelLog>,
+    node: Node,
     listen_port: u16,
     http_listener: Option<TcpListener>,
     http_port: Option<u16>,
+}
+
+/// The node over `transport`, hosting `log_id` with `members`, each of which
+/// must be a valid replica id, and G with `gov_ops` merged when `genesis` is given.
+fn open_node(
+    replica_id: String,
+    members: &[String],
+    transport: AnyTransport,
+    log_id: LogId,
+    genesis: Option<&GenesisCertificate>,
+    gov_ops: &[SignedGovOp],
+) -> Node {
+    for member in members {
+        if let Err(error) = moirai_protocol::replica::validate_replica_id(member) {
+            panic!("{error}");
+        }
+    }
+    // governance() refused a signed genesis without a key, so only lite and off reach governed().
+    let logs = match (genesis, node_key()) {
+        (Some(genesis), Some(key)) if genesis.signed().is_signed() => {
+            moirai_netstack_governed::signed(factory(), genesis.clone(), key)
+        }
+        (genesis, _) => governed(factory(), genesis.cloned()),
+    };
+    if let Some(plane) = logs.plane() {
+        // Before Node::new opens the model log, so its member table is the fold's.
+        plane.merge(gov_ops.iter().cloned());
+    }
+    let mut node = Node::new(logs, replica_id, &member_refs(members), transport, log_id);
+    if let Some(genesis) = genesis {
+        node.host_log(moirai_netstack_governed::log_id(&genesis.session_id()))
+            .expect("G is the only log hosted beside the default one");
+    }
+    node
 }
 
 /// The transport under `MOIRAI_TRANSPORT=zenoh`, or the end of the process
@@ -818,8 +2327,8 @@ struct Started {
 fn zenoh_or_exit(
     replica_id: &str,
     listen_port: u16,
-    opened: Result<AnyTransport<ModelOp>, TransportError>,
-) -> AnyTransport<ModelOp> {
+    opened: Result<AnyTransport, TransportError>,
+) -> AnyTransport {
     opened.unwrap_or_else(|err| {
         eprintln!(
             "[{replica_id}] cannot open the Zenoh session listening on port {listen_port}: {err}"
@@ -828,18 +2337,7 @@ fn zenoh_or_exit(
     })
 }
 
-/// What the Zenoh set-up hands `main`: the open session, the members the
-/// peers name (this node first), and the ports as for [`Started`].
-struct ZenohStarted {
-    transport: AnyTransport<ModelOp>,
-    members: Vec<String>,
-    listen_port: u16,
-    http_listener: Option<TcpListener>,
-    http_port: Option<u16>,
-}
-
-/// The Zenoh session, which binds the replication port itself, and the
-/// members its peers name; `main` builds the node on it.
+/// The node under Zenoh, whose session binds the replication port itself.
 ///
 /// - Peers known at start (`PEERS`, any `LISTEN_PORT`): one session binds
 ///   `LISTEN_PORT` and dials every peer in the same open, and `PORTS_FILE`
@@ -855,6 +2353,7 @@ struct ZenohStarted {
 /// - `ZENOH_MODE=client` listens on no port, so with `LISTEN_PORT=0` and
 ///   `PEERS_FILE` the port is reserved with a listener, reported, and
 ///   released, as before.
+#[allow(clippy::too_many_arguments)] // main's start-up settings, each read once
 fn start_zenoh(
     replica_id: &str,
     listen_port: u16,
@@ -862,7 +2361,10 @@ fn start_zenoh(
     http_port: Option<u16>,
     ports_file: Option<&Path>,
     peers_file: Option<&Path>,
-) -> ZenohStarted {
+    log_id: LogId,
+    genesis: Option<&GenesisCertificate>,
+    gov_ops: &[SignedGovOp],
+) -> Started {
     let id = replica_id.to_string();
     let client = TransportConfig::from_env().is_ok_and(|config| config.is_client());
     let (transport, members, listen_port, http_listener, http_port) = match peers_file {
@@ -949,40 +2451,190 @@ fn start_zenoh(
             (transport, members, listen_port, http_listener, http_port)
         }
     };
-    ZenohStarted {
-        transport,
-        members,
+    let node = open_node(id, &members, transport, log_id, genesis, gov_ops);
+    Started {
+        node,
         listen_port,
         http_listener,
         http_port,
     }
 }
 
-static HISTORY_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(unix)]
-fn history_stop_handler() -> std::io::Result<()> {
-    use std::sync::atomic::Ordering;
-    extern "C" fn stop(_: std::ffi::c_int) {
-        HISTORY_STOP.store(true, Ordering::Relaxed);
-    }
-    unsafe extern "C" {
-        fn signal(signum: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
-    }
-    // SAFETY: SIGTERM (15 on Unix) installs a process-lifetime C handler.
-    // The handler performs only a lock-free atomic store; all file I/O is
-    // done by the event loop after it observes the flag. No key is touched.
-    if unsafe { signal(15, stop) } == usize::MAX {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+/// End the process at start, naming the configuration error.
+fn refuse(replica_id: &str, why: impl std::fmt::Display) -> ! {
+    eprintln!("[{replica_id}] {why}");
+    std::process::exit(1);
 }
 
-#[cfg(not(unix))]
-fn history_stop_handler() -> std::io::Result<()> {
-    Err(std::io::Error::other(
-        "history SIGTERM capture requires Unix",
-    ))
+/// The key `MOIRAI_GOV_SEED` derives, empty counting as unset.
+fn node_key() -> Option<ReplicaKeypair> {
+    env::var(SEED_ENV)
+        .ok()
+        .filter(|seed| !seed.is_empty())
+        .map(|seed| ReplicaKeypair::from_phrase(&seed))
+}
+
+/// gov_bootstrap's printed document (`genesis` and `ops`; its other fields are
+/// the rig's), or one genesis op alone: the genesis and ops, or why not. A
+/// refusal names the failing operation by position (`genesis` or `ops[i]`)
+/// and, past decoding, by its hash, and the step that refused it (decode,
+/// signature, fold); only the genesis's is called foreign (GV.09).
+fn minted(path: &Path, mode: &str) -> Result<(GenesisCertificate, Vec<SignedGovOp>), String> {
+    let foreign = |why: String| format!("is not a {mode} genesis: {why}");
+    let text = std::fs::read_to_string(path).map_err(|e| foreign(e.to_string()))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| foreign(format!("genesis fails at decode: {e}")))?;
+    let (genesis, ops) = match value {
+        Value::Object(mut doc) if doc.contains_key("genesis") => match doc.remove("ops") {
+            Some(Value::Array(ops)) => (doc.remove("genesis").unwrap_or_default(), ops),
+            _ => return Err(foreign("ops fails at decode: not a list".to_owned())),
+        },
+        op => (op, Vec::new()),
+    };
+    let op = decode_op(genesis)
+        .map_err(|(step, why)| foreign(format!("genesis fails at {step}: {why}")))?;
+    let hash = *op.hash();
+    if op.is_signed() != (mode == "signed") {
+        let other = if mode == "signed" { "lite" } else { "signed" };
+        return Err(foreign(format!(
+            "genesis {hash} fails at fold: it is a {other} genesis (gov_bootstrap --mode {mode} \
+             mints a {mode} one)"
+        )));
+    }
+    let genesis = GenesisCertificate::from_signed(op)
+        .map_err(|e| foreign(format!("genesis {hash} fails at fold: {e}")))?;
+    let in_ops = |why: String| format!("is refused under MOIRAI_GOVERNANCE={mode}: {why}");
+    let ops = ops
+        .into_iter()
+        .enumerate()
+        .map(|(at, op)| {
+            decode_op(op).map_err(|(step, why)| in_ops(format!("ops[{at}] fails at {step}: {why}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let merged = SharedPlane::from_genesis(genesis.clone()).merge(ops.clone());
+    if merged.refused().is_empty() && merged.is_complete() {
+        return Ok((genesis, ops));
+    }
+    let why = format!(
+        "its ops do not all apply to its genesis ({} refused, {} missing)",
+        merged.refused().len(),
+        merged.missing().len()
+    );
+    // The first op refused, or parked on a predecessor nobody holds.
+    let failing = ops.iter().enumerate().find(|(_, op)| {
+        merged.refused().contains(op.hash())
+            || op
+                .predecessors()
+                .iter()
+                .any(|p| merged.missing().contains(p))
+    });
+    Err(in_ops(match failing {
+        Some((at, op)) => format!("ops[{at}] {} fails at fold: {why}", op.hash()),
+        None => why,
+    }))
+}
+
+/// One governance op of a genesis file, or the step that refused it and why.
+fn decode_op(mut op: Value) -> Result<SignedGovOp, (&'static str, String)> {
+    let decode = |e: &dyn std::fmt::Display| ("decode", e.to_string());
+    // The shape first, unsigned; then the signature, whose failure is typed.
+    let signature = op
+        .as_object_mut()
+        .and_then(|fields| fields.remove("signature"))
+        .filter(|signature| !signature.is_null());
+    let shape: SignedGovOp = serde_json::from_value(op).map_err(|e| decode(&e))?;
+    let Some(signature) = signature else {
+        return Ok(shape);
+    };
+    let signature: Signature = serde_json::from_value(signature).map_err(|e| decode(&e))?;
+    SignedGovOp::from_parts(
+        shape.op().clone(),
+        shape.predecessors().to_vec(),
+        shape.author().clone(),
+        signature,
+    )
+    .map_err(|e| match e {
+        GovernanceError::InvalidSignature { .. } => ("signature", e.to_string()),
+        e => decode(&e),
+    })
+}
+
+/// `MOIRAI_GOVERNANCE` and its genesis, read before anything binds: the
+/// genesis and the ops minted with it when lite or signed (the genesis of the
+/// same mode), `None` when off, and the end of the process on any configuration
+/// error (plan D3 section 4).
+fn governance(replica_id: &str) -> Option<(GenesisCertificate, Vec<SignedGovOp>)> {
+    let genesis = env::var_os("MOIRAI_GOVERNANCE_GENESIS").filter(|path| !path.is_empty());
+    let mode = env::var_os("MOIRAI_GOVERNANCE").map(|mode| mode.to_string_lossy().into_owned());
+    match mode.as_deref() {
+        None | Some("" | "off") => {
+            if let Some(path) = genesis {
+                refuse(
+                    replica_id,
+                    format!(
+                        "MOIRAI_GOVERNANCE_GENESIS is set ({}) while MOIRAI_GOVERNANCE is off; \
+                         set MOIRAI_GOVERNANCE=lite or signed to govern, or unset the genesis",
+                        Path::new(&path).display()
+                    ),
+                );
+            }
+            None
+        }
+        Some(mode @ ("lite" | "signed")) => {
+            let signed = mode == "signed";
+            let Some(path) = genesis.map(PathBuf::from) else {
+                refuse(
+                    replica_id,
+                    format!(
+                        "MOIRAI_GOVERNANCE={mode} needs MOIRAI_GOVERNANCE_GENESIS, the path of a \
+                         genesis minted by gov_bootstrap"
+                    ),
+                );
+            };
+            let (genesis, ops) = minted(&path, mode).unwrap_or_else(|why| {
+                refuse(
+                    replica_id,
+                    format!("MOIRAI_GOVERNANCE_GENESIS `{}` {why}", path.display()),
+                )
+            });
+            let session = genesis.session_id().to_string();
+            if let Ok(claimed) = env::var("SESSION_ID")
+                && claimed != session
+            {
+                refuse(
+                    replica_id,
+                    format!(
+                        "SESSION_ID `{claimed}` is not the session the genesis derives, \
+                         {session}; leave SESSION_ID unset under governance"
+                    ),
+                );
+            }
+            // A signed node never runs without its key (GV.08, fail closed); a lite one ignores it.
+            if signed {
+                match node_key().map(|key| key.public().display_id()) {
+                    Some(id) if id == replica_id => {}
+                    Some(id) => refuse(
+                        replica_id,
+                        format!(
+                            "REPLICA_ID `{replica_id}` is not the id of the key MOIRAI_GOV_SEED \
+                         derives, {id}: under signed a replica answers to its key's id"
+                        ),
+                    ),
+                    None => refuse(
+                        replica_id,
+                        "MOIRAI_GOVERNANCE=signed needs MOIRAI_GOV_SEED, the seed of this replica's \
+                     key, and REPLICA_ID its display id",
+                    ),
+                }
+            }
+            eprintln!("[{replica_id}] governance {mode}, session {session}");
+            Some((genesis, ops))
+        }
+        Some(other) => refuse(
+            replica_id,
+            format!("MOIRAI_GOVERNANCE `{other}` is not one of off, lite, signed"),
+        ),
+    }
 }
 
 fn main() {
@@ -991,19 +2643,8 @@ fn main() {
         eprintln!("Invalid REPLICA_ID: {error}");
         std::process::exit(1);
     }
-    let governance = governance_from_env().unwrap_or_else(|why| {
-        eprintln!("[{replica_id}] {why}");
-        std::process::exit(1);
-    });
-    // Under a plane the id is the key's principal, and `REPLICA_ID` a name.
-    let replica_id = match &governance {
-        Some(governance) => {
-            let principal = governance.identity.public().display_id();
-            eprintln!("[{replica_id}] governed: this replica is principal {principal}");
-            principal
-        }
-        None => replica_id,
-    };
+    let (genesis, gov_ops) = governance(&replica_id).unzip();
+    let gov_ops = gov_ops.unwrap_or_default();
     let listen_port: u16 = env::var("LISTEN_PORT")
         .unwrap_or_else(|_| "9001".to_string())
         .parse()
@@ -1017,7 +2658,6 @@ fn main() {
     // unset, a fresh id is minted and printed, which is right only for the
     // replica that creates the session — peers hosting a different log refuse
     // each other's events.
-    let minted_default = env::var("LOG_ID").is_err();
     let log_id = match env::var("LOG_ID") {
         Ok(raw) => LogId::parse(&raw).unwrap_or_else(|err| {
             eprintln!("[{replica_id}] invalid LOG_ID `{raw}`: {err}");
@@ -1029,6 +2669,17 @@ fn main() {
             id
         }
     };
+    if let Some(genesis) = &genesis
+        && log_id == moirai_netstack_governed::log_id(&genesis.session_id())
+    {
+        refuse(
+            &replica_id,
+            format!(
+                "LOG_ID `{log_id}` is the governance log the genesis derives; give the model \
+                 log another id"
+            ),
+        );
+    }
 
     // Which transport the node runs on decides how its replication port is
     // bound; a variable the transport refuses ends the process here, naming
@@ -1040,6 +2691,7 @@ fn main() {
         })
         .kind();
 
+    let mut awaiting_join = false;
     let Started {
         mut node,
         listen_port,
@@ -1060,14 +2712,25 @@ fn main() {
                 bind_http_early(&replica_id, http_bind, http_port, ports_file.as_deref());
             report_ports(ports_file.as_deref(), &replica_id, listen_port, http_port);
             let Peers { addresses, members } = read_peers(&replica_id, peers_file.as_deref());
-            let members = bootstrap_members(members, governance.is_some());
-            let node = Node::<ModelLog>::with_listener_and_log_id(
+            let transport =
+                AnyTransport::from_env_with_listener(replica_id.clone(), listener, addresses)
+                    .expect("Failed to create the transport");
+            let mut node = open_node(
                 replica_id.clone(),
-                &member_refs(&members),
-                listener,
-                addresses,
+                &members,
+                transport,
                 log_id,
+                genesis.as_ref(),
+                &gov_ops,
             );
+            // Discovery names no member, so a node with no PEERS writes only once joined (NW.39).
+            if peers_file.is_none()
+                && members.len() == 1
+                && env::var("BOOTNODE_URL").is_ok_and(|url| !url.is_empty())
+            {
+                node.await_join();
+                awaiting_join = true;
+            }
             Started {
                 node,
                 listen_port,
@@ -1075,64 +2738,18 @@ fn main() {
                 http_port,
             }
         }
-        TransportKind::Zenoh => {
-            let ZenohStarted {
-                transport,
-                members,
-                listen_port,
-                http_listener,
-                http_port,
-            } = start_zenoh(
-                &replica_id,
-                listen_port,
-                http_bind,
-                http_port,
-                ports_file.as_deref(),
-                peers_file.as_deref(),
-            );
-            let members = bootstrap_members(members, governance.is_some());
-            let node = Node::<ModelLog>::with_transport_and_log_id(
-                replica_id.clone(),
-                &member_refs(&members),
-                transport,
-                log_id,
-            );
-            Started {
-                node,
-                listen_port,
-                http_listener,
-                http_port,
-            }
-        }
+        TransportKind::Zenoh => start_zenoh(
+            &replica_id,
+            listen_port,
+            http_bind,
+            http_port,
+            ports_file.as_deref(),
+            peers_file.as_deref(),
+            log_id,
+            genesis.as_ref(),
+            &gov_ops,
+        ),
     };
-
-    node.enable_state_query();
-    node.enable_state_transfer();
-    // The JSON CRDT's own header hook (DT.14): a governed joiner reads a
-    // transferred log's id, rules digest and table through it (note 28
-    // section 3.6 step 9), and a governed donor names its rules digest by it.
-    node.enable_transfer_header(transfer_header);
-
-    // Before the HTTP port and the first connect, so that no request and no
-    // frame is ever served ungoverned on a governed node.
-    if let Some(governance) = &governance {
-        node.subscribe_to_plane(governance.plane.clone(), Some(governance.identity.clone()));
-        if let Some(admin) = &governance.admin_identity {
-            node.set_governance_admin_key(admin.clone());
-        }
-    }
-    let history_dir = env::var("MOIRAI_HISTORY_DIR")
-        .ok()
-        .filter(|dir| !dir.trim().is_empty());
-    let capture_on = governance.is_some() && history_dir.is_some();
-    if let (true, Some(dir)) = (capture_on, history_dir) {
-        node.enable_history(PathBuf::from(dir), minted_default)
-            .and_then(|()| history_stop_handler())
-            .unwrap_or_else(|err| {
-                eprintln!("[{replica_id}] cannot enable history capture: {err}");
-                std::process::exit(1);
-            });
-    }
 
     // Metamodel discovery, on the same terms as everything below: no readable
     // descriptor, no `/api/metamodel` — the endpoint answers 404 exactly as it
@@ -1198,32 +2815,31 @@ fn main() {
             }
         }
     }
-    node.serve_metamodels(descriptors);
-    node.enable_registration(descriptor_key, install_ops);
-    // A created model's id carries its metamodel's package: `<hex>_simpleuml`.
-    node.enable_model_naming(model_name);
-    // Decision D8: a descriptor this node was never started with is described
-    // by the same function that read the ones on disk, and served from the
-    // moment the event loop takes the command.
-    node.enable_metamodel_upload(describe_descriptor);
-    // The in-band half of the same decision: a model joined under a metamodel
-    // this node holds no descriptor for is hosted anyway, and the descriptor
-    // its first operation carries is served from the moment it lands. Needs
-    // the upload hook above, because that is what re-derives the digest.
-    node.enable_descriptor_adoption(adopt_descriptor);
-    // SI.12: copy-migration to a revised descriptor this node serves.
-    // A cut, or a link in the plan's own-event form, is refused from every
-    // adapter: only `POST /api/model/{id}/migrate` writes them.
-    node.enable_migration(migrate_model, migration_status, adapter_refusal);
-    node.enable_rebase(rebase_model, descriptor_generation, descriptor_in_force);
-    // No `enable_op_guard`: `ModelLog::is_enabled` is the structural check.
-    // See the header.
-
-    match (http_listener, http_port) {
-        (Some(listener), _) => node.start_http_on(listener),
-        (None, Some(port)) => node.start_http_on(bind_http(&replica_id, http_bind, port)),
-        (None, None) => {}
+    let mut plane = Plane::new(&replica_id, descriptors);
+    plane.governance = genesis
+        .as_ref()
+        .map(|genesis| moirai_netstack_governed::log_id(&genesis.session_id()));
+    if awaiting_join {
+        plane.awaiting_join = Some(plane.gov_ops(&node));
     }
+    // Registration, naming, upload, adoption, migration and rebase are the
+    // plane's (see `Plane`). No intake guard: `ModelLog::is_enabled` is the
+    // structural check. See the header.
+
+    let listener = match (http_listener, http_port) {
+        (Some(listener), _) => Some(listener),
+        (None, Some(port)) => Some(bind_http(&replica_id, http_bind, port)),
+        (None, None) => None,
+    };
+    let api = listener.map(|listener| {
+        HttpApi::start_claiming(
+            listener,
+            &replica_id,
+            node.log_id().clone(),
+            REPLY_TIMEOUT,
+            claims,
+        )
+    });
 
     // Discovery is opt-in. Unset `BOOTNODE_URL` and everything below behaves
     // exactly as it did before phase 1, which is what keeps the existing e2e
@@ -1231,9 +2847,12 @@ fn main() {
     if let Ok(bootnode_url) = env::var("BOOTNODE_URL")
         && !bootnode_url.is_empty()
     {
-        node.enable_discovery(DiscoveryConfig {
+        plane.enable_discovery(DiscoveryConfig {
             bootnode_url,
-            session: env::var("SESSION_ID").unwrap_or_else(|_| "default".to_string()),
+            session: match &genesis {
+                Some(genesis) => genesis.session_id().to_string(),
+                None => env::var("SESSION_ID").unwrap_or_else(|_| "default".to_string()),
+            },
             replica_id: replica_id.clone(),
             advertise_addr: advertise_addr(listen_port),
             interval: Duration::from_secs(
@@ -1242,14 +2861,15 @@ fn main() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(5),
             ),
-            membership: node.membership_identity(),
         });
     }
 
     // Monitoring is opt-in for the same reason and on the same terms: no
     // `DASHBOARD_URL`, no thread, no outbound request, no delivery trace.
     if let Some(config) = DashboardConfig::from_env(&replica_id) {
-        node.enable_dashboard(config);
+        plane.enable_dashboard(config);
+        // The trace is thread-local, and delivery happens on this thread.
+        moirai_protocol::state::trace::set_enabled(true);
     }
 
     // Give peers time to start, then connect
@@ -1262,9 +2882,19 @@ fn main() {
         http_port.unwrap_or(0)
     );
 
-    if capture_on {
-        node.run_until(&HISTORY_STOP);
-    } else {
-        node.run();
+    eprintln!("[{replica_id}] Entering main event loop");
+    loop {
+        if let Some(api) = &api {
+            api.serve(&mut node, &mut plane);
+        }
+        plane.advance_copies(&mut node);
+        plane.reconcile_discovered_peers(&mut node);
+        plane.resolve_bindings(&node);
+        node.poll();
+        plane.join_on_peer_history(&mut node);
+        plane.sync_governance(&mut node);
+        plane.collect_deliveries();
+        plane.report_to_dashboard(&node);
+        thread::sleep(Duration::from_millis(10));
     }
 }

@@ -37,9 +37,6 @@ pub mod dashboard;
 pub mod direct_transport;
 pub mod discovery;
 pub mod generic;
-mod governance_api;
-#[cfg(feature = "crypto")]
-pub mod history;
 pub mod http_api;
 mod json_decode;
 pub mod query;
@@ -48,19 +45,9 @@ pub mod state_transfer;
 pub mod tcp_transport;
 pub mod transport;
 pub mod transport_config;
-/// The Detune version payload v1, its attestation and the verifier of both
-/// (DT.16; note 27 sections 4 to 6 and 10). Signed build only: an
-/// attestation is an Ed25519 signature by the node's governance key.
-#[cfg(feature = "crypto")]
-pub mod version;
 pub mod workload;
 #[cfg(feature = "zenoh")]
 pub mod zenoh_transport;
-
-/// The governance crate a governed node is configured with (`model_node`'s
-/// `GOV_GENESIS`, `GOV_OPS` and `MOIRAI_GOV_SEED`), re-exported so that a node
-/// binary names the plane, the keys and the operations through this crate.
-pub use moirai_governance as governance;
 
 pub type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
 pub type HashSet<V> = rustc_hash::FxHashSet<V>;

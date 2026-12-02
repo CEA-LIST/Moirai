@@ -29,8 +29,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-#[cfg(feature = "crypto")]
-use moirai_governance::{MembershipHead, ReplicaKeypair, SharedPlane};
 use serde::Deserialize;
 
 use crate::transport::PeerId;
@@ -58,59 +56,6 @@ pub struct DiscoveryConfig {
     /// Gap between re-registrations. Also the TTL refresh rate, so it must be
     /// comfortably below the bootnode's TTL.
     pub interval: Duration,
-    /// The governance plane and signing key this replica presents a membership
-    /// head from, if it has both (ported from `eab1c73`).
-    ///
-    /// `None` is the pre-governance registration in full: nothing is signed,
-    /// nothing is presented, and the bootnode lists the caller exactly as it
-    /// did before heads existed. A governed node passes
-    /// [`GenericNode::membership_identity`].
-    ///
-    /// The head is rebuilt on every round rather than once at spawn, because
-    /// the cut it names moves with every governance operation the plane
-    /// applies.
-    ///
-    /// Absent from the lite build altogether rather than always `None`: a
-    /// membership head's signature is its content, and the lite kernel holds
-    /// no keys to sign with.
-    ///
-    /// [`GenericNode::membership_identity`]: crate::generic::GenericNode::membership_identity
-    #[cfg(feature = "crypto")]
-    pub membership: Option<MembershipIdentity>,
-}
-
-/// What a replica needs in order to sign a membership head: the plane whose cut
-/// it asserts, and the key it asserts as.
-///
-/// The two together and never one of them, for the reason
-/// [`GenericNode::subscribe_to_plane`] takes both: a head signed by a key that
-/// is not the replica id's is refused by the directory, and a plane with no key
-/// has nothing to sign with.
-///
-/// [`GenericNode::subscribe_to_plane`]: crate::generic::GenericNode::subscribe_to_plane
-#[cfg(feature = "crypto")]
-#[derive(Clone, Debug)]
-pub struct MembershipIdentity {
-    /// The plane whose session and cut the head names. A clone shares the
-    /// plane, so the head follows every apply.
-    pub plane: SharedPlane,
-    /// The key the head is signed with, whose display form must be the
-    /// replica's id or the directory refuses it.
-    pub keypair: ReplicaKeypair,
-}
-
-#[cfg(feature = "crypto")]
-impl MembershipIdentity {
-    /// This replica's membership cut, as of now.
-    fn head(&self) -> MembershipHead {
-        let plane = self.plane.read();
-        MembershipHead::assert(
-            *plane.session_id(),
-            plane.dag().operation_count() as u64,
-            plane.gref().heads().to_vec(),
-            &self.keypair,
-        )
-    }
 }
 
 /// A peer as the directory reports it.
@@ -188,21 +133,12 @@ impl Discovery {
                     return;
                 }
 
-                #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
-                let mut body = serde_json::json!({
-                    "id": config.replica_id,
-                    "addr": config.advertise_addr,
-                });
-                // Rebuilt each round, because the cut it names moves. A node
-                // with no membership identity, and every lite node, presents no
-                // head at all: the registration the bootnode always accepted.
-                #[cfg(feature = "crypto")]
-                if let Some(head) = config.membership.as_ref().map(MembershipIdentity::head) {
-                    body["head"] = serde_json::json!(head);
-                }
                 match client
                     .post(&register_url)
-                    .json(&body)
+                    .json(&serde_json::json!({
+                        "id": config.replica_id,
+                        "addr": config.advertise_addr,
+                    }))
                     .send()
                     .and_then(|r| r.error_for_status())
                     .and_then(|r| r.json::<Roster>())

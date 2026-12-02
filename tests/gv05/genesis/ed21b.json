@@ -1,0 +1,23 @@
+{
+  "founder": "ed21b",
+  "genesis": {
+    "author": "ed21b",
+    "op": {
+      "Genesis": {
+        "founder": "ed21b",
+        "label": "gv05-ed21b",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [],
+  "ops": [],
+  "revocations": [],
+  "session": "2168a873"
+}

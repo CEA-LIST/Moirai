@@ -1,10 +1,10 @@
 //! The five governance operations, and the signed envelope that carries one.
 
-use moirai_protocol::governance::hash::Hash;
+use crate::seam::hash::Hash;
 
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use crate::error::GovernanceError;
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 use crate::key::{ReplicaKeypair, SIGNATURE_LEN, Signature};
 use crate::{
     encoding::{Canonical, CanonicalWriter, digest},
@@ -120,7 +120,7 @@ pub enum GovOp {
     /// tie-break is pinned to the genesis policy's, changing policy means
     /// redeploying — so the operation does not exist rather than existing and
     /// being refused. Its preimage tag stays reserved either way.
-    #[cfg(feature = "crypto")]
+    #[cfg(feature = "gov-crypto")]
     PolicyChange {
         /// The policy that replaces the one in force.
         policy: Policy,
@@ -138,9 +138,21 @@ impl GovOp {
             Self::Invite { .. } => 2,
             Self::Approve { .. } => 3,
             Self::Revoke { .. } => 4,
-            #[cfg(feature = "crypto")]
+            #[cfg(feature = "gov-crypto")]
             Self::PolicyChange { .. } => 5,
             Self::Succeed { .. } => 6,
+        }
+    }
+
+    /// Whether an author holding `role` at this operation's own cut may cast
+    /// it: an invitation needs a writer, every other decision an admin. The
+    /// fold's rule, and the one a refusal at receive reads. A genesis answers
+    /// false: it is never judged by this rule, since the fold gives the root
+    /// no vote and the merge refuses every genesis but the root.
+    pub const fn may_be_cast_by(&self, role: Option<Role>) -> bool {
+        match self {
+            Self::Invite { .. } => matches!(role, Some(Role::Admin | Role::Member)),
+            _ => matches!(role, Some(Role::Admin)),
         }
     }
 
@@ -167,7 +179,7 @@ impl GovOp {
             Self::Invite { invitee, .. } => Some(invitee),
             Self::Approve { principal, .. } | Self::Revoke { principal } => Some(principal),
             Self::Succeed { retiring, .. } => Some(retiring),
-            #[cfg(feature = "crypto")]
+            #[cfg(feature = "gov-crypto")]
             Self::PolicyChange { .. } => None,
         }
     }
@@ -214,7 +226,7 @@ impl Canonical for GovOp {
                 credential.write_canonical(out);
                 retiring.write_canonical(out);
             }
-            #[cfg(feature = "crypto")]
+            #[cfg(feature = "gov-crypto")]
             Self::PolicyChange { policy } => policy.write_canonical(out),
         }
     }
@@ -253,8 +265,11 @@ pub struct SignedGovOp {
     op: GovOp,
     predecessors: Vec<Hash>,
     author: Principal,
-    #[cfg(feature = "crypto")]
+    #[cfg(feature = "gov-crypto")]
     signature: Signature,
+    /// The runtime-signed build: `Some` in a signed session, `None` in a lite one.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    signature: Option<Signature>,
     hash: Hash,
 }
 
@@ -265,7 +280,7 @@ impl SignedGovOp {
     /// than being the caller's problem, because the signature is over these
     /// bytes and a head *set* has no order. Two replicas that hold the same
     /// heads must produce the same operation.
-    #[cfg(feature = "crypto")]
+    #[cfg(feature = "gov-crypto")]
     pub fn sign(op: GovOp, predecessors: Vec<Hash>, keypair: &ReplicaKeypair) -> Self {
         let predecessors = canonical_predecessors(predecessors);
         let author = keypair.public();
@@ -287,7 +302,7 @@ impl SignedGovOp {
     /// The error names the *recomputed* hash rather than any hash the sender
     /// supplied, because a sender that got the signature wrong is a sender
     /// whose accompanying hash means nothing.
-    #[cfg(feature = "crypto")]
+    #[cfg(feature = "gov-crypto")]
     pub fn from_parts(
         op: GovOp,
         predecessors: Vec<Hash>,
@@ -329,7 +344,7 @@ impl SignedGovOp {
     }
 
     /// The signature over the canonical preimage.
-    #[cfg(feature = "crypto")]
+    #[cfg(feature = "gov-crypto")]
     pub const fn signature(&self) -> &Signature {
         &self.signature
     }
@@ -363,14 +378,20 @@ impl SignedGovOp {
     /// Rebuilds the preimage, so it allocates. Called once per governance apply
     /// — the rare path — and never per model operation.
     pub fn wire_len(&self) -> usize {
-        let preimage = preimage(&self.op, &self.predecessors, &self.author).len();
-        #[cfg(feature = "crypto")]
+        #[cfg(feature = "gov-crypto")]
         {
-            preimage + SIGNATURE_LEN
+            preimage(&self.op, &self.predecessors, &self.author).len() + SIGNATURE_LEN
         }
-        #[cfg(not(feature = "crypto"))]
+        #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
         {
-            preimage
+            match self.signature {
+                Some(_) => self.signed_preimage().len() + SIGNATURE_LEN,
+                None => preimage(&self.op, &self.predecessors, &self.author).len(),
+            }
+        }
+        #[cfg(not(any(feature = "gov-crypto", all(feature = "signing", not(test)))))]
+        {
+            preimage(&self.op, &self.predecessors, &self.author).len()
         }
     }
 
@@ -386,7 +407,7 @@ impl SignedGovOp {
     /// the fold will apply it. That is D2-lite's stated first limit, and it is
     /// acceptable only inside a closed deployment of mutually trusting
     /// replicas.
-    #[cfg(not(feature = "crypto"))]
+    #[cfg(not(feature = "gov-crypto"))]
     pub fn from_parts_unsigned(op: GovOp, predecessors: Vec<Hash>, author: Principal) -> Self {
         let predecessors = canonical_predecessors(predecessors);
         let preimage = preimage(&op, &predecessors, &author);
@@ -395,8 +416,107 @@ impl SignedGovOp {
             op,
             predecessors,
             author,
+            #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+            signature: None,
             hash,
         }
+    }
+}
+
+/// The runtime-signed build (GV.08): one type for both modes, the mode carried by
+/// the value. A signed operation's preimage is under the signed domain, so it never
+/// shares a hash with an unsigned one; a session takes only operations of its
+/// genesis's mode (`GovDag::insert`, `GovPlane::merge`).
+#[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+impl SignedGovOp {
+    /// Author and sign an operation, as the signed build's `sign`.
+    pub fn sign(op: GovOp, predecessors: Vec<Hash>, keypair: &ReplicaKeypair) -> Self {
+        let predecessors = canonical_predecessors(predecessors);
+        let author = keypair.public();
+        let preimage = preimage_in(CanonicalWriter::signed(), &op, &predecessors, &author);
+        Self {
+            op,
+            predecessors,
+            author,
+            signature: Some(keypair.sign(&preimage)),
+            hash: digest(&preimage),
+        }
+    }
+
+    /// Rebuild a signed operation from the wire, checking the signature under the
+    /// key its author's display id names before the value exists.
+    pub fn from_parts(
+        op: GovOp,
+        predecessors: Vec<Hash>,
+        author: Principal,
+        signature: Signature,
+    ) -> Result<Self, GovernanceError> {
+        let predecessors = canonical_predecessors(predecessors);
+        let mut out = CanonicalWriter::signed();
+        write_preimage(&mut out, &op, &predecessors, &author);
+        // One JSON form for a key (GV.09): every principal is a key's 64-hex id.
+        if let Some(id) = out.not_a_key() {
+            return Err(GovernanceError::NotAKeyId { id: id.to_owned() });
+        }
+        let preimage = out.finish();
+        let hash = digest(&preimage);
+        let key = crate::PublicKey::from_display_id(&author.display_id()).ok_or(
+            GovernanceError::MalformedPublicKey {
+                context: "a signed governance operation's author",
+            },
+        )?;
+        if !key.verify(&preimage, &signature) {
+            return Err(GovernanceError::InvalidSignature { hash });
+        }
+        Ok(Self {
+            op,
+            predecessors,
+            author,
+            signature: Some(signature),
+            hash,
+        })
+    }
+
+    /// The signature over the signed preimage, `None` for a lite operation.
+    pub const fn signature(&self) -> Option<&Signature> {
+        self.signature.as_ref()
+    }
+
+    /// Whether this operation is signed, which is its session's mode.
+    pub const fn is_signed(&self) -> bool {
+        self.signature.is_some()
+    }
+
+    /// The first principal of a signed operation that is no key's 64-hex display
+    /// id: `sign` writes it as a string, which no peer's `from_parts` takes.
+    pub(crate) fn not_a_key(&self) -> Option<String> {
+        self.signature?;
+        let mut out = CanonicalWriter::signed();
+        write_preimage(&mut out, &self.op, &self.predecessors, &self.author);
+        out.not_a_key().map(str::to_owned)
+    }
+
+    fn signed_preimage(&self) -> Vec<u8> {
+        preimage_in(
+            CanonicalWriter::signed(),
+            &self.op,
+            &self.predecessors,
+            &self.author,
+        )
+    }
+}
+
+/// The lite test suite's stand-in for `sign`, so retained tests build
+/// operations through one spelling in both modes. The "keypair" holds no key —
+/// see `crate::key_lite` — only the principal a seed names.
+#[cfg(all(test, not(feature = "gov-crypto")))]
+impl SignedGovOp {
+    pub(crate) fn sign(
+        op: GovOp,
+        predecessors: Vec<Hash>,
+        keypair: &crate::key::ReplicaKeypair,
+    ) -> Self {
+        Self::from_parts_unsigned(op, predecessors, keypair.public())
     }
 }
 
@@ -412,12 +532,224 @@ fn canonical_predecessors(mut predecessors: Vec<Hash>) -> Vec<Hash> {
 /// Field order is fixed here and nowhere else, which is what makes the encoding
 /// checkable in one reading.
 fn preimage(op: &GovOp, predecessors: &[Hash], author: &Principal) -> Vec<u8> {
-    let mut out = CanonicalWriter::new();
-    author.write_canonical(&mut out);
-    out.hashes(predecessors);
-    op.write_canonical(&mut out);
+    preimage_in(CanonicalWriter::new(), op, predecessors, author)
+}
+
+/// [`preimage`] under the domain `out` was started with.
+fn preimage_in(
+    mut out: CanonicalWriter,
+    op: &GovOp,
+    predecessors: &[Hash],
+    author: &Principal,
+) -> Vec<u8> {
+    write_preimage(&mut out, op, predecessors, author);
     out.finish()
 }
 
+/// The fields of [`preimage`], in its order, after the domain.
+fn write_preimage(
+    out: &mut CanonicalWriter,
+    op: &GovOp,
+    predecessors: &[Hash],
+    author: &Principal,
+) {
+    author.write_canonical(out);
+    out.hashes(predecessors);
+    op.write_canonical(out);
+}
+
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::key::{ReplicaKeypair, SEED_LENGTH};
+    use crate::seam::hash::HASH_LEN;
+
+    fn keypair(seed: u8) -> ReplicaKeypair {
+        ReplicaKeypair::from_seed(&[seed; SEED_LENGTH])
+    }
+
+    fn head(tag: u8) -> Hash {
+        Hash::from_bytes([tag; HASH_LEN])
+    }
+
+    fn revoke_of(key: &ReplicaKeypair) -> GovOp {
+        GovOp::Revoke {
+            principal: key.public(),
+        }
+    }
+
+    /// Signature coverage: crypto build only — the lite build has no
+    /// signature to verify, and its tamper property (a changed field is a
+    /// *different* operation, not a refused one) is the lu3 test's subject.
+    #[cfg(feature = "gov-crypto")]
+    #[test]
+    fn a_signed_operation_verifies_and_a_tampered_one_does_not() {
+        let admin = keypair(1);
+        let victim = keypair(2);
+        let signed = SignedGovOp::sign(revoke_of(&victim), vec![head(1)], &admin);
+
+        // The honest parts rebuild.
+        assert!(
+            SignedGovOp::from_parts(
+                signed.op().clone(),
+                signed.predecessors().to_vec(),
+                *signed.author(),
+                *signed.signature(),
+            )
+            .is_ok()
+        );
+
+        // The operation, the predecessors and the author are each covered.
+        for tampered in [
+            SignedGovOp::from_parts(
+                revoke_of(&keypair(3)),
+                signed.predecessors().to_vec(),
+                *signed.author(),
+                *signed.signature(),
+            ),
+            SignedGovOp::from_parts(
+                signed.op().clone(),
+                vec![head(9)],
+                *signed.author(),
+                *signed.signature(),
+            ),
+            SignedGovOp::from_parts(
+                signed.op().clone(),
+                signed.predecessors().to_vec(),
+                keypair(4).public(),
+                *signed.signature(),
+            ),
+        ] {
+            assert!(matches!(
+                tampered,
+                Err(GovernanceError::InvalidSignature { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn two_writers_holding_one_predecessor_set_produce_one_operation() {
+        let admin = keypair(1);
+        let victim = keypair(2);
+        let one = SignedGovOp::sign(revoke_of(&victim), vec![head(1), head(2)], &admin);
+        let other = SignedGovOp::sign(revoke_of(&victim), vec![head(2), head(1), head(1)], &admin);
+        assert_eq!(one.hash(), other.hash());
+        assert_eq!(one, other);
+    }
+
+    #[cfg(feature = "gov-crypto")]
+    #[test]
+    fn moving_an_operation_to_a_different_causal_position_breaks_its_signature() {
+        // A relaying peer that could rewrite predecessors would choose where in
+        // the DAG an operation sits, and arbitration is defined at exactly that
+        // position.
+        let admin = keypair(1);
+        let signed = SignedGovOp::sign(revoke_of(&keypair(2)), vec![head(1)], &admin);
+        let moved = SignedGovOp::from_parts(
+            signed.op().clone(),
+            vec![head(1), head(2)],
+            *signed.author(),
+            *signed.signature(),
+        );
+        assert!(matches!(
+            moved,
+            Err(GovernanceError::InvalidSignature { .. })
+        ));
+    }
+
+    /// Crypto build only, because the fixture enumerates `PolicyChange`,
+    /// which the lite build does not have; the lite identity property is lu3's.
+    #[cfg(feature = "gov-crypto")]
+    #[test]
+    fn each_variant_has_its_own_identity_under_one_author_and_one_cut() {
+        let admin = keypair(1);
+        let subject = keypair(2).public();
+        let ops = [
+            GovOp::Invite {
+                invitee: subject,
+                role: Role::Member,
+                credential: Credential::Human,
+            },
+            GovOp::Approve {
+                principal: subject,
+                role: Role::Member,
+                credential: Credential::Human,
+            },
+            GovOp::Revoke { principal: subject },
+            GovOp::Succeed {
+                successor: subject,
+                credential: Credential::Human,
+                retiring: admin.public(),
+            },
+            GovOp::PolicyChange {
+                policy: Policy::default(),
+            },
+        ];
+        let hashes: Vec<Hash> = ops
+            .iter()
+            .map(|op| *SignedGovOp::sign(op.clone(), vec![head(1)], &admin).hash())
+            .collect();
+        for (i, one) in hashes.iter().enumerate() {
+            for other in &hashes[i + 1..] {
+                assert_ne!(one, other);
+            }
+        }
+    }
+
+    /// Crypto build only, for the fixture's `PolicyChange` arm.
+    #[cfg(feature = "gov-crypto")]
+    #[test]
+    fn the_subject_is_the_principal_the_operation_is_about() {
+        let subject = keypair(2).public();
+        assert_eq!(
+            GovOp::Revoke { principal: subject }.subject(),
+            Some(&subject)
+        );
+        assert_eq!(
+            GovOp::PolicyChange {
+                policy: Policy::default()
+            }
+            .subject(),
+            None
+        );
+        // A composite names the principal it retires, which is the half that
+        // needs authority.
+        let retiring = keypair(1).public();
+        assert_eq!(
+            GovOp::Succeed {
+                successor: subject,
+                credential: Credential::Human,
+                retiring,
+            }
+            .subject(),
+            Some(&retiring)
+        );
+    }
+
+    #[test]
+    fn a_composite_that_swaps_its_two_principals_is_a_different_operation() {
+        // The successor and the retiree occupy fixed positions in the preimage,
+        // so a relaying peer cannot turn a handover into its reverse.
+        let admin = keypair(1);
+        let successor = keypair(2).public();
+        let forward = SignedGovOp::sign(
+            GovOp::Succeed {
+                successor: successor.to_owned(),
+                credential: Credential::Human,
+                retiring: admin.public(),
+            },
+            vec![head(1)],
+            &admin,
+        );
+        let reversed = SignedGovOp::sign(
+            GovOp::Succeed {
+                successor: admin.public(),
+                credential: Credential::Human,
+                retiring: successor,
+            },
+            vec![head(1)],
+            &admin,
+        );
+        assert_ne!(forward.hash(), reversed.hash());
+    }
+}

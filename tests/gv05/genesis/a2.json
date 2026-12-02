@@ -1,0 +1,23 @@
+{
+  "founder": "a2",
+  "genesis": {
+    "author": "a2",
+    "op": {
+      "Genesis": {
+        "founder": "a2",
+        "label": "gv05-a2",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [],
+  "ops": [],
+  "revocations": [],
+  "session": "985039bf"
+}

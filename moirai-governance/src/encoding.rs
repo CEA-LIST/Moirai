@@ -1,7 +1,7 @@
 //! The deterministic byte encoding that governance operations are signed and
 //! hashed over.
 
-use moirai_protocol::governance::hash::Hash;
+use crate::seam::hash::Hash;
 use sha2::{Digest as _, Sha256};
 
 /// Version byte of the encoding below.
@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 /// different hashes rather than two readings of the same bytes. A hash is an
 /// identity here, and an identity that two versions of the code disagree about
 /// is worse than one that fails to parse.
-#[cfg(feature = "crypto")]
+#[cfg(feature = "gov-crypto")]
 pub(crate) const ENCODING_VERSION: u8 = 1;
 
 /// Version byte of the lite encoding, distinct from the signed one.
@@ -18,7 +18,7 @@ pub(crate) const ENCODING_VERSION: u8 = 1;
 /// Bumped together with [`DOMAIN`] rather than relying on the domain alone,
 /// because the two constants guard the same wall from different directions and
 /// either one drifting back would be caught by the other.
-#[cfg(not(feature = "crypto"))]
+#[cfg(not(feature = "gov-crypto"))]
 pub(crate) const ENCODING_VERSION: u8 = 2;
 
 /// Domain separator for governance preimages.
@@ -27,7 +27,7 @@ pub(crate) const ENCODING_VERSION: u8 = 2;
 /// insurance that keeps it that way: a byte string signed as a governance
 /// operation can never be reinterpreted as a signed model operation once M3
 /// adds those, because the two preimages cannot start with the same bytes.
-#[cfg(feature = "crypto")]
+#[cfg(feature = "gov-crypto")]
 pub(crate) const DOMAIN: &[u8] = b"moirai/governance/v1\0";
 
 /// Domain separator for *unsigned* governance preimages — the D2-lite build.
@@ -40,8 +40,13 @@ pub(crate) const DOMAIN: &[u8] = b"moirai/governance/v1\0";
 /// domain: [`MODEL_DOMAIN`] is shared by both builds, because the governance
 /// wall alone already keeps the modes apart and the fence's survivor tie wants
 /// one name per model operation, not two.
-#[cfg(not(feature = "crypto"))]
+#[cfg(not(feature = "gov-crypto"))]
 pub(crate) const DOMAIN: &[u8] = b"moirai/governance-lite/v1\0";
+
+/// Domain separator and version of a signed preimage in the runtime-signed
+/// build: the signed build's, so a signed operation never hashes like a lite one.
+#[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+const SIGNED_DOMAIN: &[u8] = b"moirai/governance/v1\0";
 
 /// Domain separator for model-operation preimages.
 ///
@@ -52,19 +57,13 @@ pub(crate) const DOMAIN: &[u8] = b"moirai/governance-lite/v1\0";
 /// ordinary work into an admission it never authored.
 pub(crate) const MODEL_DOMAIN: &[u8] = b"moirai/model/v1\0";
 
-/// Domain separator for the destination-bound model preimage (note 28 section
-/// 2.2, DT.18; exercised by DT.12a on the event path).
-///
-/// The sixteen bytes every model signature and every model digest a governed
-/// `Tcsb` makes or checks begins with. Field 2 of that preimage is the log id
-/// of the `Tcsb` that issues or receives the operation, so an operation
-/// re-addressed to a sibling log does not verify there. [`MODEL_DOMAIN`] stays
-/// for the log-id-less entry points the older callers use; no replica builds a
-/// v1 preimage or tries one as a fallback.
+/// Domain separator of the log-bound model preimage (DT.167 decision 4, the
+/// Detune line's 3699283): its third field is the log id the operation is
+/// issued or received on, so an operation moved to another log neither
+/// verifies nor keeps its name there.
 pub(crate) const MODEL_V2_DOMAIN: &[u8] = b"moirai/model/v2\0";
 
-/// The encoding byte of the destination-bound model preimage: `1` in the
-/// crypto and the lite builds alike (note 28 section 2.2), where
+/// The encoding byte of [`MODEL_V2_DOMAIN`]: `1` in every build, where
 /// [`ENCODING_VERSION`] differs between them.
 pub(crate) const MODEL_V2_ENCODING_VERSION: u8 = 1;
 
@@ -87,6 +86,13 @@ pub(crate) const MODEL_V2_ENCODING_VERSION: u8 = 1;
 #[derive(Debug, Default)]
 pub(crate) struct CanonicalWriter {
     buf: Vec<u8>,
+    /// A signed preimage (runtime-signed build): a principal is written as its
+    /// 32 key bytes, as the Detune line and `gov-crypto` write it (M1).
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    keys: bool,
+    /// The first principal of a signed preimage that is no key's display id.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    not_a_key: Option<String>,
 }
 
 impl CanonicalWriter {
@@ -94,6 +100,18 @@ impl CanonicalWriter {
     /// version, always first and always in this order.
     pub(crate) fn new() -> Self {
         Self::for_domain(DOMAIN)
+    }
+
+    /// Start a signed governance preimage (runtime-signed build).
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    pub(crate) fn signed() -> Self {
+        let mut writer = Self {
+            keys: true,
+            ..Self::default()
+        };
+        writer.raw(SIGNED_DOMAIN);
+        writer.u8(1); // the signed build's ENCODING_VERSION
+        writer
     }
 
     /// Start a preimage under an explicit domain separator.
@@ -105,16 +123,38 @@ impl CanonicalWriter {
         Self::for_domain_version(domain, ENCODING_VERSION)
     }
 
-    /// Start a preimage under an explicit domain separator and an explicit
-    /// encoding byte, for a domain whose byte does not follow the build
-    /// ([`MODEL_V2_DOMAIN`]).
+    /// Start a preimage under an explicit domain separator and encoding byte,
+    /// for a domain whose byte does not follow the build ([`MODEL_V2_DOMAIN`]).
     pub(crate) fn for_domain_version(domain: &[u8], version: u8) -> Self {
-        let mut writer = Self {
-            buf: Vec::with_capacity(128),
-        };
+        let mut writer = Self::default();
+        writer.buf.reserve(128);
         writer.raw(domain);
         writer.u8(version);
         writer
+    }
+
+    /// A principal of a signed preimage: its 32 key bytes. One that is no
+    /// key's display id is written as a string and kept for
+    /// [`CanonicalWriter::not_a_key`], so the caller refuses it.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    pub(crate) fn key(&mut self, id: &str) -> bool {
+        if !self.keys {
+            return false;
+        }
+        match crate::key::PublicKey::from_display_id(id) {
+            Some(key) => self.fixed(key.as_bytes()),
+            None => {
+                self.not_a_key.get_or_insert_with(|| id.to_owned());
+                self.str(id);
+            }
+        }
+        true
+    }
+
+    /// The first principal of a signed preimage that was no key's display id.
+    #[cfg(all(feature = "signing", not(feature = "gov-crypto"), not(test)))]
+    pub(crate) fn not_a_key(&self) -> Option<&str> {
+        self.not_a_key.as_deref()
     }
 
     /// A single byte: a variant tag, a role, a boolean.
@@ -218,4 +258,46 @@ pub(crate) fn digest(preimage: &[u8]) -> Hash {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_variable_fields_cannot_be_confused() {
+        let mut one = CanonicalWriter::new();
+        one.str("ab");
+        one.str("c");
+
+        let mut other = CanonicalWriter::new();
+        other.str("a");
+        other.str("bc");
+
+        assert_ne!(one.finish(), other.finish());
+    }
+
+    #[test]
+    fn every_preimage_starts_with_the_domain_and_the_version() {
+        let bytes = CanonicalWriter::new().finish();
+        assert!(bytes.starts_with(DOMAIN));
+        assert_eq!(bytes[DOMAIN.len()], ENCODING_VERSION);
+    }
+
+    /// The two domains are what stop a signature over one kind of thing from
+    /// being replayed as a signature over the other, so "they differ" is a
+    /// property worth asserting rather than reading.
+    #[test]
+    fn the_two_domains_cannot_prefix_one_another() {
+        assert!(!DOMAIN.starts_with(MODEL_DOMAIN));
+        assert!(!MODEL_DOMAIN.starts_with(DOMAIN));
+        let governance = CanonicalWriter::new().finish();
+        let model = CanonicalWriter::for_domain(MODEL_DOMAIN).finish();
+        assert_ne!(governance, model);
+    }
+
+    #[test]
+    fn the_digest_is_the_full_hash_width_and_changes_with_its_input() {
+        let one = digest(b"approve");
+        let other = digest(b"revoke");
+        assert_ne!(one, other);
+        assert_eq!(one, digest(b"approve"));
+    }
+}

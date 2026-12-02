@@ -1,0 +1,43 @@
+{
+  "founder": "ed16b-alice",
+  "genesis": {
+    "author": "ed16b-alice",
+    "op": {
+      "Genesis": {
+        "founder": "ed16b-alice",
+        "label": "gv05-ed16b-alice",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [
+    {
+      "id": "ed16b-bob",
+      "index": 0,
+      "seed": "ed16b-bob"
+    }
+  ],
+  "ops": [
+    {
+      "author": "ed16b-alice",
+      "op": {
+        "Approve": {
+          "credential": "Human",
+          "principal": "ed16b-bob",
+          "role": "Admin"
+        }
+      },
+      "predecessors": [
+        "I2CMmDLb9qh5MU6OQP3Mtppeb58CHpDZrfjxN5H5k0Y="
+      ]
+    }
+  ],
+  "revocations": [],
+  "session": "23608c98"
+}

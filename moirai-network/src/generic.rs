@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Display};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
 #[cfg(feature = "test_utils")]
 use std::sync::Mutex;
@@ -23,35 +23,18 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::message::{BatchMessage, EventMessage};
-#[cfg(not(feature = "crypto"))]
-use moirai_governance::Namer;
-#[cfg(feature = "crypto")]
-use moirai_governance::{GovOp, ModelSigner, PublicKey, ReplicaKeypair, Signature};
-use moirai_governance::{GovernanceError, SharedPlane, SignedGovOp};
 use moirai_protocol::broadcast::batch::Batch;
 use moirai_protocol::broadcast::internalizer::{lock_interner, Interner, SharedInterner};
-use moirai_protocol::broadcast::tcsb::StateSnapshot;
 
 use crate::log_id::LogId;
-use moirai_protocol::governance::admission::AdmissionOracle;
-use moirai_protocol::governance::gref::Gref;
-use moirai_protocol::governance::hash::Hash as GovHash;
-use moirai_protocol::governance::signature::EventAuthenticator;
-use moirai_protocol::replica::{IssueError, ReplicaIdx};
 use moirai_protocol::state::log::IsLog;
 
 use crate::any_transport::AnyTransport;
 use crate::dashboard::{now_ms, DashboardConfig, DashboardSink, EventRecord, SnapshotRecord};
-#[cfg(feature = "crypto")]
-use crate::discovery::MembershipIdentity;
 use crate::discovery::{Discovery, DiscoveryConfig};
-use crate::governance_api::{self, Submitted};
 use crate::query::QueryableLog;
-use crate::state_transfer::{
-    digest_of, fresh_nonce, key_bytes_of, LogPayload, StateFrame, TransferHeaderFn,
-    TransferRefusal, TransferStatement, TransferableLog,
-};
-use crate::transport::{CrdtTransport, PeerId, TransportMessage, MAX_GOVERNANCE_BATCH};
+use crate::state_transfer::{LogPayload, TransferableLog};
+use crate::transport::{CrdtTransport, PeerId, TransportMessage};
 use crate::HashMap;
 
 /// A replica over the transport `MOIRAI_TRANSPORT` names: Zenoh when it is
@@ -70,11 +53,6 @@ pub type TcpNode<L> = Node<L>;
 /// node keeps, which is not a peer, a process or a connection. See
 /// [`GenericNode`].
 pub use crate::log_replica::LogReplica;
-
-/// What a governed log runs with: the node's one plane's admission gate, and
-/// the authenticator that signs as the node's identity and verifies every
-/// peer. See [`GenericNode::subscribe_to_plane`].
-type LogGovernance<O> = (Box<dyn AdmissionOracle>, Box<dyn EventAuthenticator<O>>);
 
 /// The application's registration hook: the operations that open a newly
 /// created model's log, given its id and the descriptor it was registered
@@ -345,11 +323,6 @@ where
     /// keep working.
     export_log: Option<fn(&L) -> serde_json::Value>,
     import_log: Option<fn(serde_json::Value) -> Option<L>>,
-    /// The application's header hook, installed beside its import function by
-    /// [`Self::enable_transfer_header`] (DT.20, note 28 section 3.6 step 9).
-    /// A governed joiner without one refuses every transfer rather than skip
-    /// the header check; a governed donor names the rules digest it reads.
-    transfer_header_fn: Option<TransferHeaderFn<L>>,
     /// The metamodel descriptors this node serves, in the order the
     /// application gave them; see [`Self::serve_metamodels`]. Empty is the
     /// pre-existing behaviour in full: `GET /api/metamodel` answers 404
@@ -418,32 +391,6 @@ where
     last_report: Option<Instant>,
     last_state_render: Option<Instant>,
     started_at: Instant,
-    /// The governance plane every hosted log is judged against, once
-    /// [`subscribe_to_plane`] handed one over; `None` is the ungoverned node,
-    /// whose logs run the always-admit default exactly as before.
-    ///
-    /// One plane per node, never one per log: every hosted log's gate reads
-    /// this plane's oracle, whenever the log was hosted, so one governance
-    /// operation is applied once and moves every log's gate.
-    ///
-    /// [`subscribe_to_plane`]: GenericNode::subscribe_to_plane
-    plane: Option<SharedPlane>,
-    /// The key every hosted log signs its own operations with, when the node
-    /// has one; `None` on a governed node is an observer that signs nothing
-    /// and still verifies every peer.
-    #[cfg(feature = "crypto")]
-    identity: Option<ReplicaKeypair>,
-    /// The optional key for local governance decisions, separate from the
-    /// identity that signs model operations and membership announcements.
-    #[cfg(feature = "crypto")]
-    governance_admin: Option<ReplicaKeypair>,
-    /// The plane's apply count as of this node's last drain of its logs. See
-    /// [`GenericNode::follow_governance`].
-    governance_seen: u64,
-    #[cfg(feature = "crypto")]
-    history_dir: Option<std::path::PathBuf>,
-    #[cfg(feature = "crypto")]
-    histories: BTreeMap<LogId, Arc<std::sync::Mutex<crate::history::HistoryWriter>>>,
 }
 
 /// One hosted log and the bookkeeping that belongs to it rather than to the
@@ -460,15 +407,9 @@ struct HostedLog<L: IsLog> {
     /// Separate from `operation_log`, which counts deliveries. This one is
     /// exact, so `/api/metrics` can be trusted as a test oracle.
     local_ops: usize,
-    /// Highest advertised sequences already asked back from each peer.
-    /// An unchanged, undeliverable lead must not keep a sync exchange alive.
-    ask_back_frontiers: BTreeMap<PeerId, BTreeMap<String, usize>>,
     /// Where this log stands with state transfer. Per log rather than per
     /// node, or a joiner of four models would ask one donor for one of them.
     transfer: TransferState,
-    /// State transfers this log refused, by reason (DT.20, note 28 section
-    /// 3.6). The one thing a refusal changes.
-    transfer_refused: BTreeMap<&'static str, u64>,
     /// What the log was registered under, when it was registered at all: the
     /// default log has none.
     binding: Option<Binding>,
@@ -584,9 +525,7 @@ where
             replica,
             operation_log: Vec::new(),
             local_ops: 0,
-            ask_back_frontiers: BTreeMap::new(),
             transfer: TransferState::default(),
-            transfer_refused: BTreeMap::new(),
             binding: None,
         }
     }
@@ -621,18 +560,10 @@ where
     /// that assertion, each holding one such frame in a sibling log while a
     /// donor's snapshot for another log arrived.
     ///
-    /// A log whose gate holds an operation it has not delivered holds work
-    /// indexed by the member table too: a governance-held operation is in
-    /// neither the inbox nor the outbox, and its clock would be re-seated
-    /// under it like any other's (DT.13, rule R5).
-    ///
     /// [`has_no_history`]: HostedLog::has_no_history
     fn holds_nothing(&self) -> bool {
         let stability = self.replica.stability();
-        stability.delivered == 0
-            && stability.pending == 0
-            && stability.retained == 0
-            && stability.held == 0
+        stability.delivered == 0 && stability.pending == 0 && stability.retained == 0
     }
 }
 
@@ -666,7 +597,6 @@ mod cost {
             self.replica.id().len()
                 + self.replica.tcsb().deep_size_of_children(context)
                 + self.operation_log.deep_size_of_children(context)
-                + self.ask_back_frontiers.deep_size_of_children(context)
                 + self.transfer.deep_size_of_children(context)
                 + self
                     .binding
@@ -791,75 +721,6 @@ struct TransferState {
     /// Peers already asked in the current round. A `Vec` because it is bounded
     /// by the member count and only ever scanned linearly.
     donors_tried: Vec<PeerId>,
-    /// The nonce of the outstanding request, beside `donor` (DT.20, note 28
-    /// section 3.3): one active request per log.
-    nonce: Option<[u8; 32]>,
-    /// On a governed node, the nonces this log's retry timer retired since
-    /// its last adoption (or since it was hosted), so that a late answer to
-    /// one is `stale_nonce` rather than `unsolicited`. Dropped at adoption.
-    /// Always empty on an ungoverned node, which never reads it.
-    retired: Vec<[u8; 32]>,
-    /// The nonce the last adoption consumed, kept for as long as the log is
-    /// hosted: a replay of the adopted answer is `stale_nonce` (note 28
-    /// revision 3, note 33 finding 4).
-    last_consumed: Option<[u8; 32]>,
-}
-
-impl TransferState {
-    /// The asked donor and the nonce of the outstanding request, if any.
-    fn outstanding(&self) -> Option<(PeerId, [u8; 32])> {
-        Some((self.donor.clone()?, self.nonce?))
-    }
-
-    /// Retire the outstanding request. On a governed node its nonce is kept
-    /// until the next adoption, so that a late answer to it is `stale_nonce`;
-    /// only the retry timer, and `request_state_from` standing in for it, call
-    /// this there (note 28 section 3.3). An ungoverned node never reads a
-    /// nonce, so it keeps none: its log may stay empty for as long as it is
-    /// hosted, and every retirement would otherwise grow the list.
-    fn retire(&mut self, governed: bool) {
-        self.donor = None;
-        if let Some(nonce) = self.nonce.take() {
-            if governed {
-                self.retired.push(nonce);
-            }
-        }
-    }
-
-    /// Make `donor` the asked donor of a fresh request carrying `nonce`.
-    fn ask(&mut self, donor: PeerId, nonce: [u8; 32], now: Instant) {
-        self.donor = Some(donor);
-        self.nonce = Some(nonce);
-        self.last_request = Some(now);
-    }
-
-    /// Adoption consumed the outstanding request: keep its nonce as the last
-    /// consumed one, and drop the retired ones and the round.
-    fn consume(&mut self) {
-        if let Some(nonce) = self.nonce.take() {
-            self.last_consumed = Some(nonce);
-        }
-        self.donor = None;
-        self.retired.clear();
-        self.donors_tried.clear();
-        self.last_request = None;
-    }
-}
-
-/// The donor's delivered frontier as a snapshot states it: its own row, by
-/// principal key, ascending, zero entries omitted (note 28 section 3.4 field 9
-/// and section 3.6 step 10). `None` when a member with a non-zero count is not
-/// named by a key.
-fn frontier_of<O>(snapshot: &StateSnapshot<O>) -> Option<Vec<([u8; 32], u64)>> {
-    let resolver = snapshot.resolver();
-    let mut frontier = snapshot
-        .delivered()
-        .iter()
-        .filter(|(_, seq)| *seq != 0)
-        .map(|(idx, seq)| Some((key_bytes_of(resolver.resolve(idx)?.as_ref())?, seq as u64)))
-        .collect::<Option<Vec<_>>>()?;
-    frontier.sort_unstable();
-    Some(frontier)
 }
 
 /// Why [`GenericNode::host_log`] declined.
@@ -936,8 +797,6 @@ pub enum RegisterRefused {
     UnknownMetamodel(serde_json::Value),
     /// The node already hosts a log with this id.
     AlreadyHosted(LogId),
-    /// Capture could not be opened for a newly created model.
-    History(String),
 }
 
 impl Display for RegisterRefused {
@@ -948,7 +807,6 @@ impl Display for RegisterRefused {
                 write!(f, "this node holds no descriptor for metamodel {id}")
             }
             Self::AlreadyHosted(log_id) => write!(f, "model {log_id} is already hosted here"),
-            Self::History(reason) => write!(f, "cannot capture model history: {reason}"),
         }
     }
 }
@@ -1348,20 +1206,6 @@ pub(crate) enum ControlCmd {
         log_id: LogId,
         reply: Sender<Option<serde_json::Value>>,
     },
-    /// One model's delivered frontier, by replica id (see
-    /// `Replica::delivered_frontier`), taken in one pass of the event loop;
-    /// `None` when the node does not host it.
-    LogFrontier {
-        log_id: LogId,
-        reply: Sender<Option<Vec<(String, usize)>>>,
-    },
-    /// What one version capture is made of (DT.16), read in one pass of the
-    /// event loop; `None` when the node does not host the log.
-    #[cfg(feature = "crypto")]
-    Capture {
-        log_id: LogId,
-        reply: Sender<Option<CaptureRead>>,
-    },
     /// What to serve on one model's metamodel route: `None` when the node
     /// does not host it, and otherwise a [`BoundDescriptor`].
     Binding {
@@ -1403,33 +1247,6 @@ pub(crate) enum ControlCmd {
     Migration {
         log_id: LogId,
         reply: Sender<Result<serde_json::Value, MigrateRefused>>,
-    },
-    /// `POST /api/governance`: the decoded operations, in input order. `None`
-    /// back from a node without a plane. See
-    /// [`GenericNode::submit_governance`].
-    GovernanceSubmit {
-        ops: Vec<Submitted>,
-        reply: Claimed<Option<serde_json::Value>>,
-    },
-    /// A validated local admin decision, signed at the event loop's current
-    /// heads and submitted through the same door as offline operations.
-    #[cfg(feature = "crypto")]
-    GovernanceAdmin {
-        op: Box<GovOp>,
-        reply: Claimed<Result<Option<serde_json::Value>, &'static str>>,
-    },
-    /// `GET /api/governance`; `None` without a plane.
-    GovernanceView {
-        reply: Sender<Option<serde_json::Value>>,
-    },
-    /// `GET /api/governance/export`; JSON text, or `None` without a plane.
-    GovernanceExport {
-        reply: Sender<Option<serde_json::Result<String>>>,
-    },
-    /// `GET /api/governance/ops/{hash}`; `None` without a plane.
-    GovernanceOp {
-        hash: GovHash,
-        reply: Sender<Option<serde_json::Value>>,
     },
 }
 
@@ -1478,29 +1295,6 @@ pub struct OpResult {
 pub(crate) struct StateRead {
     pub state: serde_json::Value,
     pub version: String,
-}
-
-/// What `GET /api/model/{id}/capture` is made of (DT.16; note 27 section 4,
-/// "one capture"): the state the state route serves, the delivered frontier
-/// and the governance heads, all taken in the same pass of the event loop, so
-/// the frontier counts exactly the events the state holds and the heads are
-/// the ones the node held at that cut.
-#[cfg(feature = "crypto")]
-#[derive(Debug, Clone)]
-pub(crate) struct CaptureRead {
-    /// The state, as [`StateRead::state`].
-    pub state: serde_json::Value,
-    /// The delivered frontier, as `GET /api/model/{id}/version` serves it.
-    pub frontier: Vec<(String, usize)>,
-    /// The rules digest the model is bound to; `None` when the log has no
-    /// binding to a key this node can name.
-    pub rules_digest: Option<String>,
-    /// The plane's session id, 64 lowercase hex; `None` on an ungoverned node.
-    pub session: Option<String>,
-    /// The plane's heads, 64 lowercase hex each.
-    pub heads: Vec<String>,
-    /// The key this node signs with; `None` for an observer.
-    pub signer: Option<ReplicaKeypair>,
 }
 
 /// What became of a batch. See [`GenericNode::submit_batch`].
@@ -1613,7 +1407,6 @@ where
             discovery: None,
             export_log: None,
             import_log: None,
-            transfer_header_fn: None,
             descriptors: Arc::new(RwLock::new(Vec::new())),
             describe_fn: None,
             descriptor_key_fn: None,
@@ -1632,16 +1425,6 @@ where
             last_report: None,
             last_state_render: None,
             started_at: Instant::now(),
-            plane: None,
-            #[cfg(feature = "crypto")]
-            identity: None,
-            #[cfg(feature = "crypto")]
-            governance_admin: None,
-            governance_seen: 0,
-            #[cfg(feature = "crypto")]
-            history_dir: None,
-            #[cfg(feature = "crypto")]
-            histories: BTreeMap::new(),
         }
     }
 
@@ -1651,288 +1434,19 @@ where
     /// transfer is enabled the event loop asks the connected peers for its
     /// state exactly as it does for the default log. A node hosts a log only
     /// through this call — never because a frame for the id arrived.
-    ///
-    /// On a governed node the log reads the node's plane and signs with its
-    /// identity before it is hosted, so it never processes a frame ungoverned.
     pub fn host_log(&mut self, log_id: LogId) -> Result<(), HostError> {
         if self.logs.contains_key(&log_id) {
             return Err(HostError::AlreadyHosted(log_id));
         }
-        let mut replica: LogReplica<L> = LogReplica::bootstrap_with_log_id_and_interner(
+        let replica: LogReplica<L> = LogReplica::bootstrap_with_log_id_and_interner(
             self.replica_id.clone(),
             &[self.replica_id.as_str()],
             log_id.clone(),
             self.interner.clone(),
         );
-        Self::govern(&mut replica, self.log_governance());
         self.seen_not_hosted.remove(&log_id);
         self.logs.insert(log_id, HostedLog::new(replica));
         Ok(())
-    }
-
-    /// Configure the key used only by the loopback governance admin routes.
-    /// This does not change the node's model-signing identity or grant any
-    /// authority to operations submitted through the offline route.
-    #[cfg(feature = "crypto")]
-    pub fn set_governance_admin_key(&mut self, key: ReplicaKeypair) {
-        self.governance_admin = Some(key);
-    }
-
-    /// Capture newly created logs, and the default log only if it was minted
-    /// here. Called after governance is installed and before any delivery.
-    #[cfg(feature = "crypto")]
-    pub fn enable_history(
-        &mut self,
-        dir: std::path::PathBuf,
-        minted_default: bool,
-    ) -> std::io::Result<()> {
-        if self.plane.is_none() || self.identity.is_none() {
-            return Err(std::io::Error::other(
-                "history requires a governed signing identity",
-            ));
-        }
-        self.history_dir = Some(dir);
-        if minted_default {
-            self.open_history(&self.default_log.clone())?;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "crypto")]
-    fn open_history(&mut self, log_id: &LogId) -> std::io::Result<()> {
-        use crate::history::{CaptureObserver, CapturingSigner, HistoryWriter};
-        let Some(dir) = &self.history_dir else {
-            return Ok(());
-        };
-        let identity = self
-            .identity
-            .clone()
-            .ok_or_else(|| std::io::Error::other("history has no signer"))?;
-        let plane = self
-            .plane
-            .clone()
-            .ok_or_else(|| std::io::Error::other("history has no plane"))?;
-        let writer = Arc::new(std::sync::Mutex::new(HistoryWriter::create(
-            &dir.join(log_id.as_str()),
-            log_id.as_str(),
-            identity.clone(),
-        )?));
-        let log = self
-            .logs
-            .get_mut(log_id)
-            .ok_or_else(|| std::io::Error::other("history log not hosted"))?;
-        log.replica
-            .set_authenticator(Box::new(CapturingSigner(ModelSigner::new(identity))));
-        log.replica.set_delivery_observer(Box::new(CaptureObserver {
-            writer: writer.clone(),
-            plane,
-            log_id: log_id.clone(),
-        }));
-        self.histories.insert(log_id.clone(), writer);
-        Ok(())
-    }
-
-    /// These reads all run after effects on the same event-loop thread; a
-    /// checkpoint never describes the pre-effect state of its final record.
-    #[cfg(feature = "crypto")]
-    fn history_context(
-        &self,
-        log_id: &LogId,
-    ) -> std::io::Result<crate::history::CheckpointContext> {
-        use crate::{history::CheckpointContext, version};
-        let bad = || std::io::Error::other("history checkpoint context unavailable");
-        let log = self.logs.get(log_id).ok_or_else(bad)?;
-        let rules = match self.bound_descriptor(log_id) {
-            Some(BoundDescriptor::Key(key)) => key_bytes_of(&key),
-            // A minted default log has no registration binding; its Install
-            // carries the descriptor, read through the existing header hook.
-            Some(BoundDescriptor::Unbound) => self
-                .transfer_header_fn
-                .and_then(|hook| hook(log.replica.log()).retained_rules_digest),
-            _ => None,
-        }
-        .ok_or_else(bad)?;
-        let state = self.state_read(log_id).ok_or_else(bad)?.state;
-        let frontier: Vec<_> = log
-            .replica
-            .delivered_frontier()
-            .into_iter()
-            .map(|(id, n)| (id, n as u64))
-            .collect();
-        let plane = self.plane.as_ref().ok_or_else(bad)?.read();
-        let session = *plane.session_id().as_hash().as_bytes();
-        let heads = plane.gref().heads().iter().map(|h| *h.as_bytes()).collect();
-        let payload = version::payload_v1(
-            log_id.as_str(),
-            &version::hex(&rules),
-            state.to_string().as_bytes(),
-            &frontier,
-            &version::hex(&session),
-        )
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let version_digest = key_bytes_of(&version::version_digest(&payload)).ok_or_else(bad)?;
-        let frontier = frontier
-            .into_iter()
-            .map(|(id, n)| Ok((key_bytes_of(&id).ok_or_else(bad)?, n)))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        Ok(CheckpointContext {
-            frontier,
-            version_digest,
-            rules_digest: rules,
-            session,
-            gov_heads: heads,
-        })
-    }
-
-    #[cfg(feature = "crypto")]
-    fn checkpoint_histories(&self, stopping: bool) {
-        for (log_id, writer) in &self.histories {
-            let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
-            if writer.is_broken() || (!stopping && !writer.due()) {
-                continue;
-            }
-            let result = self
-                .history_context(log_id)
-                .and_then(|context| writer.checkpoint(&context));
-            if let Err(error) = result {
-                writer.stop();
-                eprintln!("history {log_id}: checkpoint failed: {error}");
-            }
-        }
-    }
-
-    /// Put every log this node hosts, now and later, under one governance
-    /// plane (ported from `eab1c73`, where the node hosted one log).
-    ///
-    /// Purely additive, like [`enable_discovery`]: not calling it leaves every
-    /// log with the always-admit default. Call it once, before any frame, with
-    /// the plane the roster has been applied to and pinned on: each hosted log
-    /// gets the plane's oracle as its admission gate, which seats its
-    /// denominators from the plane, and an authenticator that signs as
-    /// `identity` and verifies every peer. A log hosted afterwards, by any
-    /// path, gets the same before it is hosted.
-    ///
-    /// The identity is a parameter of this call rather than a second method,
-    /// because installing one half of the pair is a deployment mistake nobody
-    /// would notice: a node that verifies and does not sign is refused by every
-    /// governed peer it writes to, and a node that signs and does not verify
-    /// admits forgeries. `None` is the honest answer for an observer; it still
-    /// checks its peers.
-    ///
-    /// [`enable_discovery`]: GenericNode::enable_discovery
-    #[cfg(feature = "crypto")]
-    pub fn subscribe_to_plane(&mut self, plane: SharedPlane, identity: Option<ReplicaKeypair>) {
-        eprintln!(
-            "[{}] governance on: session {}, signing {}",
-            self.replica_id,
-            plane.read().session_id().short(),
-            identity
-                .as_ref()
-                .map_or_else(|| "off".to_owned(), |key| key.public().short())
-        );
-        self.identity = identity;
-        self.adopt_plane(plane);
-    }
-
-    /// Put every log this node hosts, now and later, under one governance
-    /// plane — the lite form, ported from `eab1c73`.
-    ///
-    /// The lite kernel holds no keys, so there is no identity to install: the
-    /// authenticator is the [`Namer`], which names operations without
-    /// attributing them.
-    #[cfg(not(feature = "crypto"))]
-    pub fn subscribe_to_plane(&mut self, plane: SharedPlane) {
-        eprintln!(
-            "[{}] governance on (lite): session {}, unsigned",
-            self.replica_id,
-            plane.read().session_id().short(),
-        );
-        self.adopt_plane(plane);
-    }
-
-    /// Hold `plane` and govern every log hosted so far with it.
-    fn adopt_plane(&mut self, plane: SharedPlane) {
-        self.governance_seen = plane.applied();
-        self.plane = Some(plane);
-        let hosted: Vec<LogId> = self.logs.keys().cloned().collect();
-        for log_id in hosted {
-            let governance = self.log_governance();
-            if let Some(log) = self.logs.get_mut(&log_id) {
-                Self::govern(&mut log.replica, governance);
-            }
-        }
-    }
-
-    /// The gate and the authenticator one hosted log runs with: the node's
-    /// plane's oracle, which shares the plane rather than copying it, and the
-    /// node's identity. `None` on an ungoverned node.
-    fn log_governance(&self) -> Option<LogGovernance<L::Update>> {
-        let plane = self.plane.as_ref()?;
-        #[cfg(feature = "crypto")]
-        let authenticator: Box<dyn EventAuthenticator<L::Update>> = Box::new(
-            self.identity
-                .clone()
-                .map_or_else(ModelSigner::verifier, ModelSigner::new),
-        );
-        #[cfg(not(feature = "crypto"))]
-        let authenticator: Box<dyn EventAuthenticator<L::Update>> = Box::new(Namer);
-        Some((plane.oracle(), authenticator))
-    }
-
-    /// Install `governance` on `replica`; nothing on an ungoverned node.
-    fn govern(replica: &mut LogReplica<L>, governance: Option<LogGovernance<L::Update>>) {
-        if let Some((oracle, authenticator)) = governance {
-            replica.set_governance(oracle, authenticator);
-        }
-    }
-
-    /// Apply one governance operation for every log this node hosts (ported
-    /// from `eab1c73`): one apply on the node's plane, then one drain of every
-    /// hosted log, since an admission may count a principal and release work
-    /// a gate was holding.
-    ///
-    /// Answers `Ok(false)` when this node has no plane, rather than failing: a
-    /// governance operation reaching an ungoverned node is a deployment being
-    /// rolled out, not an error.
-    pub fn apply_governance(&mut self, op: SignedGovOp) -> Result<bool, GovernanceError> {
-        let Some(plane) = &self.plane else {
-            return Ok(false);
-        };
-        plane.apply(op)?;
-        self.follow_governance();
-        Ok(true)
-    }
-
-    /// Drain every hosted log if governance has moved since the node last
-    /// looked (ported from `eab1c73`).
-    ///
-    /// One integer comparison on the common path, which is what makes it
-    /// affordable once per loop iteration. The drain re-asks each gate about
-    /// the operations its log is holding and the principals it is masking; it
-    /// is `O(held)` and zero on a quiet log.
-    fn follow_governance(&mut self) {
-        let Some(plane) = &self.plane else {
-            return;
-        };
-        let applied = plane.applied();
-        if applied == self.governance_seen {
-            return;
-        }
-        self.governance_seen = applied;
-        for log in self.logs.values_mut() {
-            log.replica.drain_ready();
-        }
-    }
-
-    /// What `model_node` hands discovery for a membership head: the node's
-    /// plane and signing key, `None` on an ungoverned node and on a governed
-    /// node with no key, which has nothing to sign a head with.
-    #[cfg(feature = "crypto")]
-    pub fn membership_identity(&self) -> Option<MembershipIdentity> {
-        Some(MembershipIdentity {
-            plane: self.plane.clone()?,
-            keypair: self.identity.clone()?,
-        })
     }
 
     /// Note that an id was seen on a frame for a log this node does not host.
@@ -2390,11 +1904,6 @@ where
             log.binding = Some(binding);
         }
         if let (true, Some(descriptor)) = (created, &descriptor) {
-            #[cfg(feature = "crypto")]
-            if let Err(error) = self.open_history(&log_id) {
-                self.logs.remove(&log_id);
-                return Err(RegisterRefused::History(error.to_string()));
-            }
             for op in register(&log_id, descriptor) {
                 let result = self.apply_op_to(&log_id, op);
                 if !result.success {
@@ -3068,7 +2577,7 @@ where
         // from a healthy peer, because everything it needs has already been
         // pruned.
         //
-        // It does not ask *here*, though. `poll_state_transfer` owns the
+        // It does not ask *here*, though. `retry_state_transfer` owns the
         // choice of donor and runs on every pass of the loop, so a new link
         // only has to exist; asking from both places is what used to make a
         // joiner receive one full transfer per peer and then a second round of
@@ -3105,13 +2614,11 @@ where
         }
     }
 
-    /// Ask `peer` for everything of `log_id`, compacted state included, under
-    /// `nonce`, which the caller has made the log's outstanding request.
-    fn request_state_transfer(&mut self, log_id: &LogId, peer: &PeerId, nonce: [u8; 32]) {
-        let msg = TransportMessage::StateRequestFrame {
+    /// Ask `peer` for everything of `log_id`, compacted state included.
+    fn request_state_transfer(&mut self, log_id: &LogId, peer: &PeerId) {
+        let msg = TransportMessage::StateRequest {
             id: self.replica_id.clone(),
             log_id: log_id.clone(),
-            nonce,
         };
         if let Err(e) = self.transport.send(peer, msg) {
             eprintln!(
@@ -3130,12 +2637,7 @@ where
     /// Adopting a snapshot is a replace, not a merge, so serving one would
     /// discard them silently. Refusing costs the requester one round trip and
     /// gives phase 3 a defined starting point.
-    fn state_response_for(
-        &self,
-        requester: &str,
-        log_id: &LogId,
-        nonce: [u8; 32],
-    ) -> TransportMessage<L::Update> {
+    fn state_response_for(&self, requester: &str, log_id: &LogId) -> TransportMessage<L::Update> {
         let Some(log) = self.logs.get(log_id) else {
             // Not a joiner of anything held here. Stamped with the default
             // log — the transport's contract is "the log the donor hosts" —
@@ -3229,138 +2731,19 @@ where
         // next touch. A requester that never adopts this answer stays a silent
         // member and holds stability for good, as any silent member does.
         lock_interner(&self.interner).intern(&requester.into());
-        let snapshot = log.replica.snapshot();
-        let payload = LogPayload::encode(exported, &raw);
-        // A governed donor with a key signs the exact bytes it sends (DT.20);
-        // any other answer is unsigned and travels as the unsigned frame.
-        match self.sign_transfer(requester, nonce, log_id, log, &snapshot, &raw) {
-            Some((statement, signature, snapshot_bytes)) => {
-                TransportMessage::StateResponseFrame(StateFrame {
-                    statement: Some(statement),
-                    signature: Some(signature),
-                    snapshot_bytes,
-                    log: payload.to_wire(),
-                    log_id: ours,
-                })
-            }
-            None => TransportMessage::StateResponse {
-                snapshot,
-                log: payload,
-                log_id: ours,
-            },
+        TransportMessage::StateResponse {
+            snapshot: log.replica.snapshot(),
+            log: LogPayload::encode(exported, &raw),
+            log_id: ours,
         }
     }
 
-    /// The statement a governed donor with a key signs about one transfer, its
-    /// signature, and the exact snapshot text it covers (DT.20, note 28
-    /// section 3.4): every field taken here, in the pass that took the
-    /// snapshot, after the requester was interned.
-    ///
-    /// `None`, and the answer travels unsigned, on an ungoverned node, on a
-    /// governed node with no key, and for a requester or a member whose id is
-    /// not a principal key: there is no statement to make about those, and a
-    /// governed joiner refuses an unsigned answer.
-    #[cfg(feature = "crypto")]
-    fn sign_transfer(
-        &self,
-        requester: &str,
-        nonce: [u8; 32],
-        log_id: &LogId,
-        log: &HostedLog<L>,
-        snapshot: &StateSnapshot<L::Update>,
-        log_bytes: &[u8],
-    ) -> Option<(Vec<u8>, Vec<u8>, String)> {
-        let plane = self.plane.as_ref()?;
-        let identity = self.identity.as_ref()?;
-        // The snapshot travels as the exact text this node hashes (note 28
-        // section 3.5), so it is serialized once, here, and never again.
-        let snapshot_bytes = serde_json::to_string(snapshot).ok()?;
-        let (snapshot_sha256, snapshot_len) = digest_of(snapshot_bytes.as_bytes());
-        let (log_sha256, log_len) = digest_of(log_bytes);
-        let gref = plane.gref();
-        let statement = TransferStatement {
-            requester: key_bytes_of(requester)?,
-            donor: *identity.public().as_bytes(),
-            nonce,
-            log_id: log_id.as_str().to_owned(),
-            // What the donor's own log retains, read through the
-            // application's hook; zeros when it has none, which no joiner's
-            // header check accepts.
-            rules_digest: self
-                .transfer_header_fn
-                .and_then(|hook| hook(log.replica.log()).retained_rules_digest)
-                .unwrap_or([0; 32]),
-            session: *plane.read().session_id().as_hash().as_bytes(),
-            donor_heads: gref.heads().iter().map(|head| *head.as_bytes()).collect(),
-            frontier: frontier_of(snapshot)?,
-            snapshot_sha256,
-            snapshot_len,
-            log_sha256,
-            log_len,
-        };
-        let bytes = statement.to_bytes();
-        let signature = identity.sign(&bytes).to_bytes().to_vec();
-        Some((bytes, signature, snapshot_bytes))
-    }
-
-    /// The lite build holds no keys, so its answers travel unsigned.
-    #[cfg(not(feature = "crypto"))]
-    fn sign_transfer(
-        &self,
-        _requester: &str,
-        _nonce: [u8; 32],
-        _log_id: &LogId,
-        _log: &HostedLog<L>,
-        _snapshot: &StateSnapshot<L::Update>,
-        _log_bytes: &[u8],
-    ) -> Option<(Vec<u8>, Vec<u8>, String)> {
-        None
-    }
-
-    /// A state response for a hosted log, as it arrived from `from`.
-    ///
-    /// An ungoverned node adopts as before DT.20: whatever answer arrives for
-    /// a log with no history, subject to the guards of [`Self::adopt_state`].
-    /// A governed node first runs steps 1 to 12 of note 28 section 3.6
-    /// ([`Self::verify_transfer`]) and refuses on the first that fails,
-    /// changing nothing but the refusal count and writing nothing: the retry
-    /// timer, not the refusal, sends the next request.
-    fn receive_state(&mut self, log_id: &LogId, from: &PeerId, frame: StateFrame) {
-        let Some(import) = self.import_log else {
-            eprintln!(
-                "[{}] {} sent a state transfer but this replica cannot accept one",
-                self.replica_id, from
-            );
-            return;
-        };
-        if self.plane.is_some() {
-            match self.verify_transfer(log_id, from, &frame, import) {
-                Ok((snapshot, state)) => self.adopt_state(log_id, from, snapshot, state),
-                Err(reason) => self.refuse_transfer(log_id, from, reason),
-            }
-            return;
-        }
-        match frame.into_unsigned() {
-            Ok((snapshot, log, _)) => self.receive_unsigned_state(log_id, from, snapshot, log),
-            Err(_) => {
-                eprintln!(
-                    "[{}] could not read the state transfer {} sent; falling back to a delta sync",
-                    self.replica_id, from
-                );
-                self.request_delta_sync(log_id, from);
-            }
-        }
-    }
-
-    /// An answer with no statement, as the in-process `StateResponse` holds
-    /// it. A governed node refuses it: it names no nonce, so it answers no
-    /// request (note 28 section 3.6 step 1). An ungoverned node adopts it as
-    /// before DT.20.
-    fn receive_unsigned_state(
+    /// Install a donor's state for `log_id`, or explain why not.
+    fn adopt_state(
         &mut self,
         log_id: &LogId,
         from: &PeerId,
-        snapshot: StateSnapshot<L::Update>,
+        snapshot: moirai_protocol::broadcast::tcsb::StateSnapshot<L::Update>,
         payload: LogPayload,
     ) {
         let Some(import) = self.import_log else {
@@ -3370,258 +2753,6 @@ where
             );
             return;
         };
-        if self.plane.is_some() {
-            self.refuse_transfer(log_id, from, TransferRefusal::Unsolicited);
-            return;
-        }
-        match payload
-            .decode_within(MAX_STATE_TRANSFER_LOG_BYTES as u64)
-            .and_then(|value| snapshot.resolver().with_members(|| import(value)))
-        {
-            Some(state) => self.adopt_state(log_id, from, snapshot, state),
-            None => {
-                eprintln!(
-                    "[{}] could not decode the log {} sent; falling back to a delta sync",
-                    self.replica_id, from
-                );
-                self.request_delta_sync(log_id, from);
-            }
-        }
-    }
-
-    /// The log a frame carries, parsed from its exact bytes and imported,
-    /// detached, against the snapshot's members.
-    fn import_transferred(
-        frame: &StateFrame,
-        snapshot: &StateSnapshot<L::Update>,
-        import: fn(serde_json::Value) -> Option<L>,
-    ) -> Option<L> {
-        let bytes = frame.log_bytes(MAX_STATE_TRANSFER_LOG_BYTES as u64)?;
-        let value = crate::json_decode::decode(&bytes)
-            .map_err(|e| eprintln!("Refusing an unreadable transferred log: {e}"))
-            .ok()?;
-        snapshot.resolver().with_members(|| import(value))
-    }
-
-    /// Steps 1 to 12 of note 28 section 3.6, in that order, on a governed
-    /// node: the answer to this node's own request, from the asked donor,
-    /// signed by it over these exact bytes, for this log and this session,
-    /// whose content agrees with the statement, the document's header and
-    /// this node's plane. Nothing is installed or interned: the snapshot and
-    /// the log come back detached, for [`Self::adopt_state`] to install.
-    fn verify_transfer(
-        &self,
-        log_id: &LogId,
-        from: &PeerId,
-        frame: &StateFrame,
-        import: fn(serde_json::Value) -> Option<L>,
-    ) -> Result<(StateSnapshot<L::Update>, L), TransferRefusal> {
-        let (Some(plane), Some(log)) = (self.plane.as_ref(), self.logs.get(log_id)) else {
-            return Err(TransferRefusal::Unsolicited);
-        };
-        let transfer = &log.transfer;
-        let statement = frame
-            .statement
-            .as_deref()
-            .and_then(TransferStatement::from_bytes);
-
-        // 1. The nonce, with revision 3's precedence. (a), a log this node
-        //    does not host, never reaches here: it is counted in
-        //    `frames_not_hosted`. An answer with no statement names no nonce.
-        let nonce = statement.as_ref().map(|statement| statement.nonce);
-        if nonce.is_some() && nonce == transfer.last_consumed {
-            return Err(TransferRefusal::StaleNonce);
-        }
-        let Some((asked, outstanding)) = transfer.outstanding() else {
-            return Err(TransferRefusal::Unsolicited);
-        };
-        // (f) An answer that carries no readable statement, while a request
-        //     is outstanding, names no nonce, so it answers no request this
-        //     node sent: `unsolicited` (DT.14), never `bad_signature`, which
-        //     is step 5's verdict on a statement that is there.
-        let Some(statement) = statement else {
-            return Err(TransferRefusal::Unsolicited);
-        };
-        if statement.nonce != outstanding {
-            return Err(if transfer.retired.contains(&statement.nonce) {
-                TransferRefusal::StaleNonce
-            } else {
-                TransferRefusal::Unsolicited
-            });
-        }
-
-        // 2. The asked donor, the requester, the log.
-        if *from != asked || key_bytes_of(&asked) != Some(statement.donor) {
-            return Err(TransferRefusal::WrongDonor);
-        }
-        if key_bytes_of(&self.replica_id) != Some(statement.requester) {
-            return Err(TransferRefusal::WrongRequester);
-        }
-        if statement.log_id != log_id.as_str() {
-            return Err(TransferRefusal::WrongLog);
-        }
-
-        // 3. The session this node's plane was built from.
-        if statement.session != *plane.read().session_id().as_hash().as_bytes() {
-            return Err(TransferRefusal::WrongSession);
-        }
-
-        // 4. The donor is a writer at this node's current heads.
-        if !plane.read().admits_principal(&asked) {
-            return Err(TransferRefusal::DonorNotAdmitted);
-        }
-
-        // 5. The donor's signature over the statement bytes as carried.
-        Self::verify_statement_signature(
-            &statement.donor,
-            frame.statement.as_deref().unwrap_or_default(),
-            frame.signature.as_deref(),
-        )?;
-
-        // 6. The exact snapshot bytes.
-        if digest_of(frame.snapshot_bytes.as_bytes())
-            != (statement.snapshot_sha256, statement.snapshot_len)
-        {
-            return Err(TransferRefusal::SnapshotMismatch);
-        }
-
-        // 7. The exact uncompressed log bytes, inflated under the bound.
-        let log_bytes = frame
-            .log_bytes(MAX_STATE_TRANSFER_LOG_BYTES as u64)
-            .ok_or(TransferRefusal::LogMismatch)?;
-        if digest_of(&log_bytes) != (statement.log_sha256, statement.log_len) {
-            return Err(TransferRefusal::LogMismatch);
-        }
-
-        // 8. Both parse, from those same bytes, into detached values.
-        let snapshot: StateSnapshot<L::Update> =
-            crate::json_decode::decode(frame.snapshot_bytes.as_bytes())
-                .map_err(|_| TransferRefusal::Unreadable)?;
-        let state = Self::import_transferred(frame, &snapshot, import)
-            .ok_or(TransferRefusal::Unreadable)?;
-
-        // 9. The header, the rules and the table, through the application's
-        //    hook on the detached log. No hook, no transfer: the header cannot
-        //    be read, which the code set names `wrong_header_id`.
-        let Some(hook) = self.transfer_header_fn else {
-            eprintln!(
-                "[{}] no transfer header hook is set; a governed node cannot check a transfer's header",
-                self.replica_id
-            );
-            return Err(TransferRefusal::WrongHeaderId);
-        };
-        let header = hook(&state);
-        if header.document_id.as_deref() != Some(log_id.as_str()) {
-            return Err(TransferRefusal::WrongHeaderId);
-        }
-        match (header.retained_rules_digest, header.header_rules_digest) {
-            (Some(retained), Some(named))
-                if retained == named && retained == statement.rules_digest => {}
-            _ => return Err(TransferRefusal::RulesMismatch),
-        }
-        //    And the rules digest the join was registered under, when the
-        //    join named one (DT.14): a joiner that asked for a document under
-        //    other rules does not take this one. A registered key that is not
-        //    a rules digest cannot be compared, and is refused the same way.
-        if let Some(registered) = log.binding.as_ref().and_then(|b| b.key.as_deref()) {
-            if key_bytes_of(registered) != Some(statement.rules_digest) {
-                return Err(TransferRefusal::RulesMismatch);
-            }
-        }
-        if !header.table_matches {
-            return Err(TransferRefusal::TableMismatch);
-        }
-
-        // 10. The frontier, from the snapshot's donor row.
-        if frontier_of(&snapshot) != Some(statement.canonical_frontier()) {
-            return Err(TransferRefusal::FrontierMismatch);
-        }
-
-        // 11. The effective mask, read as adoption reads it (an entry the
-        //     list does not reach is counted), counts no row but this node's
-        //     own and those this node's plane counts at its heads: its
-        //     writers and, under DT.40's R1m-f-p, its pending invitees.
-        {
-            let governance = plane.read();
-            let resolver = snapshot.resolver();
-            let admitted = snapshot.admitted();
-            for i in 0..resolver.len() {
-                let counted = admitted.get(i).copied().unwrap_or(true);
-                let Some(id) = resolver.resolve(ReplicaIdx(i)) else {
-                    return Err(TransferRefusal::Unreadable);
-                };
-                if counted
-                    && id.as_ref() != self.replica_id
-                    && !governance.counts_principal(id.as_ref())
-                {
-                    return Err(TransferRefusal::MaskDisagrees);
-                }
-            }
-        }
-
-        // 12. Every suffix event under DT.18's v2 domain, with this log's id.
-        if log.replica.refuted_in_suffix(&snapshot) > 0 {
-            return Err(TransferRefusal::SuffixSignature);
-        }
-        Ok((snapshot, state))
-    }
-
-    /// Step 5: Ed25519 (pure) under `donor`'s key over `statement`.
-    #[cfg(feature = "crypto")]
-    fn verify_statement_signature(
-        donor: &[u8; 32],
-        statement: &[u8],
-        signature: Option<&[u8]>,
-    ) -> Result<(), TransferRefusal> {
-        let key = PublicKey::from_bytes(donor, "a transfer statement's donor")
-            .map_err(|_| TransferRefusal::BadSignature)?;
-        let signature: [u8; 64] = signature
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(TransferRefusal::BadSignature)?;
-        if key.verify(statement, &Signature::from_bytes(&signature)) {
-            Ok(())
-        } else {
-            Err(TransferRefusal::BadSignature)
-        }
-    }
-
-    /// The lite build verifies no signature, so a governed lite joiner
-    /// adopts no transfer (note 28 section 3.6; DT.20 R8).
-    #[cfg(not(feature = "crypto"))]
-    fn verify_statement_signature(
-        _donor: &[u8; 32],
-        _statement: &[u8],
-        _signature: Option<&[u8]>,
-    ) -> Result<(), TransferRefusal> {
-        Err(TransferRefusal::BadSignature)
-    }
-
-    /// Count a refused transfer and wait: nothing is installed, interned,
-    /// consumed or retired, and nothing is sent (note 28 section 3.6).
-    fn refuse_transfer(&mut self, log_id: &LogId, from: &PeerId, reason: TransferRefusal) {
-        let Some(log) = self.logs.get_mut(log_id) else {
-            return;
-        };
-        *log.transfer_refused.entry(reason.as_str()).or_insert(0) += 1;
-        eprintln!(
-            "[{}] refused {}'s state transfer for log {}: {}",
-            self.replica_id,
-            from,
-            log_id,
-            reason.as_str()
-        );
-    }
-
-    /// Install a donor's state for `log_id`, or explain why not: step 13's
-    /// guards, each with its fallback to a delta sync, then step 14 (note 28
-    /// section 3.6), which consumes the outstanding request.
-    fn adopt_state(
-        &mut self,
-        log_id: &LogId,
-        from: &PeerId,
-        snapshot: StateSnapshot<L::Update>,
-        state: L,
-    ) {
         let Some(log) = self.logs.get(log_id) else {
             return;
         };
@@ -3665,38 +2796,41 @@ where
             self.request_delta_sync(log_id, from);
             return;
         }
-        let members = snapshot.resolver().len();
-        let Some(log) = self.logs.get_mut(log_id) else {
-            return;
-        };
-        if let Err(refused) = log.replica.try_adopt(snapshot, state) {
-            eprintln!(
-                "[{}] did not adopt {}'s state for log {}: {}; falling back to a \
-                 delta sync",
-                self.replica_id, from, log_id, refused
-            );
-            self.request_delta_sync(log_id, from);
-            return;
+        match payload
+            .decode_within(MAX_STATE_TRANSFER_LOG_BYTES as u64)
+            .and_then(|value| snapshot.resolver().with_members(|| import(value)))
+        {
+            Some(state) => {
+                let members = snapshot.resolver().len();
+                let Some(log) = self.logs.get_mut(log_id) else {
+                    return;
+                };
+                log.replica.adopt(snapshot, state);
+                let stability = log.replica.stability();
+                eprintln!(
+                    "[{}] adopted state from {} for log {}: {} members, stable prefix {}, {} events above it",
+                    self.replica_id,
+                    from,
+                    log_id,
+                    members,
+                    stability.stable_prefix,
+                    stability.retained,
+                );
+                // The snapshot is a point in time, and `adopt` discards
+                // whatever this log had buffered before it. A delta sync
+                // closes both gaps in one round trip.
+                self.request_delta_sync(log_id, from);
+            }
+            None => {
+                eprintln!(
+                    "[{}] could not decode the log {} sent; falling back to a delta sync",
+                    self.replica_id, from
+                );
+                self.request_delta_sync(log_id, from);
+            }
         }
-        // Installed with its bookkeeping in this one step, every row seated
-        // from this node's own plane by `adopt`; the request is consumed and
-        // its nonce kept as the last consumed one (note 28 section 3.3).
-        log.transfer.consume();
-        let stability = log.replica.stability();
-        eprintln!(
-            "[{}] adopted state from {} for log {}: {} members, stable prefix {}, {} events above it",
-            self.replica_id,
-            from,
-            log_id,
-            members,
-            stability.stable_prefix,
-            stability.retained,
-        );
-        // The snapshot is a point in time, and `adopt` discards whatever this
-        // log had buffered before it. A delta sync closes both gaps in one
-        // round trip.
-        self.request_delta_sync(log_id, from);
     }
+
     /// Connect to known peers, then pull history from each new link.
     ///
     /// The pull is what makes a late joiner work. `Hello` travels dialer ->
@@ -3828,49 +2962,6 @@ where
     /// of the event loop; `None` when this node does not host the log.
     fn state_read(&self, log_id: &LogId) -> Option<StateRead> {
         self.read_with(log_id, self.query_fn)
-    }
-
-    /// One capture's reads, in this one call (DT.16): the state, the
-    /// delivered frontier of the same log, the binding's rules digest, and the
-    /// plane's session and heads. `None` when this node does not host the log.
-    #[cfg(feature = "crypto")]
-    fn capture_read(&self, log_id: &LogId) -> Option<CaptureRead> {
-        let read = self.state_read(log_id)?;
-        let log = self.logs.get(log_id)?;
-        let frontier = log.replica.delivered_frontier();
-        let rules_digest = match self.bound_descriptor(log_id)? {
-            BoundDescriptor::Key(key) => Some(key),
-            // A captured default log gets its rules from its Install rather
-            // than registration, exactly as its history checkpoint does.
-            BoundDescriptor::Unbound if self.histories.contains_key(log_id) => self
-                .transfer_header_fn
-                .and_then(|hook| hook(log.replica.log()).retained_rules_digest)
-                .map(|rules| crate::version::hex(&rules)),
-            _ => None,
-        };
-        let (session, heads) = match &self.plane {
-            Some(plane) => {
-                let plane = plane.read();
-                (
-                    Some(plane.session_id().as_hash().to_string()),
-                    plane
-                        .gref()
-                        .heads()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                )
-            }
-            None => (None, Vec::new()),
-        };
-        Some(CaptureRead {
-            state: read.state,
-            frontier,
-            rules_digest,
-            session,
-            heads,
-            signer: self.identity.clone(),
-        })
     }
 
     /// The identified read of one log, taken as [`Self::state_read`] takes
@@ -4083,41 +3174,17 @@ where
     /// Apply an operation to the log named `log_id` and record it, and hand
     /// back the event it became for the caller to broadcast; or the reason it
     /// was refused, in which case nothing was applied.
-    ///
-    /// On a governed node the operation declares both contexts it is issued
-    /// under, as `eab1c73`'s `apply_op` did: the plane's current heads and the
-    /// log's causal frontier. [`LogReplica::send`] stamps an empty governance
-    /// cut, which a governed receiver can neither resolve nor fetch, and which
-    /// reads as concurrent with every revocation. An ungoverned node keeps that
-    /// path exactly.
     fn apply_local(
         &mut self,
         log_id: &LogId,
         op: L::Update,
     ) -> Result<EventMessage<L::Update>, String> {
-        // Taken, and owned, before the log is borrowed, so the plane's read
-        // lock is released before the gate this operation passes takes it.
-        let cut = self.plane.as_ref().map(SharedPlane::gref);
         let Some(log) = self.logs.get_mut(log_id) else {
             return Err(format!("log {log_id} is not hosted here"));
         };
-        let sent = match cut {
-            Some(gref) => {
-                let predecessors = log.replica.causal_frontier();
-                log.replica.send_in_context(op.clone(), gref, predecessors)
-            }
-            None => log.replica.send(op.clone()),
-        };
-        let event_msg = match sent {
+        let event_msg = match log.replica.send(op.clone()) {
             Ok(event_msg) => event_msg,
-            // DT.40, the readiness contract: this principal's first operation
-            // in this log waits for a member's operation that counts it.
-            Err(IssueError::NotReady(refused)) => {
-                return Err(format!(
-                    "model {log_id} is not ready for this node's first write: {refused}"
-                ));
-            }
-            Err(IssueError::Rejected(rejection)) => {
+            Err(rejection) => {
                 // A pending binding is the one refusal whose reason this node
                 // knows without reading the log: it joined the model under a
                 // metamodel it holds no descriptor for, and nothing can be
@@ -4215,17 +3282,10 @@ where
     /// [`apply_op_to`]: GenericNode::apply_op_to
     pub fn handle_transport_message(&mut self, from: PeerId, msg: TransportMessage<L::Update>) {
         match msg {
-            // A model frame's missing governance is asked before the frame is
-            // handed over, because the log takes the message by value, and
-            // asked of `from` because it is the one peer known to hold it: it
-            // applied the declared cut before it could issue under it.
             TransportMessage::Event { event } => match self.logs.get_mut(event.log_id()) {
                 Some(log) => {
-                    let missing =
-                        Self::missing_governance_for(self.plane.as_ref(), event.event().gref());
                     log.operation_log.push(event.event().op().clone());
                     log.replica.receive(event);
-                    self.ask_for_governance(&from, missing);
                 }
                 None => {
                     self.frames_not_hosted += 1;
@@ -4235,12 +3295,10 @@ where
             },
             TransportMessage::Batch { batch } => match self.logs.get_mut(batch.log_id()) {
                 Some(log) => {
-                    let missing = Self::missing_governance_in(self.plane.as_ref(), &batch);
                     for event in batch.batch().events() {
                         log.operation_log.push(event.op().clone());
                     }
                     log.replica.receive_batch(batch);
-                    self.ask_for_governance(&from, missing);
                 }
                 None => {
                     self.frames_not_hosted += 1;
@@ -4249,35 +3307,12 @@ where
                 }
             },
             TransportMessage::SyncRequest { since } => {
-                let log_id = since.log_id().clone();
                 let Some(log) = self.logs.get_mut(since.log_id()) else {
                     self.frames_not_hosted += 1;
+                    let log_id = since.log_id().clone();
                     self.note_not_hosted(&log_id);
                     return;
                 };
-                // Compare by replica id before pull consumes the request:
-                // the peer may hold a third party's events we have not delivered.
-                let mut needs_sync = false;
-                // Fresh joiners leave the choice of donor to state transfer,
-                // just as request_sync does, instead of importing a delta.
-                if self.import_log.is_none() || !log.has_no_history() {
-                    let frontier: BTreeMap<_, _> =
-                        log.replica.delivered_frontier().into_iter().collect();
-                    let version = since.since().version();
-                    for (idx, seq) in version.iter() {
-                        let Some(id) = version.resolver().resolve(idx) else {
-                            continue;
-                        };
-                        if seq > frontier.get(id.as_ref()).copied().unwrap_or(0) {
-                            let asked = log.ask_back_frontiers.entry(from.clone()).or_default();
-                            let last = asked.entry(id.to_string()).or_default();
-                            if seq > *last {
-                                *last = seq;
-                                needs_sync = true;
-                            }
-                        }
-                    }
-                }
                 let batch = log.replica.pull(since);
                 let response = TransportMessage::Batch { batch };
                 if let Err(e) = self.transport.send(&from, response) {
@@ -4286,26 +3321,13 @@ where
                         self.replica_id, from, e
                     );
                 }
-                // Send the batch first so the peer catches up before deciding
-                // whether it needs to ask back. Remembered leads also end the
-                // exchange if pruned or held events cannot close the gap.
-                if needs_sync {
-                    self.request_delta_sync(&log_id, &from);
-                }
             }
             TransportMessage::StateRequest { id, log_id } => {
-                let nonce = [0; 32];
-                self.handle_transport_message(
-                    from,
-                    TransportMessage::StateRequestFrame { id, log_id, nonce },
-                );
-            }
-            TransportMessage::StateRequestFrame { id, log_id, nonce } => {
                 if !self.logs.contains_key(&log_id) {
                     self.frames_not_hosted += 1;
                     self.note_not_hosted(&log_id);
                 }
-                let response = self.state_response_for(&id, &log_id, nonce);
+                let response = self.state_response_for(&id, &log_id);
                 if let Err(e) = self.transport.send(&from, response) {
                     eprintln!(
                         "[{}] Failed to answer the state request from {}: {}",
@@ -4323,17 +3345,7 @@ where
                 // that predates the check, or a misrouted frame, must not make
                 // this node adopt a log it does not host.
                 if self.logs.contains_key(&log_id) {
-                    self.receive_unsigned_state(&log_id, &from, snapshot, log);
-                } else {
-                    self.frames_not_hosted += 1;
-                    self.note_not_hosted(&log_id);
-                }
-            }
-            TransportMessage::StateResponseFrame(frame) => {
-                // As above.
-                let log_id = frame.log_id.clone();
-                if self.logs.contains_key(&log_id) {
-                    self.receive_state(&log_id, &from, frame);
+                    self.adopt_state(&log_id, &from, snapshot, log);
                 } else {
                     self.frames_not_hosted += 1;
                     self.note_not_hosted(&log_id);
@@ -4363,16 +3375,10 @@ where
                         .map(|(id, _)| id.clone())
                         .collect()
                 };
-                //
-                // Not on a governed node, whose request ends only by adoption
-                // or by its retry timer (DT.20, note 28 section 3.3): this
-                // frame is unauthenticated, and any forwarder could send it to
-                // cancel a join.
-                let governed = self.plane.is_some();
                 for log_id in &waiting {
                     if let Some(log) = self.logs.get_mut(log_id) {
-                        if !governed && log.transfer.donor.as_deref() == Some(from.as_str()) {
-                            log.transfer.retire(false);
+                        if log.transfer.donor.as_deref() == Some(from.as_str()) {
+                            log.transfer.donor = None;
                         }
                     }
                     self.request_delta_sync(log_id, &from);
@@ -4385,233 +3391,8 @@ where
             TransportMessage::Goodbye { id } => {
                 eprintln!("[{}] Peer disconnected: {}", self.replica_id, id);
             }
-            // The three governance arms, written out rather than left to the
-            // catch-all below: a variant that falls to it compiles clean and
-            // does nothing.
-            TransportMessage::Governance { op } => {
-                self.absorb_governance(&from, vec![*op]);
-            }
-            TransportMessage::GovernanceResponse { ops } => {
-                self.absorb_governance(&from, ops);
-            }
-            TransportMessage::GovernanceRequest { missing } => {
-                self.serve_governance(&from, &missing);
-            }
             _ => {}
         }
-    }
-
-    /// Take a peer's governance operations, once, for every hosted log
-    /// (ported from `eab1c73`).
-    ///
-    /// One merge rather than one apply per operation: a peer's suffix arrives
-    /// in whatever order it was gossiped in, and the merge parks what cannot
-    /// be placed yet instead of refusing it. Then one drain of every hosted
-    /// log, since applying is what lifts a hold. Whatever the merge still names
-    /// as missing goes back to the peer that sent the frame, the only peer
-    /// known to hold it.
-    ///
-    /// A frame above [`MAX_GOVERNANCE_BATCH`] is refused whole before anything
-    /// is merged. Nothing at all on an ungoverned node.
-    fn absorb_governance(&mut self, from: &PeerId, ops: Vec<SignedGovOp>) {
-        let Some(plane) = self.plane.clone() else {
-            return;
-        };
-        if ops.len() > MAX_GOVERNANCE_BATCH {
-            eprintln!(
-                "[{}] {} sent {} governance operations in one frame; the bound is {}",
-                self.replica_id,
-                from,
-                ops.len(),
-                MAX_GOVERNANCE_BATCH
-            );
-            return;
-        }
-        let merged = plane.merge(ops);
-        if !merged.refused().is_empty() {
-            eprintln!(
-                "[{}] {} sent {} governance operations that can never be placed",
-                self.replica_id,
-                from,
-                merged.refused().len()
-            );
-        }
-        self.follow_governance();
-        self.ask_for_governance(from, merged.missing().to_vec());
-    }
-
-    /// Answer a peer's governance fetch with the operations this node's plane
-    /// holds (ported from `eab1c73`).
-    ///
-    /// Silence for the ones it does not: a node cannot serve what it has not
-    /// applied, and the requester asks the next peer rather than being told a
-    /// hash does not exist, which would be a claim about the whole cluster made
-    /// from one node's cut.
-    fn serve_governance(&mut self, from: &PeerId, wanted: &[GovHash]) {
-        let Some(plane) = &self.plane else {
-            return;
-        };
-        if wanted.len() > MAX_GOVERNANCE_BATCH {
-            eprintln!(
-                "[{}] {} asked for {} governance operations; the bound is {}",
-                self.replica_id,
-                from,
-                wanted.len(),
-                MAX_GOVERNANCE_BATCH
-            );
-            return;
-        }
-        let ops = plane.hold_of(wanted);
-        if ops.is_empty() {
-            return;
-        }
-        if let Err(e) = self
-            .transport
-            .send(from, TransportMessage::GovernanceResponse { ops })
-        {
-            eprintln!(
-                "[{}] Failed to answer the governance request from {}: {}",
-                self.replica_id, from, e
-            );
-        }
-    }
-
-    /// Ask one peer for governance operations this node is missing. A no-op on
-    /// the empty list, which is the common path.
-    fn ask_for_governance(&mut self, from: &PeerId, missing: Vec<GovHash>) {
-        if missing.is_empty() {
-            return;
-        }
-        if let Err(e) = self
-            .transport
-            .send(from, TransportMessage::GovernanceRequest { missing })
-        {
-            eprintln!(
-                "[{}] Failed to ask {} for the governance a held operation names: {}",
-                self.replica_id, from, e
-            );
-        }
-    }
-
-    /// `POST /api/governance` (DT.21; note 28 section 4.3): one result per
-    /// operation, in input order, each from [`governance_api::submit`]. An
-    /// operation this submission inserted drains every hosted log and is
-    /// broadcast once, as `Governance { op }`, to every connected peer; the
-    /// hashes parked operations wait for are asked of every connected peer,
-    /// once per submission. `None` on a node without a plane.
-    pub(crate) fn submit_governance(&mut self, ops: Vec<Submitted>) -> Option<serde_json::Value> {
-        let plane = self.plane.clone()?;
-        let mut results = Vec::with_capacity(ops.len());
-        let mut wanted: BTreeSet<GovHash> = BTreeSet::new();
-        for submitted in ops {
-            let door = governance_api::submit(&plane, submitted);
-            if let Some(op) = door.inserted {
-                self.follow_governance();
-                if let Err(e) = self
-                    .transport
-                    .broadcast(TransportMessage::Governance { op: Box::new(op) })
-                {
-                    eprintln!(
-                        "[{}] Failed to broadcast a governance operation: {}",
-                        self.replica_id, e
-                    );
-                }
-            }
-            wanted.extend(door.missing);
-            results.push(door.result);
-        }
-        if !wanted.is_empty() {
-            let wanted: Vec<GovHash> = wanted.into_iter().collect();
-            let connected: Vec<PeerId> = self
-                .transport
-                .peers()
-                .into_iter()
-                .filter(|peer| peer.status == crate::transport::PeerStatus::Connected)
-                .map(|peer| peer.id)
-                .collect();
-            for peer in &connected {
-                for chunk in wanted.chunks(MAX_GOVERNANCE_BATCH) {
-                    self.ask_for_governance(peer, chunk.to_vec());
-                }
-            }
-        }
-        Some(json!({ "results": results }))
-    }
-
-    /// Sign only after the loop has claimed the request, at its current heads.
-    /// Keep the door's result intact and add the signed operation's hash.
-    #[cfg(feature = "crypto")]
-    fn admin_governance(&mut self, op: GovOp) -> Result<Option<serde_json::Value>, &'static str> {
-        let key = self
-            .governance_admin
-            .as_ref()
-            .ok_or("admin-key-not-configured")?;
-        let Some(plane) = &self.plane else {
-            return Ok(None);
-        };
-        let op = SignedGovOp::sign(op, plane.gref().heads().to_vec(), key);
-        let hash = op.hash().to_string();
-        Ok(self.submit_governance(vec![Ok(op)]).map(|mut submission| {
-            let mut result = submission["results"][0].take();
-            result["hash"] = json!(hash);
-            result
-        }))
-    }
-
-    /// `GET /api/governance` (DT.21; note 28 section 4.4), from one pass of
-    /// the event loop: the plane's view, and per hosted log what its gate
-    /// holds and how many operations it refused as refuted. `None` on a node
-    /// without a plane.
-    fn governance_view(&self) -> Option<serde_json::Value> {
-        let plane = self.plane.as_ref()?;
-        let mut held = serde_json::Map::new();
-        let mut refuted = serde_json::Map::new();
-        for (log_id, log) in &self.logs {
-            let counts: Vec<serde_json::Value> = log
-                .replica
-                .held_by_origin()
-                .into_iter()
-                .map(|(principal, count)| json!({ "principal": principal, "count": count }))
-                .collect();
-            held.insert(log_id.as_str().to_owned(), json!(counts));
-            refuted.insert(
-                log_id.as_str().to_owned(),
-                json!(log.replica.refuted_refusals()),
-            );
-        }
-        Some(governance_api::view(
-            &plane.read(),
-            &self.replica_id,
-            serde_json::Value::Object(held),
-            serde_json::Value::Object(refuted),
-        ))
-    }
-
-    /// What a declared governance cut names that `plane` lacks: empty for an
-    /// ungoverned node and for a cut that resolves.
-    fn missing_governance_for(plane: Option<&SharedPlane>, gref: &Gref) -> Vec<GovHash> {
-        plane.map_or_else(Vec::new, |plane| plane.missing(gref))
-    }
-
-    /// The same question over a batch, answered once for the whole frame and
-    /// deduplicated: a batch is usually one writer's suffix, every operation in
-    /// it declaring the same cut, and a peer is asked for each hash once.
-    fn missing_governance_in(
-        plane: Option<&SharedPlane>,
-        batch: &BatchMessage<L::Update>,
-    ) -> Vec<GovHash> {
-        let Some(plane) = plane else {
-            return Vec::new();
-        };
-        let mut missing: Vec<GovHash> = batch
-            .batch()
-            .events()
-            .iter()
-            .flat_map(|event| plane.missing(event.gref()))
-            .collect();
-        missing.sort_unstable();
-        missing.dedup();
-        missing
     }
 
     /// Keep the operation behind `event`, so a delivery record can be joined
@@ -4732,11 +3513,6 @@ where
 
     /// Run the main event loop.
     pub fn run(&mut self) {
-        self.run_until(&AtomicBool::new(false));
-    }
-
-    /// Run until a host requests a clean stop; the caller only sets the flag.
-    pub fn run_until(&mut self, stop: &AtomicBool) {
         // The delivery trace is thread-local and delivery happens on this
         // thread, so it can only be switched on from here.
         if self.dashboard.is_some() {
@@ -4744,11 +3520,6 @@ where
         }
         eprintln!("[{}] Entering main event loop", self.replica_id);
         loop {
-            if stop.load(AtomicOrdering::Relaxed) {
-                #[cfg(feature = "crypto")]
-                self.checkpoint_histories(true);
-                return;
-            }
             // --- Adapter-submitted operations and batches ---
             //
             // A submission its adapter abandoned is skipped: its caller has
@@ -4787,14 +3558,11 @@ where
             // --- A migration's copy, one short step at a time ---
             self.advance_copies();
 
-            // --- Governance moved by a hand other than this loop's ---
-            self.follow_governance();
-
             // --- Peers the bootnode has told us about since the last pass ---
             self.reconcile_discovered_peers();
 
             // --- Still nothing? Ask again. ---
-            self.poll_state_transfer();
+            self.retry_state_transfer();
 
             // --- A model may have brought its own metamodel by now, and
             //     either it is the one the log was bound under or the
@@ -4812,9 +3580,6 @@ where
             // --- Monitoring, if anyone asked for it ---
             self.collect_deliveries();
             self.report_to_dashboard();
-
-            #[cfg(feature = "crypto")]
-            self.checkpoint_histories(false);
 
             thread::sleep(Duration::from_millis(10));
         }
@@ -4841,16 +3606,7 @@ where
     /// Stops by itself for each log: the moment anything is delivered —
     /// adopted, replayed or locally applied — `has_no_history` goes false and
     /// this becomes one comparison per loop iteration for that log.
-    ///
-    /// On a governed node (DT.20, note 28 section 3.3) rotation passes over
-    /// every peer that is not a writer at this node's current heads, each
-    /// request carries a fresh nonce, and the timer is the only thing that
-    /// retires one: its nonce is kept, so that a late answer to it is named
-    /// `stale_nonce`, until the next adoption.
-    ///
-    /// One pass of the state-transfer step the event loop runs, public so that
-    /// a harness can drive the lifecycle by hand.
-    pub fn poll_state_transfer(&mut self) {
+    fn retry_state_transfer(&mut self) {
         if self.import_log.is_none() {
             // This node cannot adopt. Nothing below is meaningful in that
             // state and it must not be carried into a later one.
@@ -4861,27 +3617,24 @@ where
         }
         let mut peers: Option<Vec<PeerId>> = None;
         let now = Instant::now();
-        let governed = self.plane.is_some();
         let log_ids: Vec<LogId> = self.logs.keys().cloned().collect();
         for log_id in log_ids {
             let Some(log) = self.logs.get_mut(&log_id) else {
                 continue;
             };
             if !log.has_no_history() {
-                // This log no longer needs a transfer. On an ungoverned node
-                // its state is dropped, as before DT.20. On a governed one the
-                // round is over but the nonces stay as they are: only adoption
-                // consumes a request, only the timer retires one, and the last
-                // consumed nonce is kept for as long as the log is hosted.
-                if !governed {
-                    log.transfer = TransferState::default();
-                } else {
-                    log.transfer.donors_tried.clear();
-                }
+                // This log no longer needs a transfer.
+                log.transfer = TransferState::default();
                 continue;
             }
-            let peers = peers
-                .get_or_insert_with(|| Self::transfer_donors(&self.transport, self.plane.as_ref()));
+            let peers = peers.get_or_insert_with(|| {
+                self.transport
+                    .peers()
+                    .into_iter()
+                    .filter(|p| p.status == crate::transport::PeerStatus::Connected)
+                    .map(|p| p.id)
+                    .collect()
+            });
             if peers.is_empty() {
                 return;
             }
@@ -4898,7 +3651,7 @@ where
                 }
                 // It is not coming. `donors_tried` already holds this peer,
                 // so the next choice below is somebody else.
-                transfer.retire(governed);
+                transfer.donor = None;
             }
 
             let next = match peers
@@ -4919,78 +3672,11 @@ where
                 }
             };
 
-            let Some(nonce) = fresh_nonce() else {
-                eprintln!(
-                    "[{}] no fresh nonce for a state request for log {}; not asking",
-                    self.replica_id, log_id
-                );
-                continue;
-            };
             transfer.donors_tried.push(next.clone());
-            transfer.ask(next.clone(), nonce, now);
-            self.request_state_transfer(&log_id, &next, nonce);
+            transfer.donor = Some(next.clone());
+            transfer.last_request = Some(now);
+            self.request_state_transfer(&log_id, &next);
         }
-    }
-
-    /// The connected peers a log with no history may ask, in the transport's
-    /// order: every one on an ungoverned node, and on a governed node only the
-    /// writers at its current heads (note 28 section 3.2), so a stranger is
-    /// never asked.
-    fn transfer_donors(transport: &T, plane: Option<&SharedPlane>) -> Vec<PeerId> {
-        transport
-            .peers()
-            .into_iter()
-            .filter(|p| p.status == crate::transport::PeerStatus::Connected)
-            .map(|p| p.id)
-            .filter(|id| plane.is_none_or(|plane| plane.read().admits_principal(id)))
-            .collect()
-    }
-
-    /// Ask `peer` for `log_id` now, with a fresh nonce, making it the asked
-    /// donor; a request outstanding for the log is retired as the retry timer
-    /// would retire it. The harness's stand-in for the timer (DT.20), which
-    /// asks whomever it is told to.
-    pub fn request_state_from(&mut self, log_id: &LogId, peer: &PeerId) {
-        let Some(nonce) = fresh_nonce() else {
-            eprintln!(
-                "[{}] no fresh nonce for a state request for log {}; not asking",
-                self.replica_id, log_id
-            );
-            return;
-        };
-        let governed = self.plane.is_some();
-        let Some(log) = self.logs.get_mut(log_id) else {
-            return;
-        };
-        let transfer = &mut log.transfer;
-        if transfer.donor.is_some() {
-            transfer.retire(governed);
-        }
-        if !transfer.donors_tried.contains(peer) {
-            transfer.donors_tried.push(peer.clone());
-        }
-        transfer.ask(peer.clone(), nonce, Instant::now());
-        self.request_state_transfer(log_id, peer, nonce);
-    }
-
-    /// The asked donor and the nonce of the state request outstanding for
-    /// `log_id`; `None` when there is none or the log is not hosted.
-    pub fn outstanding_state_request(&self, log_id: &LogId) -> Option<(PeerId, [u8; 32])> {
-        self.logs.get(log_id)?.transfer.outstanding()
-    }
-
-    /// The state transfers `log_id` refused, by reason, spelled as note 28
-    /// section 3.6 spells them; empty for a log this node does not host.
-    pub fn transfer_refusals(&self, log_id: &LogId) -> BTreeMap<String, u64> {
-        self.logs
-            .get(log_id)
-            .map(|log| {
-                log.transfer_refused
-                    .iter()
-                    .map(|(reason, count)| ((*reason).to_owned(), *count))
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     /// Fold the newest bootnode roster into the transport's address book and
@@ -5178,17 +3864,6 @@ where
                 let metrics = self.logs.get(&log_id).map(|log| self.log_metrics(log));
                 let _ = reply.send(metrics);
             }
-            ControlCmd::LogFrontier { log_id, reply } => {
-                let frontier = self
-                    .logs
-                    .get(&log_id)
-                    .map(|log| log.replica.delivered_frontier());
-                let _ = reply.send(frontier);
-            }
-            #[cfg(feature = "crypto")]
-            ControlCmd::Capture { log_id, reply } => {
-                let _ = reply.send(self.capture_read(&log_id));
-            }
             ControlCmd::Binding { log_id, reply } => {
                 let _ = reply.send(self.bound_descriptor(&log_id));
             }
@@ -5196,34 +3871,6 @@ where
                 if reply.take() {
                     let _ = reply.send(self.add_metamodel(text));
                 }
-            }
-            ControlCmd::GovernanceSubmit { ops, reply } => {
-                if reply.take() {
-                    let _ = reply.send(self.submit_governance(ops));
-                }
-            }
-            #[cfg(feature = "crypto")]
-            ControlCmd::GovernanceAdmin { op, reply } => {
-                if reply.take() {
-                    let _ = reply.send(self.admin_governance(*op));
-                }
-            }
-            ControlCmd::GovernanceView { reply } => {
-                let _ = reply.send(self.governance_view());
-            }
-            ControlCmd::GovernanceExport { reply } => {
-                let answer = self
-                    .plane
-                    .as_ref()
-                    .map(|plane| governance_api::export(&plane.read()));
-                let _ = reply.send(answer);
-            }
-            ControlCmd::GovernanceOp { hash, reply } => {
-                let answer = self
-                    .plane
-                    .as_ref()
-                    .map(|plane| governance_api::lookup(&plane.read(), &hash));
-                let _ = reply.send(answer);
             }
             ControlCmd::Hosts { log_id, reply } => {
                 let _ = reply.send(self.logs.contains_key(&log_id));
@@ -5372,10 +4019,6 @@ where
     /// One hosted log's counters. `foreign_log_refusals` is the per-log
     /// counter that must stay at zero once frames route by id — see
     /// `frames_not_hosted` on the node for the one that is expected to move.
-    /// `held_ops` is the number of operations the log's admission gate holds
-    /// (the stability report's `held`), and `transfer_refused` the state
-    /// transfers it refused, by reason as note 28 section 3.6 spells them,
-    /// `{}` when there is none (DT.14).
     fn log_metrics(&self, log: &HostedLog<L>) -> serde_json::Value {
         let stability = log.replica.stability();
         let stable_version: serde_json::Map<String, serde_json::Value> = stability
@@ -5383,7 +4026,7 @@ where
             .iter()
             .map(|(id, seq)| (id.clone(), json!(seq)))
             .collect();
-        let metrics = json!({
+        json!({
             "replica_id": self.replica_id,
             "log_id": log.replica.log_id().as_str(),
             "stable_prefix": stability.stable_prefix,
@@ -5394,20 +4037,7 @@ where
             "known_replicas": stability.known_replicas,
             "ops_applied": log.local_ops,
             "foreign_log_refusals": log.replica.foreign_log_refusals(),
-            "held_ops": stability.held,
-            "transfer_refused": log.transfer_refused,
-        });
-        #[cfg(feature = "crypto")]
-        let metrics = {
-            let mut metrics = metrics;
-            let broken = self
-                .histories
-                .get(log.replica.log_id())
-                .is_some_and(|writer| writer.lock().unwrap_or_else(|e| e.into_inner()).is_broken());
-            metrics["capture_invariant_broken"] = json!(broken);
-            metrics
-        };
-        metrics
+        })
     }
 }
 
@@ -5511,16 +4141,6 @@ where
     pub fn enable_state_transfer(&mut self) {
         self.export_log = Some(L::export_log);
         self.import_log = Some(L::import_log);
-    }
-
-    /// Install the application's header hook beside its import function
-    /// (DT.20, note 28 section 3.6 step 9). A governed joiner hands it the
-    /// detached log a transfer imported and compares what it reads with the
-    /// request and the donor's statement; a governed donor names the rules
-    /// digest it reads from its own log. Without it a governed joiner refuses
-    /// every transfer rather than skip the check.
-    pub fn enable_transfer_header(&mut self, hook: TransferHeaderFn<L>) {
-        self.transfer_header_fn = Some(hook);
     }
 }
 

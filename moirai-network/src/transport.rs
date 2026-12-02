@@ -25,45 +25,22 @@
 //!    └─────────────┘  └─────────────┘  └─────────────┘
 //! ```
 
-use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Write};
 use std::net::TcpStream;
 
 use crate::log_id::LogId;
 use crate::message::{BatchMessage, EventMessage, SinceMessage};
-use moirai_governance::SignedGovOp;
 use moirai_protocol::broadcast::tcsb::StateSnapshot;
-use moirai_protocol::governance::hash::Hash;
 
-use crate::state_transfer::{LogPayload, StateFrame};
-
-/// The most governance operations one frame may carry, in either direction
-/// (ported from `eab1c73`).
-///
-/// A bound rather than a budget, and on the *count* rather than the bytes
-/// because of what the count costs: every operation in a governance frame goes
-/// through [`SignedGovOp`]'s codec and the plane's merge, which verify
-/// signatures. A peer naming a hundred thousand operations would otherwise buy
-/// seconds of a replica's event loop for one frame.
-///
-/// Sized so that a heal after a long partition still moves in a handful of
-/// rounds: a receiver that is behind asks again with whatever
-/// [`moirai_governance::Merged::missing`] still names, so a truncated answer
-/// costs a round trip and never a lost operation.
-pub const MAX_GOVERNANCE_BATCH: usize = 256;
+use crate::state_transfer::LogPayload;
 
 /// Peer identifier type
 pub type PeerId = String;
 
 /// Messages that can be sent over any transport
-///
-/// `remote = "Self"`: the derived code is the inherent `serialize` and
-/// `deserialize` below, which the trait impls wrap, so that an unsigned
-/// `StateResponse` line reads back as [`TransportMessage::StateResponse`]
-/// (see [`TransportMessage::read_back`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
-    remote = "Self",
     tag = "type",
     bound(serialize = "O: Serialize", deserialize = "O: DeserializeOwned")
 )]
@@ -90,11 +67,6 @@ where
     /// so that the donor can tell a *fresh* joiner from a *returning* member
     /// and refuse the latter — wholesale adoption would discard whatever a
     /// returning member did while it was away. Merging the two is phase 3.
-    ///
-    /// The in-process form, with no nonce: handled as a request under the
-    /// zero nonce, and on the wire it reads back as [`Self::StateRequestFrame`]
-    /// with that nonce. What a node sends is the frame.
-    #[serde(skip_deserializing)]
     StateRequest {
         #[serde(deserialize_with = "crate::message::deserialize_replica_id")]
         id: PeerId,
@@ -112,15 +84,6 @@ where
     /// The two travel together on purpose: a matrix clock claiming operations
     /// the log does not contain would make the joiner reject them as duplicates
     /// forever.
-    ///
-    /// The in-process form of an unsigned answer. It travels as the
-    /// [`StateFrame`] [`Self::StateResponseFrame`] carries, with `null` for
-    /// the statement and the signature (DT.20), and every `StateResponse` line
-    /// decodes as that frame.
-    #[serde(
-        skip_deserializing,
-        serialize_with = "crate::state_transfer::serialize_unsigned_response"
-    )]
     StateResponse {
         snapshot: StateSnapshot<O>,
         /// The donor's log, via `TransferableLog::export_log`, compressed
@@ -130,28 +93,6 @@ where
         /// log it does not host, however plausible the payload looks.
         log_id: LogId,
     },
-    /// A `StateRequest` as it travels (DT.20, note 28 section 3.3).
-    #[serde(rename = "StateRequest")]
-    StateRequestFrame {
-        #[serde(deserialize_with = "crate::message::deserialize_replica_id")]
-        id: PeerId,
-        /// See [`Self::StateRequest`].
-        log_id: LogId,
-        /// Fresh for every request, 32 bytes from the operating system's
-        /// random source, as 64 lowercase hexadecimal characters on the wire.
-        /// A governed joiner adopts only the answer whose signed statement
-        /// names the nonce of the request outstanding for the log. A request
-        /// that names none reads as the zero nonce, which no governed joiner
-        /// has outstanding.
-        #[serde(default, with = "crate::state_transfer::hex_wire::bytes32")]
-        nonce: [u8; 32],
-    },
-    /// A `StateResponse` as it travels: the exact bytes the donor hashed,
-    /// beside its signed statement over those hashes (DT.20, note 28 sections
-    /// 3.4 and 3.5); an ungoverned donor, or one with no key, sends `null`
-    /// for both.
-    #[serde(rename = "StateResponse")]
-    StateResponseFrame(StateFrame),
     /// The donor declined. The requester falls back to `SyncRequest`, which is
     /// the correct behaviour for a returning member and a harmless one for a
     /// peer that simply cannot serve a transfer.
@@ -194,72 +135,6 @@ where
         count: u32,
         data: String,
     },
-
-    /// One governance operation, for the plane every hosted log of the
-    /// receiving node reads (ported from `eab1c73`).
-    ///
-    /// The governance operation type is fixed by design, which is what lets one
-    /// membership log govern logs of any operation type, so the three
-    /// governance variants name [`SignedGovOp`] outright while the enum stays
-    /// generic in `O`.
-    Governance {
-        /// Boxed because a `SignedGovOp` is several times larger than every
-        /// other variant, and an unboxed field would make every model frame
-        /// that size. `serde` sees through the box, so the wire is unchanged.
-        op: Box<SignedGovOp>,
-    },
-    /// "I am missing these governance operations; send me what you hold."
-    ///
-    /// A receiver that cannot resolve a declared governance cut names the exact
-    /// hashes it lacks and asks the peer that sent the frame, which applied
-    /// that cut before it could issue under it.
-    GovernanceRequest {
-        missing: Vec<Hash>,
-    },
-    /// The operations a peer asked for, as many of them as the holder has.
-    ///
-    /// An operation whose own predecessors the requester also lacks is parked
-    /// rather than applied, and the requester asks again for what is still
-    /// missing, so the exchange converges in as many rounds as the gap is deep.
-    GovernanceResponse {
-        ops: Vec<SignedGovOp>,
-    },
-}
-
-impl<O: Serialize + DeserializeOwned> Serialize for TransportMessage<O> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
-}
-
-impl<'de, O: Serialize + DeserializeOwned> Deserialize<'de> for TransportMessage<O> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::deserialize(deserializer).map(Self::read_back)
-    }
-}
-
-impl<O: Serialize + DeserializeOwned> TransportMessage<O> {
-    /// An unsigned `StateResponse` frame whose snapshot and log both read is
-    /// the in-process [`Self::StateResponse`], as before DT.20; a signed
-    /// one, or one that does not read, stays a frame, for the node to judge
-    /// from its exact bytes.
-    fn read_back(self) -> Self {
-        match self {
-            Self::StateResponseFrame(frame)
-                if frame.statement.is_none() && frame.signature.is_none() =>
-            {
-                match frame.into_unsigned() {
-                    Ok((snapshot, log, log_id)) => Self::StateResponse {
-                        snapshot,
-                        log,
-                        log_id,
-                    },
-                    Err(frame) => Self::StateResponseFrame(frame),
-                }
-            }
-            other => other,
-        }
-    }
 }
 
 /// Error type for transport operations

@@ -12,17 +12,18 @@ members = [
     "moirai-semantics",
     "moirai-interp",
     "moirai-dashboard",
-    "moirai-governance",
-    "tools/gov-mint",
-    "tools/gov-submit",
     "moirai-netstack",
     "moirai-netstack-testkit",
     "moirai-netstack-transport",
     "adapters/crdt",
+    "adapters/interp",
     "moirai-netstack-node",
     "moirai-netstack-http",
     "moirai-netstack-router",
     "moirai-netstack-start",
+    "moirai-state-json",
+    "moirai-governance",
+    "adapters/governed",
 ]
 exclude = ["vendor"]
 

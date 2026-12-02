@@ -41,25 +41,6 @@ impl ReplicaMap {
     }
 }
 
-/// Whether a matrix-clock row is in the stability denominator.
-///
-/// A masked row is kept, so that the clock stays dense and every index keeps
-/// its meaning, but the column-wise minimum does not wait for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Denominator {
-    /// In the denominator: the stable frontier waits for this row.
-    Counted,
-    /// Outside it: the row is kept and not waited for.
-    Masked,
-}
-
-impl Denominator {
-    /// Whether the row is in the denominator.
-    pub const fn is_counted(self) -> bool {
-        matches!(self, Self::Counted)
-    }
-}
-
 /// A matrix clock is a generalization in 2 dimensions of a vector clock. It is a square matrix of positive integers.
 ///
 /// Each row represents the last vector clock known by the local replica from each member of the view.
@@ -68,10 +49,6 @@ impl Denominator {
 #[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
 pub struct MatrixClock {
     entries: ReplicaMap,
-    /// Which rows are in the stability denominator, by index. Sparse: a row
-    /// this vector does not reach is counted, so an ungoverned clock carries an
-    /// empty mask and counts every row.
-    admitted: Vec<bool>,
     origin_idx: ReplicaIdx,
     resolver: Resolver,
 }
@@ -85,7 +62,6 @@ impl MatrixClock {
 
         let matrix = Self {
             entries: ReplicaMap(entries),
-            admitted: Vec::new(),
             origin_idx,
             resolver,
         };
@@ -127,76 +103,6 @@ impl MatrixClock {
         self.entries.0.push(version);
     }
 
-    /// [`add_replica`](Self::add_replica), with the new row's place in the
-    /// stability denominator decided by the caller.
-    pub fn add_replica_with(&mut self, idx: ReplicaIdx, denominator: Denominator) {
-        self.add_replica(idx);
-        self.set_denominator(idx, denominator);
-    }
-
-    /// The pointwise minimum over the rows of `members`, a member set the
-    /// caller supplies (ported from `eab1c73`, the deletion query).
-    ///
-    /// Not the folding frontier: it ignores the mask, keeps no floor and is
-    /// never called from the delivery path, so it can answer below the
-    /// frontier `column_wise_min_incremental` reports. An empty member set
-    /// answers zero everywhere, and a member this clock has no row for
-    /// contributes zero rather than vanishing from the scan: a deletion rule
-    /// must never be told an epoch is closed that a member it cannot see never
-    /// acknowledged.
-    ///
-    /// # Complexity
-    /// `O(n * m)` for `n` columns and `m` supplied members.
-    pub fn min_over(&self, members: &[ReplicaIdx]) -> Version {
-        let mut min = Version::new(self.origin_idx, self.resolver.clone());
-        for col in 0..self.resolver.len() {
-            let col_idx = ReplicaIdx(col);
-            let value = members
-                .iter()
-                .map(|idx| {
-                    self.entries
-                        .get(*idx)
-                        .map_or(0, |row| row.seq_by_idx(col_idx))
-                })
-                .min()
-                .unwrap_or(0);
-            min.set_by_idx(col_idx, value);
-        }
-        min
-    }
-
-    /// Whether a row is in the stability denominator. A row the mask does not
-    /// reach is.
-    pub fn is_admitted(&self, idx: ReplicaIdx) -> bool {
-        self.admitted.get(idx.0).copied().unwrap_or(true)
-    }
-
-    /// Move an existing row into or out of the stability denominator. An index
-    /// with no row is ignored.
-    pub fn set_denominator(&mut self, idx: ReplicaIdx, denominator: Denominator) {
-        if idx.0 >= self.entries.0.len() {
-            return;
-        }
-        if self.admitted.len() <= idx.0 {
-            if denominator.is_counted() {
-                // Already counted: a row the mask does not reach reads so.
-                return;
-            }
-            self.admitted.resize(idx.0 + 1, true);
-        }
-        self.admitted[idx.0] = denominator.is_counted();
-    }
-
-    /// The rows in the stability denominator.
-    fn admitted_rows(&self) -> impl Iterator<Item = &Version> {
-        self.entries
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.is_admitted(ReplicaIdx(*i)))
-            .map(|(_, version)| version)
-    }
-
     /// At each node i, the Stable Version Vector at i (SVVi) is the pointwise minimum of all version vectors in the LTM.
     /// Each operation in the PO-Log that causally precedes (happend-before) the SVV is considered stable and removed
     /// from the POLog, to be added to the sequential data type.
@@ -218,10 +124,6 @@ impl MatrixClock {
     /// Incremental SVV recomputation that only rescans columns whose value can advance
     /// relative to the provided `last_svv`. It stops a column scan early as soon as a value
     /// less than or equal to the previous minimum is found, since the minimum then cannot grow.
-    ///
-    /// Only rows in the stability denominator are walked, and the result never
-    /// goes below `last_svv`: a reported stable version has already been pruned
-    /// and folded, so a retreat would be a false answer, not a cautious one.
     pub fn column_wise_min_incremental(
         &self,
         last_svv: &CausalFrontier,
@@ -230,29 +132,46 @@ impl MatrixClock {
         let mut svv = last_svv.clone();
 
         for col_idx in updated_columns {
-            let previous = svv.seq_by_idx(*col_idx);
             let mut min_value = Seq::MAX;
-            for ver in self.admitted_rows() {
+            for ver in self.entries.0.iter() {
                 let entry = ver.seq_by_idx(*col_idx);
-                if entry <= previous {
+                if entry == svv.seq_by_idx(*col_idx) {
                     // Cannot advance this column's minimum
-                    min_value = previous;
+                    min_value = entry;
                     break;
                 }
                 if entry < min_value {
                     min_value = entry;
                 }
             }
-            // `Seq::MAX` survives only when every row is masked: an absent
-            // denominator, so hold where we are.
-            let advanced = if min_value == Seq::MAX {
-                previous
-            } else {
-                min_value
-            };
-            svv.set_by_idx(*col_idx, advanced);
+            svv.set_by_idx(*col_idx, min_value);
         }
 
+        svv
+    }
+
+    /// [`Self::column_wise_min_incremental`] over every row but the `masked` ones, floored at
+    /// `last_svv` so that putting a row back into the minimum never moves a column back. A column
+    /// whose rows are all masked holds.
+    pub fn column_wise_min_masked(
+        &self,
+        last_svv: &CausalFrontier,
+        updated_columns: &[ReplicaIdx],
+        masked: &[ReplicaIdx],
+    ) -> CausalFrontier {
+        let mut svv = last_svv.clone();
+        for col_idx in updated_columns {
+            let floor = svv.seq_by_idx(*col_idx);
+            let min = self
+                .entries
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !masked.contains(&ReplicaIdx(*i)))
+                .map(|(_, ver)| ver.seq_by_idx(*col_idx))
+                .min();
+            svv.set_by_idx(*col_idx, min.map_or(floor, |m| m.max(floor)));
+        }
         svv
     }
 

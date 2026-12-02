@@ -1,0 +1,23 @@
+{
+  "founder": "ed05r5",
+  "genesis": {
+    "author": "ed05r5",
+    "op": {
+      "Genesis": {
+        "founder": "ed05r5",
+        "label": "gv05-ed05r5",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [],
+  "ops": [],
+  "revocations": [],
+  "session": "406c7baf"
+}

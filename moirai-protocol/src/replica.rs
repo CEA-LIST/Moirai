@@ -18,19 +18,15 @@ use std::fmt::{Debug, Display};
 #[cfg(feature = "test_utils")]
 use deepsize::DeepSizeOf;
 
-use crate::broadcast::tcsb::{AdoptRefused, IssueRefused, IssueWitness, StateSnapshot, Tcsb};
+use crate::broadcast::tcsb::{StateSnapshot, Tcsb};
 use crate::{
     broadcast::{
         internalizer::Interner,
         message::{BatchMessage, EventMessage, SinceMessage},
         tcsb::IsTcsb,
     },
-    clock::version_vector::Seq,
     data_type::query::QueryOperation,
     event::Event,
-    governance::{
-        admission::AdmissionOracle, gref::Gref, hash::Hash, signature::EventAuthenticator,
-    },
     state::{
         effect_context::EffectContext,
         log::{EvalNested, IsLog},
@@ -129,43 +125,14 @@ where
     }
 }
 
-/// Why [`Replica::send_checked`] or [`Replica::send_in_context`] issued nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IssueError<R> {
-    /// The log is not ready for its principal's first operation (DT.40).
-    /// Refused before the command was prepared and before any sequence number
-    /// was allocated.
-    NotReady(IssueRefused),
-    /// The log rejected the prepared operation.
-    Rejected(R),
-}
-
-impl<R: Display> Display for IssueError<R> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotReady(refused) => write!(f, "{refused}"),
-            Self::Rejected(rejection) => write!(f, "{rejection}"),
-        }
-    }
-}
-
-impl<R: Debug + Display> std::error::Error for IssueError<R> {}
-
-/// An optional, synchronous observer at the last boundary before state effect.
-pub trait DeliveryObserver<O>: Debug + Send + Sync {
-    fn before_effect(&mut self, event: &Event<O>);
-}
-
 #[derive(Debug)]
-pub struct Replica<L: IsLog, T> {
+pub struct Replica<L, T> {
     /// Replica ID (must be unique across all replicas in the system)
     id: ReplicaId,
     /// Communication-layer
     tcsb: T,
     /// Replica state
     state: L,
-    /// Sees every delivery, local and remote, before its effect (H11).
-    observer: Option<Box<dyn DeliveryObserver<L::Update>>>,
 }
 
 impl<L, T> IsReplica<L> for Replica<L, T>
@@ -234,9 +201,6 @@ where
     T: IsTcsb<L::Update> + Debug,
 {
     fn deliver(&mut self, event: Event<L::Update>) {
-        if let Some(observer) = &mut self.observer {
-            observer.before_effect(&event);
-        }
         crate::state::trace::begin(event.id(), event.lamport());
         // Keep track of the effects of the event on the state (e.g., object creation, deletion, etc.)
         let mut sink = SinkCollector::new();
@@ -281,7 +245,6 @@ where
             id,
             tcsb: T::new(idx, interner),
             state,
-            observer: None,
         }
     }
 
@@ -305,7 +268,6 @@ where
             id,
             tcsb: T::new(idx, interner),
             state,
-            observer: None,
         }
     }
 }
@@ -339,7 +301,6 @@ impl<L: IsLog> Replica<L, Tcsb<L::Update>> {
             id,
             tcsb: Tcsb::with_interner(idx, interner),
             state,
-            observer: None,
         }
     }
 
@@ -348,117 +309,21 @@ impl<L: IsLog> Replica<L, Tcsb<L::Update>> {
         self.tcsb.snapshot()
     }
 
+    /// Take a member's row out of (`true`) or back into (`false`) the stable minimum, then
+    /// stabilize at once.
+    pub fn set_masked(&mut self, member: &ReplicaId, masked: bool) {
+        self.tcsb.set_masked(member, masked);
+        if let Some(frontier) = self.tcsb.is_stable() {
+            self.state.stabilize(frontier);
+        }
+    }
+
     /// Replace the log and causal bookkeeping with a donor's state.
     pub fn adopt(&mut self, snapshot: StateSnapshot<L::Update>, mut state: L) {
         let donor = self.tcsb.adopt(snapshot, &self.id);
         state.hosted_by(&self.id);
         state.adopted_from(&donor);
         self.state = state;
-    }
-
-    /// [`Replica::adopt`] for a fresh joiner only: a replica that has
-    /// delivered or holds anything, or a suffix refuted under this log, is
-    /// refused with nothing changed (H10).
-    pub fn try_adopt(
-        &mut self,
-        snapshot: StateSnapshot<L::Update>,
-        state: L,
-    ) -> Result<(), AdoptRefused> {
-        let stability = self.tcsb.stability();
-        let refuted = self.tcsb.refuted_in_suffix(&snapshot);
-        if stability.delivered > 0 || stability.held > 0 || refuted > 0 {
-            return Err(AdoptRefused {
-                delivered: stability.delivered,
-                held: stability.held,
-                refuted,
-            });
-        }
-        self.adopt(snapshot, state);
-        Ok(())
-    }
-
-    pub fn set_delivery_observer(&mut self, observer: Box<dyn DeliveryObserver<L::Update>>) {
-        self.observer = Some(observer);
-    }
-
-    /// Re-ask the gate about the denominator and every held operation, then
-    /// deliver whatever is causally ready: what a governance host calls after
-    /// it applies a governance operation.
-    pub fn drain_ready(&mut self) {
-        self.tcsb.refresh_denominator();
-        self.tcsb.drain_held();
-        while let Some(e) = self.tcsb.next_causally_ready() {
-            self.deliver(e);
-        }
-    }
-
-    pub fn set_oracle(&mut self, oracle: Box<dyn AdmissionOracle>) {
-        self.tcsb.set_oracle(oracle);
-    }
-
-    /// Install this replica's signing identity, bound to the log `log` (H1).
-    pub fn set_authenticator(
-        &mut self,
-        authenticator: Box<dyn EventAuthenticator<L::Update>>,
-        log: &str,
-    ) {
-        self.tcsb.set_authenticator(authenticator, log.to_string());
-    }
-
-    /// [`IsReplica::send`], refused first when the log is not ready for its
-    /// principal's first operation (H12, DT.40).
-    pub fn send_checked(
-        &mut self,
-        cmd: L::Command,
-    ) -> Result<EventMessage<L::Update>, IssueError<L::Rejection>> {
-        if let Some(refused) = self.tcsb.issue_refusal() {
-            return Err(IssueError::NotReady(refused));
-        }
-        self.send(cmd).map_err(IssueError::Rejected)
-    }
-
-    /// Issue a command under a declared governance cut and causal context,
-    /// refused as [`Replica::send_checked`] refuses.
-    pub fn send_in_context(
-        &mut self,
-        cmd: L::Command,
-        gref: Gref,
-        predecessors: Vec<Hash>,
-    ) -> Result<EventMessage<L::Update>, IssueError<L::Rejection>> {
-        if let Some(refused) = self.tcsb.issue_refusal() {
-            return Err(IssueError::NotReady(refused));
-        }
-        let payload = self.state.prepare(cmd);
-        self.state
-            .is_enabled(&payload)
-            .map_err(IssueError::Rejected)?;
-        let message = self.tcsb.send_in_context(payload, gref, predecessors);
-        self.deliver(message.event().clone());
-        Ok(message)
-    }
-
-    pub fn causal_frontier(&self) -> Vec<Hash> {
-        self.tcsb.causal_frontier()
-    }
-
-    pub fn issue_refusal(&self) -> Option<IssueRefused> {
-        self.tcsb.issue_refusal()
-    }
-
-    pub fn issue_witness(&self) -> Option<&IssueWitness> {
-        self.tcsb.issue_witness()
-    }
-
-    pub fn accept_transfer_witness(&mut self, donor: &str, heads: &Gref) -> bool {
-        self.tcsb.accept_transfer_witness(donor, heads)
-    }
-
-    pub fn delivered_frontier(&self) -> Vec<(String, Seq)> {
-        self.tcsb.delivered_frontier()
-    }
-
-    pub fn refuted_refusals(&self) -> u64 {
-        self.tcsb.refuted_refusals()
     }
 }
 
@@ -469,12 +334,7 @@ where
 {
     pub fn new(id: ReplicaId, tcsb: Tcsb<L::Update>, mut state: L) -> Self {
         state.hosted_by(&id);
-        Self {
-            id,
-            tcsb,
-            state,
-            observer: None,
-        }
+        Self { id, tcsb, state }
     }
 
     pub fn delivered_count(&self) -> usize {

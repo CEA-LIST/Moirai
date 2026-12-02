@@ -13,10 +13,10 @@
 //! principal forms encode is behind that wall. Within each mode the `Ord` and
 //! the canonical bytes are stable, which is all the fold ever asks of them.
 
-#[cfg(feature = "crypto")]
+#[cfg(feature = "gov-crypto")]
 pub use crate::key::PublicKey as Principal;
 
-#[cfg(feature = "crypto")]
+#[cfg(feature = "gov-crypto")]
 mod canonical_key {
     use crate::encoding::{Canonical, CanonicalWriter};
     use crate::key::PublicKey;
@@ -31,7 +31,7 @@ mod canonical_key {
     }
 }
 
-#[cfg(not(feature = "crypto"))]
+#[cfg(not(feature = "gov-crypto"))]
 mod lite {
     use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 
@@ -91,6 +91,11 @@ mod lite {
         /// bytes instead; the encoding-domain bump keeps the two hash spaces
         /// apart, so the difference can never be observed across modes.
         fn write_canonical(&self, out: &mut CanonicalWriter) {
+            // A signed preimage writes the key bytes instead (M1).
+            #[cfg(all(feature = "signing", not(test)))]
+            if out.key(&self.0) {
+                return;
+            }
             out.str(&self.0);
         }
     }
@@ -133,8 +138,28 @@ mod lite {
     }
 
     #[cfg(test)]
-    mod tests;
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_empty_string_is_not_a_principal() {
+            assert!(Principal::new("").is_none());
+            assert!(Principal::from_display_id("").is_none());
+            assert!(serde_json::from_str::<Principal>("\"\"").is_err());
+        }
+
+        #[test]
+        fn a_lite_principal_round_trips_by_its_own_string() {
+            let principal = Principal::new("replica-a").expect("non-empty");
+            assert_eq!(principal.display_id(), "replica-a");
+            let json = serde_json::to_string(&principal).expect("serializes");
+            assert_eq!(
+                serde_json::from_str::<Principal>(&json).expect("comes back"),
+                principal
+            );
+        }
+    }
 }
 
-#[cfg(not(feature = "crypto"))]
+#[cfg(not(feature = "gov-crypto"))]
 pub use lite::Principal;

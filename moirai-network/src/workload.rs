@@ -231,15 +231,16 @@ impl Workload {
 /// A digest of a rendered state, computed identically on every replica so that
 /// "do these two agree?" is one string comparison.
 ///
-/// FNV-1a over the canonical JSON encoding. `serde_json::Map` is a `BTreeMap`
-/// unless the `preserve_order` feature is on — it is not, here — so
-/// `Value::to_string` is key-sorted and therefore canonical, and two replicas
-/// that agree structurally produce the same bytes. Not a cryptographic hash and
+/// FNV-1a over the canonical JSON encoding: a key-sorted copy, so two replicas
+/// that agree structurally produce the same bytes whether or not `serde_json`'s
+/// `preserve_order` is on. Not a cryptographic hash and
 /// not used as one: it answers "same or different", which is all a divergence
 /// marker needs.
 pub fn state_digest(state: &Value) -> String {
+    let mut sorted = state.clone();
+    sorted.sort_all_objects();
     let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
-    for byte in state.to_string().as_bytes() {
+    for byte in sorted.to_string().as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x1000_0000_01B3);
     }

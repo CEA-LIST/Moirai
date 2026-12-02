@@ -106,7 +106,7 @@ mod encoding;
 /// but because running the void rule on unsigned evidence is unsound: any
 /// peer could forge a "fork" and void an honest member's quorum contributions,
 /// which makes the machinery a weapon rather than a guarantee.
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 mod equivocation;
 pub mod error;
 /// The tentative fence: the operational tie predicate that decides a revoked
@@ -116,11 +116,16 @@ pub mod fence;
 /// Private on purpose: the module holds `impl GovDag` and nothing else, so the
 /// fold is reached where the log is rather than through a second name for it.
 mod fold;
-#[cfg(feature = "crypto")]
+#[cfg(feature = "gov-crypto")]
 pub mod head;
 pub mod host;
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 pub mod key;
+/// Test-only stand-ins for the stripped identity layer, so the retained suite
+/// runs under the lite build with its text untouched. See the module doc.
+#[cfg(all(test, not(feature = "gov-crypto")))]
+#[path = "key_lite.rs"]
+pub(crate) mod key;
 pub mod merge;
 pub mod model;
 pub mod op;
@@ -128,7 +133,10 @@ pub mod plane;
 pub mod policy;
 pub mod principal;
 pub mod resolve;
+pub mod seam;
 pub mod session;
+#[cfg(test)]
+mod testkit;
 pub mod verdict;
 pub mod view;
 /// The governance stream on the wire: the codec for [`SignedGovOp`], written by
@@ -139,13 +147,13 @@ pub mod wire;
 pub use dag::GovDag;
 pub use error::GovernanceError;
 pub use fence::{FenceEntry, FenceLedger, MAX_TIES, Tie};
-#[cfg(feature = "crypto")]
+#[cfg(feature = "gov-crypto")]
 pub use head::MembershipHead;
 pub use host::{GovSubscriber, PlaneHost};
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 pub use key::{PublicKey, ReplicaKeypair, Signature};
 pub use merge::Merged;
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
 pub use model::ModelSigner;
 pub use model::Namer;
 pub use op::{GovOp, SignedGovOp};
@@ -157,10 +165,3 @@ pub use session::{GenesisCertificate, SessionId};
 pub use verdict::Verdict;
 pub use view::{Arbitration, GovView, Invitation, Membership, Subject};
 pub use wire::MAX_PREDECESSORS;
-
-#[cfg(test)]
-#[path = "testkit_test.rs"]
-mod testkit;
-#[cfg(all(test, not(feature = "crypto")))]
-#[path = "key_lite_test.rs"]
-pub(crate) mod key;

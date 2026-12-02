@@ -1,0 +1,4 @@
+# GV.07: a joiner, then the start list of the session it joins (tests/gv07/session.py).
+# From GV.05's off baseline (~/.cache/cea-crdt-scratch/GV.05/gate/off/run): the one start whose
+# PEERS_FILE names nodes another harness call started is ED.20 E1's b, joining a and c.
+b a c

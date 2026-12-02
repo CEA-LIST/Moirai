@@ -1,0 +1,15 @@
+moirai_protocol src/lib.rs clock::matrix_clock::tests::column_wise_min
+moirai_protocol src/lib.rs clock::matrix_clock::tests::column_wise_min_incremental_advances_only_changed_columns
+moirai_protocol src/lib.rs clock::version_vector::tests::concurrent_clock
+moirai_protocol src/lib.rs clock::version_vector::tests::same_clock
+moirai_protocol src/lib.rs clock::version_vector::tests::shortcut_clock
+moirai_protocol src/lib.rs data_type::policy::tests::test_fair
+moirai_protocol src/lib.rs data_type::policy::tests::test_fair_2
+moirai_protocol src/lib.rs data_type::policy::tests::test_fair_antisymmetric_for_all_pairs_and_rounds_with_four_members
+moirai_protocol src/lib.rs data_type::policy::tests::test_fair_reflexive
+moirai_protocol src/lib.rs data_type::policy::tests::test_fair_round_robin_order_with_four_members
+moirai_protocol src/lib.rs event::id::tests::resolved_event_id_json_preserves_disambiguator
+moirai_protocol src/lib.rs event::id::tests::resolved_event_id_json_round_trip_without_disambiguator
+moirai_protocol src/lib.rs event::id::tests::size_event_id
+nw31k_state_transfer tests/nw31k_state_transfer.rs nw31k_late_joiner_adopts_a_snapshot_graph_log
+nw31k_state_transfer tests/nw31k_state_transfer.rs nw31k_late_joiner_adopts_a_snapshot_vec_log

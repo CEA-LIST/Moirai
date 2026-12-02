@@ -7,10 +7,9 @@ use sha2::{Digest, Sha256};
 /// parsed descriptor.
 ///
 /// Taken over the parsed value and never over file bytes, so pretty and
-/// compact renderings of one descriptor agree. `serde_json` runs without
-/// `preserve_order` here, so every object serializes with its keys sorted and
-/// the order a file lists them in cannot reach the digest either; a changed
-/// class, attribute, enum or `nsURI` can.
+/// compact renderings of one descriptor agree. Every object is serialized with
+/// its keys sorted, so the order a file lists them in cannot reach the digest
+/// either; a changed class, attribute, enum or `nsURI` can.
 ///
 /// This is a copy, in behaviour, of `arachne_codegen::metamodel_digest`
 /// (`arachne-codegen/src/codegen/descriptor.rs`). It is a copy and not a call
@@ -21,11 +20,12 @@ use sha2::{Digest, Sha256};
 /// `arachne/examples/fixtures/metamodel-digests.json` is where the copies are
 /// held to one answer.
 ///
-/// Anything that would make `serde_json` preserve insertion order — the
-/// `preserve_order` feature reaching this crate through dependency
-/// unification — silently moves every digest and breaks that agreement.
+/// The keys are sorted on a copy, so the digest holds even if `serde_json`'s
+/// `preserve_order` reaches this crate through dependency unification.
 pub fn metamodel_digest(descriptor: &Value) -> String {
-    format!("{:x}", Sha256::digest(descriptor.to_string()))
+    let mut sorted = descriptor.clone();
+    sorted.sort_all_objects();
+    format!("{:x}", Sha256::digest(sorted.to_string()))
 }
 
 #[cfg(test)]

@@ -1,0 +1,23 @@
+{
+  "founder": "ed31-node",
+  "genesis": {
+    "author": "ed31-node",
+    "op": {
+      "Genesis": {
+        "founder": "ed31-node",
+        "label": "gv05-ed31-node",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [],
+  "ops": [],
+  "revocations": [],
+  "session": "9f8eb8b6"
+}

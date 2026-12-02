@@ -1,0 +1,43 @@
+{
+  "founder": "ta",
+  "genesis": {
+    "author": "ta",
+    "op": {
+      "Genesis": {
+        "founder": "ta",
+        "label": "gv05-ta",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [
+    {
+      "id": "tb",
+      "index": 0,
+      "seed": "tb"
+    }
+  ],
+  "ops": [
+    {
+      "author": "ta",
+      "op": {
+        "Approve": {
+          "credential": "Human",
+          "principal": "tb",
+          "role": "Admin"
+        }
+      },
+      "predecessors": [
+        "bBTw7zz7GLkqCcRKBdYsEGqbPRDlG5zA2z0eh05NHP8="
+      ]
+    }
+  ],
+  "revocations": [],
+  "session": "6c14f0ef"
+}

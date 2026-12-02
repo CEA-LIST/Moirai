@@ -1,0 +1,23 @@
+{
+  "founder": "ed56",
+  "genesis": {
+    "author": "ed56",
+    "op": {
+      "Genesis": {
+        "founder": "ed56",
+        "label": "gv05-ed56",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [],
+  "ops": [],
+  "revocations": [],
+  "session": "fe8e82ce"
+}

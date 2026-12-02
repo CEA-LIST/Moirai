@@ -1,0 +1,43 @@
+{
+  "founder": "si05-a",
+  "genesis": {
+    "author": "si05-a",
+    "op": {
+      "Genesis": {
+        "founder": "si05-a",
+        "label": "gv05-si05-a",
+        "policy": {
+          "admission_quorum": 1,
+          "policy_change_quorum": 1,
+          "revocation_quorum": 1,
+          "tie_break": "DenyPrecedence"
+        }
+      }
+    },
+    "predecessors": []
+  },
+  "members": [
+    {
+      "id": "si05-b",
+      "index": 0,
+      "seed": "si05-b"
+    }
+  ],
+  "ops": [
+    {
+      "author": "si05-a",
+      "op": {
+        "Approve": {
+          "credential": "Human",
+          "principal": "si05-b",
+          "role": "Admin"
+        }
+      },
+      "predecessors": [
+        "78b+STXsJXLt6FEgpva5zvYNfT3sab3mPB7F8tcC4ls="
+      ]
+    }
+  ],
+  "revocations": [],
+  "session": "efc6fe49"
+}

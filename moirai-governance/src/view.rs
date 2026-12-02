@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use moirai_protocol::governance::hash::Hash;
+use crate::seam::hash::Hash;
 
 use crate::{
     policy::{Credential, Policy, Role, TieBreak},
@@ -17,7 +17,7 @@ use crate::{
 /// invite exactly the question "approved by whom, and accountable to whom" that
 /// the governance plane exists to answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "crypto", derive(Copy))]
+#[cfg_attr(feature = "gov-crypto", derive(Copy))]
 pub struct Membership {
     role: Role,
     credential: Credential,
@@ -52,7 +52,7 @@ impl Membership {
 /// carries an invitee's public key into the DAG before anybody has admitted it,
 /// which is what an invitee shows a bootnode while it is still a stranger.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "crypto", derive(Copy))]
+#[cfg_attr(feature = "gov-crypto", derive(Copy))]
 pub struct Invitation {
     role: Role,
     credential: Credential,
@@ -95,7 +95,7 @@ impl Invitation {
 /// machinery that arbitrates concurrent grants and revokes: one conflict set,
 /// one cut, one verdict. Two mechanisms for one rule is how they drift apart.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(feature = "crypto", derive(Copy))]
+#[cfg_attr(feature = "gov-crypto", derive(Copy))]
 pub enum Subject {
     /// A principal's membership and role.
     Principal(Principal),
@@ -193,8 +193,6 @@ pub struct GovView {
     voids: BTreeSet<Hash>,
     refused_for_stranding: BTreeSet<Hash>,
     arbitrations: BTreeMap<Subject, Arbitration>,
-    withdrawn: BTreeSet<Principal>,
-    withdrawals: BTreeMap<Principal, Hash>,
 }
 
 impl GovView {
@@ -276,36 +274,6 @@ impl GovView {
         &self.arbitrations
     }
 
-    /// The principals whose winning decision at this cut is a withdrawal.
-    ///
-    /// Effective withdrawals only: a `Revoke` counts here when the fold
-    /// carried it (cast by administrators at its own causal position, with
-    /// the revocation quorum in force at its common prefix), arbitration chose
-    /// it over any concurrent decision about the same principal, and the
-    /// last-admin rule did not refuse it. A `Revoke` that a member signed, or
-    /// that fell short of its quorum, is in the DAG and absent here. DT.40
-    /// reads this set, and only this set, to end a pending invitation's place
-    /// in the stability denominator. Also the retiring half of a `Succeed`.
-    pub const fn withdrawn(&self) -> &BTreeSet<Principal> {
-        &self.withdrawn
-    }
-
-    /// The winning decision behind each principal in [`GovView::withdrawn`],
-    /// by the identity the fold gives a decision: the lowest hash among its
-    /// votes, which is also its name for the tie-break.
-    ///
-    /// For a single administrator's `Revoke` that is the `Revoke` itself; for
-    /// a decision carried by several votes it is one of them, and the others
-    /// are the votes for the same withdrawal in the governance log. Like the
-    /// rest of the view it is a function of the cut, so two replicas holding
-    /// the same operations name the same decision, whatever order the
-    /// withdrawals reached them in, and a withdrawal the fold did not carry is
-    /// never named. DT.40, rule R1m-f-p: what a durable fence record names as
-    /// the withdrawal a fenced operation raced.
-    pub const fn withdrawals(&self) -> &BTreeMap<Principal, Hash> {
-        &self.withdrawals
-    }
-
     /// The view of a cut that contains nothing.
     ///
     /// Reachable only by folding at an empty head list, which is what an
@@ -322,8 +290,6 @@ impl GovView {
             voids: BTreeSet::new(),
             refused_for_stranding: BTreeSet::new(),
             arbitrations: BTreeMap::new(),
-            withdrawn: BTreeSet::new(),
-            withdrawals: BTreeMap::new(),
         }
     }
 
@@ -333,11 +299,6 @@ impl GovView {
     /// One parameter per field, deliberately. A builder would put a second way
     /// to describe a governance state into the crate, and two descriptions of
     /// one state is how they diverge.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one parameter per field, as the paragraph above argues; the two \
-                  DT.40 fields made it nine"
-    )]
     pub(crate) const fn new(
         members: BTreeMap<Principal, Membership>,
         invitations: BTreeMap<Principal, Invitation>,
@@ -346,8 +307,6 @@ impl GovView {
         voids: BTreeSet<Hash>,
         refused_for_stranding: BTreeSet<Hash>,
         arbitrations: BTreeMap<Subject, Arbitration>,
-        withdrawn: BTreeSet<Principal>,
-        withdrawals: BTreeMap<Principal, Hash>,
     ) -> Self {
         Self {
             members,
@@ -357,11 +316,33 @@ impl GovView {
             voids,
             refused_for_stranding,
             arbitrations,
-            withdrawn,
-            withdrawals,
         }
     }
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::key::{PublicKey, ReplicaKeypair, SEED_LENGTH};
+
+    fn key(seed: u8) -> PublicKey {
+        ReplicaKeypair::from_seed(&[seed; SEED_LENGTH]).public()
+    }
+
+    #[test]
+    fn an_empty_cut_admits_nobody() {
+        let view = GovView::empty();
+        assert!(view.members().is_empty());
+        assert_eq!(view.admins().count(), 0);
+        assert_eq!(view.role_of(&key(1)), None);
+    }
+
+    #[test]
+    fn a_revoked_principal_and_a_stranger_answer_the_gate_alike() {
+        // Both are "not a member". The gate has one question and the fold gives
+        // it one answer; the history lives in the DAG.
+        let view = GovView::empty();
+        assert!(!view.is_member(&key(1)));
+        assert!(!view.is_member(&key(2)));
+    }
+}

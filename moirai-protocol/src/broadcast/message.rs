@@ -53,8 +53,6 @@ pub struct Message<P, K = kind::Any> {
     _kind: PhantomData<K>,
 }
 
-// The governance fields make Event the large variant; boxing it would cost an allocation per frame.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "test_utils", derive(DeepSizeOf))]
 pub enum Payload<P> {

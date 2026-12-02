@@ -19,10 +19,6 @@ MOIRAI_ROOT="$(cd "$HERE/../.." && pwd)"
 
 INFRA_FILE="$HERE/infra.yml"
 REPLICA_FILE="$HERE/replica.yml"
-# Added to replica.yml only for a governed `up`: the session's governance, and
-# the replica's seed file mounted read-only.
-REPLICA_GOV_FILE="$HERE/replica-governed.yml"
-REPLICA_SEED_FILE="$HERE/replica-seed.yml"
 
 # A worktree checkout carries its branch in the directory name
 # (moirai-model-plane), and `rig.sh` builds `moirai-json-crdt-model-plane:test`
@@ -146,16 +142,6 @@ Options for `up`:
       --log-id HEX       the replica's default log (32 hex); every replica of a
                          session must agree
       --image NAME       replica image tag
-      --seed-file PATH   a governed replica's key: a seed file as
-                         `gov-mint keygen` writes it, mounted read-only into
-                         this replica alone (MOIRAI_GOV_SEED_FILE inside it);
-                         the seed never enters its environment or command
-
-  A governed replica takes its governance from two files named in the
-  environment, both public: GOV_GENESIS_FILE (one signed operation, as
-  `gov-mint genesis` writes it) and GOV_OPS_FILE (a JSON array, as
-  `gov-mint chain` prints it; optional). With neither, nor --seed-file, the
-  replica is ungoverned exactly as before.
 
 Everything takes SESSION_ID from the environment (default: stack), so a second
 session is `SESSION_ID=other stack_interpreter.sh ...` throughout.
@@ -166,8 +152,6 @@ Which file to use for what:
   infra.yml            bootnode and relay (profile tcp), router (profile
                        zenoh), dashboard — the part that outlives a replica.
   replica.yml          exactly one replica, instantiated once per replica.
-  replica-governed.yml added to replica.yml for a governed `up`.
-  replica-seed.yml     added on top of it for `up --seed-file`.
 
 Examples:
   ./stack_interpreter.sh infra up --dashboard
@@ -397,55 +381,13 @@ infra_compose() {
 
 replica_project() { printf 'moirai-replica-%s' "$1"; }
 
-# A governed `up` (set by prepare_governance): the public governance, read
-# from its files, and the absolute path of the seed file to mount. The seed
-# file is never read here; model_node reads it inside the container.
-GOVERNED=
-GOV_GENESIS=
-GOV_OPS=
-SEED_PATH=
-
-prepare_governance() {
-    local seed=$1
-    if [ -z "${GOV_GENESIS_FILE:-}" ]; then
-        [ -z "${GOV_OPS_FILE:-}" ] || die "GOV_OPS_FILE is set without GOV_GENESIS_FILE."
-        [ -z "$seed" ] || die "--seed-file is for a governed replica: set GOV_GENESIS_FILE too."
-        return 0
-    fi
-    [ -f "$GOV_GENESIS_FILE" ] && [ -r "$GOV_GENESIS_FILE" ] \
-        || die "GOV_GENESIS_FILE '$GOV_GENESIS_FILE' is not a readable file."
-    GOV_GENESIS="$(cat "$GOV_GENESIS_FILE")"
-    [ -n "$GOV_GENESIS" ] || die "GOV_GENESIS_FILE '$GOV_GENESIS_FILE' is empty."
-    if [ -n "${GOV_OPS_FILE:-}" ]; then
-        [ -f "$GOV_OPS_FILE" ] && [ -r "$GOV_OPS_FILE" ] \
-            || die "GOV_OPS_FILE '$GOV_OPS_FILE' is not a readable file."
-        GOV_OPS="$(cat "$GOV_OPS_FILE")"
-    fi
-    GOVERNED=1
-    if [ -n "$seed" ]; then
-        [ -f "$seed" ] && [ -r "$seed" ] || die "--seed-file '$seed' is not a readable file."
-        # Compose resolves a relative bind source against the compose file's
-        # directory, so the mount is always given an absolute path.
-        SEED_PATH="$(cd "$(dirname "$seed")" && pwd)/$(basename "$seed")"
-    fi
-}
-
-# The compose files of one replica: replica.yml, then for a governed `up` the
-# governance override and, when it has one, the seed-file override.
-replica_files() {
-    printf '%s\n' -f "$REPLICA_FILE"
-    if [ -n "$GOVERNED" ]; then printf '%s\n' -f "$REPLICA_GOV_FILE"; fi
-    if [ -n "$SEED_PATH" ]; then printf '%s\n' -f "$REPLICA_SEED_FILE"; fi
-}
-
 # The transport's own settings go in explicitly, whatever the host exported:
 # under TCP the bootnode (BOOTNODE_URL from the host if set, as before) and no
 # router; under Zenoh the router and an empty BOOTNODE_URL, which every node
 # reads as unset.
 replica_compose() {
-    local name=$1 port=$2 bootnode router files
+    local name=$1 port=$2 bootnode router
     shift 2
-    mapfile -t files < <(replica_files)
     if [ "$TRANSPORT" = zenoh ]; then
         bootnode=""
         router="$ROUTER_ENDPOINT"
@@ -465,10 +407,7 @@ replica_compose() {
     SESSION_ID="$SESSION_ID" \
     LOG_ID="${LOG_ID:-1a7e9be511a7e9be511a7e9be511a7e9}" \
     METAMODEL_DIR="${METAMODEL_DIR-/metamodels}" \
-    GOV_GENESIS="$GOV_GENESIS" \
-    GOV_OPS="$GOV_OPS" \
-    REPLICA_SEED_PATH="$SEED_PATH" \
-    docker compose "${files[@]}" "$@"
+    docker compose -f "$REPLICA_FILE" "$@"
 }
 
 wait_healthy() {
@@ -551,14 +490,12 @@ cmd_infra_down() {
 # replicas
 # --------------------------------------------------------------------------
 
-# The arguments of `up` (and `config up`): UP_NAME, UP_PORT, then the
-# replica's governance prepared from the environment and --seed-file. Reads
-# files only; starts, creates and changes nothing.
+# The arguments of `up` (and `config up`) into UP_NAME and UP_PORT. Reads
+# arguments only; starts, creates and changes nothing.
 UP_NAME=
 UP_PORT=
 parse_up() {
     [ $# -gt 0 ] || die "usage: $0 up NAME --port N"
-    local seed=""
     UP_NAME=$1
     shift
     case "$UP_NAME" in
@@ -571,7 +508,6 @@ parse_up() {
             --bare) METAMODEL_DIR="" ;;
             --log-id) LOG_ID="$2"; shift ;;
             --image) IMAGE="$2"; shift ;;
-            --seed-file) seed="$2"; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "unknown option for 'up': $1" ;;
         esac
@@ -582,9 +518,6 @@ parse_up() {
         model_node|network_node) ;;
         *) die "--bin takes model_node or network_node, got '${REPLICA_BIN}'" ;;
     esac
-    [ -f "$REPLICA_GOV_FILE" ] || die "replica-governed.yml not found at $REPLICA_GOV_FILE"
-    [ -f "$REPLICA_SEED_FILE" ] || die "replica-seed.yml not found at $REPLICA_SEED_FILE"
-    prepare_governance "$seed"
 }
 
 cmd_up() {
@@ -617,7 +550,7 @@ cmd_up() {
             "Start it on TCP: $0 --tcp up $name --port $port"
     fi
 
-    say "starting replica '$name' (${REPLICA_BIN:-model_node}) on host port $port, transport $TRANSPORT${GOVERNED:+, governed}${SEED_PATH:+, its seed file mounted read-only}"
+    say "starting replica '$name' (${REPLICA_BIN:-model_node}) on host port $port, transport $TRANSPORT"
     replica_compose "$name" "$port" up -d
     wait_healthy "$name" || die "'$name' never became healthy; try: $0 logs $name"
     say "$name is up: http://localhost:$port/api/health"
