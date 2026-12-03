@@ -1901,14 +1901,15 @@ impl Plane {
 
     /// One hosted log's counters.
     fn log_metrics(&self, node: &Node, log_id: &LogId) -> Option<Value> {
-        let stability = replica(node, log_id)?.model().tcsb().stability();
+        let hosted = replica(node, log_id)?;
+        let stability = hosted.model().tcsb().stability();
         let stable_version: serde_json::Map<String, Value> = stability
             .stable_version
             .iter()
             .map(|(id, seq)| (id.clone(), json!(seq)))
             .collect();
         let refusals = node.log_metrics(log_id)?["foreign_log_refusals"].clone();
-        Some(json!({
+        let mut metrics = json!({
             "replica_id": self.replica_id,
             "log_id": log_id.as_str(),
             "stable_prefix": stability.stable_prefix,
@@ -1919,7 +1920,12 @@ impl Plane {
             "known_replicas": stability.known_replicas,
             "ops_applied": self.local_ops.get(log_id).copied().unwrap_or(0),
             "foreign_log_refusals": refusals,
-        }))
+        });
+        let lost = hosted.lost_ops();
+        if lost["total"] != 0 {
+            metrics["lost_ops"] = lost;
+        }
+        Some(metrics)
     }
 
     /// The default log's counters beside the node's.

@@ -5,7 +5,7 @@
 //! remote one passes the fold's gate before `receive`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::iter::successors;
+use std::iter::{once, successors};
 use std::ops::{Bound, Deref, DerefMut};
 
 use moirai_governance::key::unhex;
@@ -388,6 +388,75 @@ fn first_refusal(
     true
 }
 
+/// Why an op was lost: a place in an author's counts, and its name there.
+const STALE: usize = 0;
+const SEQ_TAKEN: usize = 1;
+const CAUSES: [&str; 2] = ["stale", "seq_taken"];
+
+/// How many authors of lost ops are named, and how many lost ops are remembered: past
+/// the first an author is only summed, past the second the oldest is forgotten.
+const LOST_AUTHORS: usize = 256;
+const LOSSES_KEPT: usize = 4096;
+
+/// What tells one op from another: the digest of its author, number, Lamport time,
+/// version and operation.
+type Print = [u8; 32];
+
+/// An event, and the member table its indices are read through.
+type Tabled<'a> = (&'a Event<ModelOp>, &'a Resolver);
+
+// shortcut: a Cut's documents hold JSON floats, which one more relay hop may move by one
+// unit in the last place, so such a repeat reads as another op; when migrations carry
+// floats, build serde_json with float_roundtrip.
+fn print(author: &ReplicaId, (event, table): Tabled) -> Print {
+    let version: BTreeMap<&str, Seq> = event
+        .version()
+        .iter()
+        .filter(|(_, seq)| *seq > 0)
+        .filter_map(|(idx, seq)| Some((table.resolve(idx)?.0.as_str(), seq)))
+        .collect();
+    let parts = (
+        author,
+        event.id().seq(),
+        event.lamport(),
+        version,
+        event.op(),
+    );
+    digest_of(to_json(parts).to_string().as_bytes()).0
+}
+
+/// The remote ops this replica received and dropped for good, since it was opened.
+#[derive(Default)]
+struct Losses {
+    /// Per named author, how many of each cause.
+    authors: BTreeMap<String, [u64; 2]>,
+    /// Those of every other author.
+    others: u64,
+    /// The latest ones, oldest first, so that a copy counts once.
+    kept: VecDeque<Print>,
+}
+
+impl Losses {
+    /// Counts `author`'s op `lost` unless it is remembered; answers whether it is the
+    /// first of its cause from a named author.
+    fn add(&mut self, author: &str, cause: usize, lost: Print) -> bool {
+        if self.kept.contains(&lost) {
+            return false;
+        }
+        if self.kept.len() == LOSSES_KEPT {
+            self.kept.pop_front();
+        }
+        self.kept.push_back(lost);
+        if self.authors.len() == LOST_AUTHORS && !self.authors.contains_key(author) {
+            self.others += 1;
+            return false;
+        }
+        let count = &mut self.authors.entry(author.to_string()).or_default()[cause];
+        *count += 1;
+        *count == 1
+    }
+}
+
 fn to_json(value: impl Serialize) -> Value {
     serde_json::to_value(value).expect("a message of serializable parts serializes")
 }
@@ -449,6 +518,7 @@ impl ReplicaFactory for Factory {
             operations: Vec::new(),
             gate: None,
             floored: false,
+            lost: Losses::default(),
         }
     }
 }
@@ -499,6 +569,7 @@ pub struct InterpReplica {
     /// Whether [`Self::hold_frontier`] turned the stable frontier's floor on since the
     /// replica was opened or last adopted a transfer.
     floored: bool,
+    lost: Losses,
 }
 
 impl InterpReplica {
@@ -512,6 +583,21 @@ impl InterpReplica {
     /// waiting; otherwise once per copy received.
     pub fn operations(&self) -> &[ModelOp] {
         &self.operations
+    }
+
+    /// The remote ops received and dropped for good, per author and cause: stale, or
+    /// another op holds their number. `others` sums the authors past the named ones.
+    /// Not told apart from a repeat: another op under a folded number.
+    pub fn lost_ops(&self) -> Value {
+        let Losses {
+            authors, others, ..
+        } = &self.lost;
+        let total = authors.values().flatten().sum::<u64>() + others;
+        let authors: BTreeMap<&String, BTreeMap<&str, u64>> = authors
+            .iter()
+            .map(|(id, counts)| (id, CAUSES.into_iter().zip(*counts).collect()))
+            .collect();
+        json!({ "total": total, "authors": authors, "others": others })
     }
 
     fn message(&self, payload: Payload, resolver: &Resolver) -> Value {
@@ -626,13 +712,125 @@ impl InterpReplica {
         self.hold_frontier();
     }
 
-    /// Whether the Tcsb drops `op` as stale: it does not follow everything stable here.
-    fn stale(&self, op: &Held) -> bool {
+    /// The copies held here of the `wanted` ops (author and number): held or waiting at
+    /// the gate, in the inbox, or delivered and not folded.
+    fn copies<'a>(
+        &'a self,
+        wanted: &HashSet<(&str, Seq)>,
+        delivered: &HashMap<String, Seq>,
+    ) -> HashMap<(&'a str, Seq), Tabled<'a>> {
+        let tcsb = self.replica.replica.tcsb();
+        let have = |author: &str| delivered.get(author).copied().unwrap_or(0);
+        let held = self.gate.iter().flat_map(|gate| gate.held.values());
+        let gated = held
+            .flat_map(BTreeMap::values)
+            .chain(self.replica.waiting.values())
+            .map(|op| (&op.event, &op.resolver));
+        // The outbox is long, and most frames want nothing of it.
+        let taken = wanted.iter().any(|(author, seq)| *seq <= have(author));
+        let outbox = taken.then(|| tcsb.outbox()).into_iter().flatten();
+        // An adopted outbox may hold what its donor had not delivered.
+        let kept = outbox.filter(|event| event.id().seq() <= have(&event.id().origin_id().0));
+        let tabled = |event: &'a Event<ModelOp>| (event, event.version().resolver());
+        gated
+            .chain(tcsb.inbox().chain(kept).map(tabled))
+            .map(|op| ((op.0.id().origin_id().0.as_str(), op.0.id().seq()), op))
+            .filter(|(key, _)| wanted.contains(key))
+            .collect()
+    }
+
+    /// For each of a frame's events at the gate, whether another op of its author, not
+    /// this replica, holds its number here.
+    fn clashes(&self, events: &[&Event<ModelOp>], table: &Resolver) -> Vec<bool> {
+        let wanted: HashSet<(&str, Seq)> = events
+            .iter()
+            .filter(|event| event.id().origin_id() != self.replica.id() && !self.unseen(event))
+            .map(|event| (event.id().origin_id().0.as_str(), event.id().seq()))
+            .collect();
+        if wanted.is_empty() {
+            return vec![false; events.len()];
+        }
+        let copies = self.copies(&wanted, &self.delivered_by_origin());
+        events
+            .iter()
+            .map(|event| {
+                let author = event.id().origin_id();
+                copies
+                    .get(&(author.0.as_str(), event.id().seq()))
+                    .is_some_and(|copy| print(author, *copy) != print(author, (event, table)))
+            })
+            .collect()
+    }
+
+    /// Governance off, counts what the Tcsb drops of one frame's `events`, each with the
+    /// author the Tcsb reads, just before it is handed them.
+    fn count_drops<'a>(
+        &mut self,
+        events: impl Iterator<Item = (&'a ReplicaId, &'a Event<ModelOp>)>,
+        table: &'a Resolver,
+    ) {
+        let events: Vec<_> = events.collect();
+        let delivered = self.delivered_by_origin();
+        let wanted = events
+            .iter()
+            .map(|(author, event)| (author.0.as_str(), event.id().seq()))
+            .collect();
+        let mut copies = self.copies(&wanted, &delivered);
+        let mut lost = Vec::new();
+        for (author, event) in events {
+            let key = (author.0.as_str(), event.id().seq());
+            let op = || print(author, (event, table));
+            let copy = copies.get(&key).map(|copy| print(author, *copy));
+            if copy.is_some_and(|copy| copy == op()) {
+                continue;
+            }
+            if key.1 <= delivered.get(key.0).copied().unwrap_or(0) {
+                // Folded, there is no copy to compare with: taken as a repeat.
+                if copy.is_some() {
+                    lost.push((key, SEQ_TAKEN, op(), None));
+                }
+            } else if self.stale(event, table) {
+                lost.push((key, STALE, op(), None));
+            } else {
+                // The inbox keeps the later of two: the earlier is the lost one.
+                copies.insert(key, (event, table));
+                lost.extend(copy.map(|earlier| (key, SEQ_TAKEN, earlier, Some(op()))));
+            }
+        }
+        for ((author, seq), cause, op, by) in lost {
+            self.lose(author, seq, cause, op, by);
+        }
+    }
+
+    /// Counts `author`'s op `lost`, logging the first per author and cause. A remembered
+    /// loss that now replaces it (`by`) is lost no more: it stands for `lost` instead.
+    fn lose(&mut self, author: &str, seq: Seq, cause: usize, lost: Print, by: Option<Print>) {
+        if let Some(kept) = self.lost.kept.iter_mut().find(|kept| Some(**kept) == by) {
+            *kept = lost;
+            return;
+        }
+        // Governed, a stale op's refusal is logged already.
+        if self.lost.add(author, cause, lost) && (cause != STALE || self.gate.is_none()) {
+            let why = match cause {
+                STALE => "it does not follow ops already stable here",
+                _ => "another op of theirs holds its number here",
+            };
+            eprintln!(
+                "[{}] log {} dropped {author}'s op {seq}: {}, {why} (later ones of {author} are counted, not logged)",
+                self.replica_id(),
+                self.log,
+                CAUSES[cause]
+            );
+        }
+    }
+
+    /// Whether the Tcsb drops `event` as stale: it does not follow everything stable here.
+    fn stale(&self, event: &Event<ModelOp>, table: &Resolver) -> bool {
         let tcsb = self.replica.tcsb();
         let stable = tcsb.last_stable_version();
         let follows = |id| {
-            let idx = op.resolver.get(id)?;
-            Some(op.event.version().seq_by_idx(idx))
+            let idx = table.get(id)?;
+            Some(event.version().seq_by_idx(idx))
         };
         stable.iter().any(|(idx, seq)| {
             let id = stable.resolver().resolve(idx);
@@ -649,9 +847,14 @@ impl InterpReplica {
             self.operations.push(op.event.op().clone());
         }
         // A stale one would wait for good behind an event refused as stale.
-        if !op.ready(&self.delivered_by_origin()) && !self.stale(&op) {
+        let stale = self.stale(&op.event, &op.resolver);
+        if !stale && !op.ready(&self.delivered_by_origin()) {
             self.replica.waiting.insert(key, op);
             return;
+        }
+        if stale {
+            let lost = print(op.event.id().origin_id(), (&op.event, &op.resolver));
+            self.lose(&key.0, key.1, STALE, lost, None);
         }
         let survivor = survived.then(|| op.event.clone());
         self.receive(op.event, op.resolver);
@@ -696,6 +899,14 @@ impl InterpReplica {
     /// Admits, holds or refuses one remote event, attested at the frame.
     fn admit(&mut self, op: Held) {
         if !self.unseen(&op.event) {
+            // Signed, an unproven op says nothing about the author it names.
+            let signed = self.gate.as_ref().is_some_and(|gate| gate.signer.is_some());
+            if (op.authorship.is_proven() || !signed) && self.clashes(&[&op.event], &op.resolver)[0]
+            {
+                let author = op.event.id().origin_id();
+                let lost = print(author, (&op.event, &op.resolver));
+                self.lose(&author.0, op.event.id().seq(), SEQ_TAKEN, lost, None);
+            }
             return;
         }
         let origin = op.event.id().origin_id().0.clone();
@@ -1012,6 +1223,7 @@ impl InterpReplica {
                 gate.transfers_refused,
                 gate.last_refused_transfer.as_deref(),
             );
+            journal.count_lost(&self.log, self.lost_ops());
         }
     }
 
@@ -1354,9 +1566,13 @@ impl ReplicaPort for InterpReplica {
                 }
                 Payload::Since(_) => return Err(format!("a frontier from {from} is not an event")),
             };
+            let received: Vec<&Event<ModelOp>> = events.iter().map(|(event, _)| event).collect();
+            let clashes = self.clashes(&received, &resolver);
             let events: Vec<(Event<ModelOp>, Cut)> = events
                 .into_iter()
-                .filter(|(event, _)| self.unseen(event))
+                .zip(clashes)
+                .filter(|((event, _), clash)| *clash || self.unseen(event))
+                .map(|(event, _)| event)
                 .collect();
             let attested = self.attest(&events);
             for ((event, cut), attestation) in events.into_iter().zip(attested) {
@@ -1383,6 +1599,7 @@ impl ReplicaPort for InterpReplica {
             Payload::Event(event) | Payload::Governed(event, _) => {
                 // Its own event is dropped: the Tcsb panics on it.
                 if event.id().origin_id() != self.replica.id() {
+                    self.count_drops(once((event.id().origin_id(), &event)), &resolver);
                     self.operations.push(event.op().clone());
                     self.receive(event, resolver);
                 }
@@ -1399,6 +1616,10 @@ impl ReplicaPort for InterpReplica {
                     return Ok(());
                 }
                 self.hold_frontier_before(version.origin_id(), &resolver);
+                let authored = events
+                    .iter()
+                    .filter_map(|event| Some((resolver.resolve(event.id().idx())?, event)));
+                self.count_drops(authored, &resolver);
                 self.operations
                     .extend(events.iter().map(|event| event.op().clone()));
                 let batch = Batch::new(events, version);

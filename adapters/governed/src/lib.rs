@@ -106,6 +106,15 @@ impl Journal {
         }
     }
 
+    /// `log`'s lost ops, once there are any.
+    pub fn count_lost(&mut self, log: &str, lost: Value) {
+        if let Some(entry) = self.admission.get_mut(log)
+            && lost["total"] != 0
+        {
+            entry["lost_ops"] = lost;
+        }
+    }
+
     /// Ask `peer` for G: it sent an op naming governance ops this node lacks.
     pub fn want_sync(&mut self, peer: &str) {
         self.wanted.insert(peer.to_string());
