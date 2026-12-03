@@ -163,6 +163,21 @@
 //! - `MOIRAI_UNSAVED_ROWS`, `MOIRAI_UNSAVED_BYTES` — the limits, default `100000` and
 //!   `268435456` (of the rows' bodies)
 //!
+//! # The signed history
+//!
+//! With `MOIRAI_HISTORY_DIR` set, under `signed` only, the node writes the history of each log
+//! it made (its own default log, a created model, a migration's successor) in
+//! `<dir>/<log id>/`: `records.jsonl`, a line per saved operation, and signed checkpoints
+//! `checkpoint-<n>.bin` and `.sig`, after 64 records, after 10 s and at SIGTERM. Without
+//! `MOIRAI_DATA_DIR` the rows are kept in memory, nothing is held back, and a directory that
+//! holds records is refused. A history that cannot be written stops, and the model goes on:
+//! `capture_invariant_broken` and its cause are in that model's metrics and in the health answer.
+//!
+//! - `MOIRAI_HISTORY_DIR` — the directory, for its owner only; unset or empty means no history
+//!
+//! With either variable set, SIGTERM saves what is queued, sends what is then free to go, writes
+//! the last checkpoints and ends the node with 0, or with 1 when something is not saved.
+//!
 //! # Monitoring
 //!
 //! Set `DASHBOARD_URL` to have the replica post what it delivers, and what the
@@ -293,7 +308,8 @@
 //! - `GET  /api/state`     — query the default log's state
 //! - `GET  /api/metamodel` — the first metamodel descriptor, when configured
 //! - `GET  /api/metrics`   — causal-stability and log-size counters
-//! - `GET  /api/health`    — health check; `data_lost` names each log with that warning
+//! - `GET  /api/health`    — health check; `data_lost` names each log with that warning, and
+//!   `capture_invariant_broken` each log whose history stopped
 //! - `GET  /api/peers`     — list connected peers
 //! - `POST /api/leave`     — deregister from the bootnode session
 //! - `POST /api/pause/<id>`  — simulate disconnection from a peer
@@ -314,7 +330,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use moirai_audit::version::{attestation, payload_v1, version_digest};
+use moirai_audit::history::{CheckpointContext, checkpoint_bytes};
+use moirai_audit::version::{VersionError, attestation, payload_v1, rules_digest, version_digest};
 use moirai_governance::key::{SEED_ENV, SEED_LENGTH, unhex};
 use moirai_governance::policy::{Credential, Role};
 use moirai_governance::seam::hash::Hash;
@@ -328,7 +345,7 @@ use moirai_netstack_http::{
     Answer, HttpApi, Routes, Takeover, batch_answer, error, json_answer, not_found, op_answer,
     state_answer,
 };
-use moirai_netstack_interp::{Factory, InterpReplica, Model, factory, fold_writers};
+use moirai_netstack_interp::{Factory, InterpReplica, Model, factory, fold_writers, history_entry};
 use moirai_netstack_node::{BatchOutcome, BatchResult, OpResult};
 use moirai_netstack_start::dashboard::{DashboardConfig, DashboardSink, SnapshotRecord, now_ms};
 use moirai_netstack_store::{Store, UNSAVED_BYTES, UNSAVED_ROWS};
@@ -506,6 +523,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one pass of the event loop spends on the copies still being
 /// written; the rest of the loop is served between two steps.
 const COPY_STEP: Duration = Duration::from_millis(50);
+
+/// How long one pass of the event loop sends what was saved.
+const SEND_STEP: Duration = Duration::from_millis(50);
 
 /// How long a peer an ask for G could not reach waits before it is asked again.
 const GOV_RETRY: Duration = Duration::from_secs(1);
@@ -713,18 +733,37 @@ fn parse_lifted<T: DeserializeOwned>(body: &str) -> Result<T, serde_json::Error>
         .inspect_err(|e| eprintln!("Refusing an unreadable operation body: {e}"))
 }
 
-/// Whether a log of this node warned that its data was lost.
-static DATA_LOST: AtomicBool = AtomicBool::new(false);
+/// Whether a log of this node warned that its data was lost, or that its history stopped.
+static WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Whether SIGTERM asked the node to end.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Lets SIGTERM set [`STOP`], for the event loop to see.
+fn stop_on_sigterm() -> std::io::Result<()> {
+    extern "C" fn stop(_: std::ffi::c_int) {
+        STOP.store(true, Ordering::Relaxed);
+    }
+    unsafe extern "C" {
+        fn signal(signum: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
+    }
+    const SIGTERM: std::ffi::c_int = 15;
+    // SAFETY: the handler lives as long as the process and only stores to an atomic.
+    match unsafe { signal(SIGTERM, stop) } {
+        usize::MAX => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
 
 /// The routes model_node answers itself; the library answers health until a log
-/// warns of lost data, log-id, state, peers, pause and resume.
+/// warns, log-id, state, peers, pause and resume.
 fn claims(method: &str, path: &str) -> Option<Takeover> {
     let segments: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
     match (method, segments.as_slice()) {
         ("POST", ["api", "op"]) | ("POST", ["api", "model", _, "op"]) => Some(Takeover::Op),
         ("POST", ["api", "ops"]) | ("POST", ["api", "model", _, "ops"]) => Some(Takeover::Batch),
         ("POST", ["api", "leave"]) => Some(Takeover::Control),
-        ("GET", ["api", "health"]) if DATA_LOST.load(Ordering::Relaxed) => Some(Takeover::Read),
+        ("GET", ["api", "health"]) if WARNED.load(Ordering::Relaxed) => Some(Takeover::Read),
         ("GET", ["api", "metrics" | "models"]) | (_, ["api", "model", ..]) => Some(Takeover::Read),
         _ => None,
     }
@@ -753,7 +792,8 @@ struct Plane {
     /// While the node awaits its join (NW.39): the ops G held when it last grew from this node
     /// alone, so G growing past it means a peer's ops arrived.
     awaiting_join: Option<u64>,
-    /// What the node delivered, saved in the background when MOIRAI_DATA_DIR is set.
+    /// What the node delivered, saved in the background when MOIRAI_DATA_DIR is set, and
+    /// exported when MOIRAI_HISTORY_DIR is.
     store: Option<Store>,
     /// Model events still to be sent, in row order.
     unsent: VecDeque<Unsent>,
@@ -783,6 +823,25 @@ fn frontier(hosted: &InterpReplica) -> Vec<(String, u64)> {
         .filter(|(_, seq)| *seq > 0)
         .filter_map(|(idx, seq)| Some((resolver.resolve(idx)?.0.clone(), seq as u64)))
         .collect()
+}
+
+/// The state a model is served in, and its version's payload.
+fn version(
+    hosted: &InterpReplica,
+    log_id: &LogId,
+    rules: &str,
+    session: &str,
+) -> Result<(String, Vec<u8>), VersionError> {
+    let export = hosted.read_state().to_string();
+    let frontier = frontier(hosted);
+    let payload = payload_v1(
+        log_id.as_str(),
+        rules,
+        export.as_bytes(),
+        &frontier,
+        session,
+    )?;
+    Ok((export, payload))
 }
 
 /// `GET /api/model/{id}/version`: the frontier as RFC 8785 (JCS) bytes, keys in
@@ -1129,16 +1188,8 @@ impl Plane {
             .iter()
             .map(ToString::to_string)
             .collect();
-        let export = hosted.read_state().to_string();
-        let failed = |e: moirai_audit::version::VersionError| (500, e.to_string());
-        let payload = payload_v1(
-            log_id.as_str(),
-            rules,
-            export.as_bytes(),
-            &frontier(&hosted),
-            &session,
-        )
-        .map_err(failed)?;
+        let failed = |e: VersionError| (500, e.to_string());
+        let (export, payload) = version(&hosted, log_id, rules, &session).map_err(failed)?;
         let digest = version_digest(&payload);
         let attested = attestation(&key, &digest, &session, &heads).map_err(failed)?;
         Ok(json!({
@@ -1149,6 +1200,90 @@ impl Plane {
             "signer": key.key().display_id(),
             "model_id": log_id.as_str(),
         }))
+    }
+
+    /// Lets the own operations of a log this node makes go, and captures its history.
+    fn made(&self, node: &Node, log_id: &LogId) {
+        if let Some(hosted) = replica(node, log_id) {
+            hosted.let_go();
+        }
+        if let Some(store) = &self.store {
+            store.capture(log_id.as_str());
+        }
+    }
+
+    /// Signs and queues the checkpoints that are due, or, at the end, all there are to make.
+    fn checkpoint(&self, node: &Node, all: bool) {
+        let Some(store) = &self.store else { return };
+        for (log, last, head) in store.due(all) {
+            match self.checkpoint_of(node, &log, last, &head) {
+                Ok(Some((bin, sig))) => store.checkpoint(&log, last, bin, sig),
+                Ok(None) => {}
+                Err(why) => store.break_off(&log, &format!("no checkpoint can be made: {why}")),
+            }
+        }
+    }
+
+    /// The checkpoint over the `last` records of a log, and its signature by the node's own key;
+    /// `None` while the log has no descriptor.
+    fn checkpoint_of(
+        &self,
+        node: &Node,
+        log: &str,
+        last: u64,
+        head: &[u8; 32],
+    ) -> Result<Option<(Vec<u8>, [u8; 64])>, String> {
+        let log_id = LogId::parse(log).map_err(|e| e.to_string())?;
+        let hosted = replica(node, &log_id).ok_or("it is not hosted")?;
+        let Some(descriptor) = descriptor_in_force(hosted.model()) else {
+            return Ok(None);
+        };
+        let rules = rules_digest(descriptor.as_bytes()).ok_or("its descriptor does not read")?;
+        let key = node_key(&self.replica_id).ok_or("the node has no key")?;
+        let gov = self.governance.as_ref().and_then(|gov| node.hosted(gov));
+        let gov = gov
+            .and_then(Governed::gov)
+            .ok_or("there is no governance")?;
+        let plane = gov.plane().read();
+        let session = plane.session_id();
+        let (_, payload) = version(&hosted, &log_id, &rules, &session.as_hash().to_string())
+            .map_err(|e| e.to_string())?;
+        let frontier = frontier(&hosted)
+            .into_iter()
+            .map(|(id, count)| Some((unhex(&id)?, count)))
+            .collect::<Option<Vec<([u8; 32], u64)>>>()
+            .ok_or("a writer is no key")?;
+        let delivered: u64 = frontier.iter().map(|(_, count)| count).sum();
+        if delivered != last {
+            return Err(format!(
+                "{delivered} operations are delivered, and {last} recorded"
+            ));
+        }
+        let heads = plane.gref();
+        let context = CheckpointContext {
+            frontier,
+            version_digest: unhex(&version_digest(&payload)).ok_or("a digest is not hex")?,
+            rules_digest: unhex(&rules).ok_or("a digest is not hex")?,
+            session: *session.as_hash().as_bytes(),
+            gov_heads: heads.heads().iter().map(|head| *head.as_bytes()).collect(),
+        };
+        let bin = checkpoint_bytes(log, key.key().as_bytes(), last, head, &context)
+            .map_err(|e| e.to_string())?;
+        let sig = key.sign(&bin).to_bytes();
+        Ok(Some((bin, sig)))
+    }
+
+    /// Ends the node: saves and exports what is queued, and sends what is then free to go.
+    /// Answers the exit code.
+    fn stop(&mut self, node: &mut Node) -> i32 {
+        self.checkpoint(node, true);
+        let (rows, edits) = self.store.as_mut().map_or((0, 0), Store::close);
+        self.send_saved(node, None);
+        if rows == 0 {
+            return 0;
+        }
+        eprintln!("[{}] stopped with {edits} edits not saved", self.replica_id);
+        1
     }
 
     /// Serve one more descriptor, now: `added: false` when this key is held.
@@ -1404,8 +1539,8 @@ impl Plane {
         if let Some(hosted) = node.hosted(&log_id) {
             hosted.expect_rules_digest(&key);
         }
-        if created && let Some(hosted) = replica(node, &log_id) {
-            hosted.let_go();
+        if created {
+            self.made(node, &log_id);
         }
         self.bindings.insert(
             log_id.clone(),
@@ -1487,28 +1622,38 @@ impl Plane {
         }
     }
 
-    /// Queues the events applied to `log_id` since the last call, and sends what may go.
+    /// The store, when what is unsaved is held back.
+    fn saving(&self) -> Option<&Store> {
+        self.store.as_ref().filter(|store| store.on_disk())
+    }
+
+    /// Queues the events applied to `log_id` since the last call, and sends them when they may
+    /// go and none waits before them; else the event loop does.
     fn send_events(&mut self, node: &mut Node, log_id: &LogId, events: Vec<Value>) {
         if events.is_empty() {
             return;
         }
-        let saving = self.store.as_ref().map(Store::saving);
+        let saving = self.saving().map(Store::saving);
+        let first = self.unsent.is_empty();
         self.unsent.push_back(Unsent {
             row: saving.map_or(0, |saving| saving.recorded),
             log_id: log_id.clone(),
             events,
         });
-        self.send_saved(node);
+        if first {
+            self.send_saved(node, None);
+        }
     }
 
-    /// Sends the queued events that are saved, but for those of logs that hold theirs back.
-    fn send_saved(&mut self, node: &mut Node) {
-        let saving = self.store.as_ref().map(Store::saving);
+    /// Sends the queued events that are saved, but for those of logs that hold theirs back:
+    /// one frame at least, and no more once `until` has passed.
+    fn send_saved(&mut self, node: &mut Node, until: Option<Instant>) {
+        let saving = self.saving().map(Store::saving);
         let saved = saving.map_or(u64::MAX, |saving| saving.saved);
         let ready = self.unsent.partition_point(|unsent| unsent.row <= saved);
-        let ready: Vec<Unsent> = self.unsent.drain(..ready).collect();
+        let mut ready: VecDeque<Unsent> = self.unsent.drain(..ready).collect();
         let mut waiting = Vec::new();
-        for unsent in ready {
+        while let Some(unsent) = ready.pop_front() {
             let (lost, held) = replica(node, &unsent.log_id).map_or((false, false), |log| {
                 (!log.data_lost().is_null(), log.holds_back())
             });
@@ -1519,7 +1664,13 @@ impl Plane {
             } else {
                 self.asked.remove(&unsent.log_id);
                 node.broadcast_events(&unsent.log_id, unsent.events);
+                if until.is_some_and(|until| Instant::now() >= until) {
+                    break;
+                }
             }
+        }
+        for unsent in ready.into_iter().rev() {
+            self.unsent.push_front(unsent);
         }
         for unsent in waiting.into_iter().rev() {
             let asked = self.asked.get(&unsent.log_id);
@@ -1817,9 +1968,7 @@ impl Plane {
         })?;
         node.host_log(successor.clone())
             .expect("the successor's id was checked free");
-        if let Some(hosted) = replica(node, &successor) {
-            hosted.let_go();
-        }
+        self.made(node, &successor);
         self.bindings.insert(
             successor.clone(),
             Binding {
@@ -2052,6 +2201,13 @@ impl Plane {
         if !warning.is_null() {
             metrics["data_lost"] = warning;
         }
+        let store = self.store.as_ref();
+        if let Some(broken) = store.and_then(|store| store.captured(log_id.as_str())) {
+            metrics["capture_invariant_broken"] = json!(broken.is_some());
+            if let Some(why) = broken {
+                metrics["capture_invariant_cause"] = json!(why);
+            }
+        }
         Some(metrics)
     }
 
@@ -2064,6 +2220,13 @@ impl Plane {
             .collect()
     }
 
+    /// The logs whose history stopped, and why.
+    fn broken(&self) -> BTreeMap<String, String> {
+        self.store
+            .as_ref()
+            .map_or_else(BTreeMap::new, Store::broken)
+    }
+
     /// `GET /api/health`: the library's answer, and the warnings.
     fn health(&self, node: &Node) -> Value {
         let mut health = json!({
@@ -2074,6 +2237,10 @@ impl Plane {
         let lost = Self::data_lost(node);
         if !lost.is_empty() {
             health["data_lost"] = json!(lost);
+        }
+        let broken = self.broken();
+        if !broken.is_empty() {
+            health["capture_invariant_broken"] = json!(broken);
         }
         health
     }
@@ -2111,7 +2278,7 @@ impl Plane {
                 "frames_not_hosted".to_string(),
                 json!(node.frames_not_hosted()),
             );
-            if let Some(store) = &self.store {
+            if let Some(store) = self.saving() {
                 let saved = store.saved();
                 let queued = store.last().saturating_sub(saved);
                 let unsent: usize = self.unsent.iter().map(|unsent| unsent.events.len()).sum();
@@ -2884,10 +3051,28 @@ fn refuse(replica_id: &str, why: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-/// The store in `MOIRAI_DATA_DIR`, when it is set; one that cannot be used ends the process,
-/// naming the variable, the path and why.
-fn data_store(replica_id: &str) -> Option<Store> {
-    let dir = path_var("MOIRAI_DATA_DIR")?;
+/// The store in `MOIRAI_DATA_DIR`, or one in memory when only `MOIRAI_HISTORY_DIR` is set; with
+/// its history when that is. One that cannot be used ends the process, naming the variable, the
+/// path and why.
+fn data_store(replica_id: &str, genesis: Option<&GenesisCertificate>) -> Option<Store> {
+    let dir = path_var("MOIRAI_DATA_DIR");
+    let history = path_var("MOIRAI_HISTORY_DIR").map(|history| {
+        let signed = genesis.filter(|genesis| genesis.signed().is_signed());
+        match signed.zip(node_key(replica_id)) {
+            Some((genesis, key)) => (history, genesis.session_id(), key),
+            None => {
+                let mode = if genesis.is_some() { "lite" } else { "off" };
+                let why = format!(
+                    "MOIRAI_HISTORY_DIR is set ({}) while MOIRAI_GOVERNANCE is {mode}; a history is written only under signed",
+                    history.display()
+                );
+                refuse(replica_id, why)
+            }
+        }
+    });
+    if dir.is_none() && history.is_none() {
+        return None;
+    }
     let number = |name: &str, unit: &str, default: u64| {
         let value = env::var_os(name).filter(|value| !value.is_empty());
         match value.map(|value| value.to_string_lossy().into_owned()) {
@@ -2901,8 +3086,18 @@ fn data_store(replica_id: &str) -> Option<Store> {
     let every = number("MOIRAI_SAVE_INTERVAL_MS", "milliseconds", 1000);
     let rows = number("MOIRAI_UNSAVED_ROWS", "rows", UNSAVED_ROWS);
     let bytes = number("MOIRAI_UNSAVED_BYTES", "bytes", UNSAVED_BYTES);
-    let opened = Store::open(&dir, replica_id, Duration::from_millis(every));
+    let every = Duration::from_millis(every);
+    let opened = match &dir {
+        Some(dir) => Store::open(dir, replica_id, every),
+        None => Store::in_memory(replica_id, every),
+    };
     let store = opened.unwrap_or_else(|e| refuse(replica_id, format!("MOIRAI_DATA_DIR {e}")));
+    if let Some((history, session, key)) = history
+        && let Err(e) = store.export_to(&history, &key, session.as_hash().as_bytes(), history_entry)
+    {
+        refuse(replica_id, format!("MOIRAI_HISTORY_DIR {e}"))
+    }
+    let Some(dir) = dir else { return Some(store) };
     // An empty node would give its own saved numbers out again.
     if store.last() > 0 {
         let why = format!(
@@ -3277,7 +3472,7 @@ fn main() {
         })
         .kind();
 
-    let store = data_store(&replica_id);
+    let store = data_store(&replica_id, genesis.as_ref());
     let mut awaiting_join = false;
     let Started {
         mut node,
@@ -3339,10 +3534,6 @@ fn main() {
             store.as_ref(),
         ),
     };
-
-    if minted && let Some(hosted) = replica(&node, node.log_id()) {
-        hosted.let_go();
-    }
 
     // Metamodel discovery, on the same terms as everything below: no readable
     // descriptor, no `/api/metamodel` — the endpoint answers 404 exactly as it
@@ -3410,6 +3601,14 @@ fn main() {
     }
     let mut plane = Plane::new(&replica_id, descriptors);
     plane.store = store;
+    if minted {
+        plane.made(&node, node.log_id());
+    }
+    if plane.store.is_some()
+        && let Err(e) = stop_on_sigterm()
+    {
+        refuse(&replica_id, format!("cannot wait for SIGTERM: {e}"));
+    }
     plane.governance = genesis
         .as_ref()
         .map(|genesis| moirai_netstack_governed::log_id(&genesis.session_id()));
@@ -3477,7 +3676,10 @@ fn main() {
     );
 
     eprintln!("[{replica_id}] Entering main event loop");
-    loop {
+    let code = loop {
+        if STOP.load(Ordering::Relaxed) {
+            break plane.stop(&mut node);
+        }
         if let Some(api) = &api {
             api.serve(&mut node, &mut plane);
         }
@@ -3485,7 +3687,7 @@ fn main() {
         plane.reconcile_discovered_peers(&mut node);
         plane.resolve_bindings(&node);
         node.poll();
-        plane.send_saved(&mut node);
+        plane.send_saved(&mut node, Some(Instant::now() + SEND_STEP));
         plane.take_skipped(&mut node);
         plane.join_on_peer_history(&mut node);
         plane.sync_governance(&mut node);
@@ -3493,9 +3695,15 @@ fn main() {
         plane.collect_deliveries();
         plane.report_to_dashboard(&node);
         // The health answer is the library's until then.
-        if !DATA_LOST.load(Ordering::Relaxed) && !Plane::data_lost(&node).is_empty() {
-            DATA_LOST.store(true, Ordering::Relaxed);
+        if !WARNED.load(Ordering::Relaxed)
+            && !(Plane::data_lost(&node).is_empty() && plane.broken().is_empty())
+        {
+            WARNED.store(true, Ordering::Relaxed);
         }
+        plane.checkpoint(&node, false);
         thread::sleep(Duration::from_millis(10));
-    }
+    };
+    // Closes the links: what was sent leaves first.
+    drop(node);
+    std::process::exit(code);
 }
