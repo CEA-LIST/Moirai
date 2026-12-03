@@ -47,6 +47,8 @@ moirai-netstack-interp = { path = "../adapters/interp" }
 # The governance log G and its genesis, hosted when MOIRAI_GOVERNANCE=lite (GV.02).
 moirai-netstack-governed = { path = "../adapters/governed" }
 moirai-governance = { path = "../moirai-governance" }
+# model_node saves what it delivered when MOIRAI_DATA_DIR is set (ST.27).
+moirai-netstack-store = { path = "../adapters/store" }
 # GET /api/model/{id}/capture: a signed version, its bytes in base64 (GV.16).
 moirai-audit = { path = "../adapters/audit" }
 base64 = "0.22"

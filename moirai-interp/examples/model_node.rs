@@ -142,6 +142,19 @@
 //! leaves it out, `/api/model/<G>/...` answers 404, and `/api/metrics` names
 //! it as `governance_log` (its `hosted_logs` counts it).
 //!
+//! # What is saved
+//!
+//! With `MOIRAI_DATA_DIR` set, the node saves every model operation it delivered and every
+//! governance operation it placed in one SQLite file there, from a thread of its own; no
+//! edit waits for the disk. The node makes the directory, for its owner only. Nothing is
+//! read back yet, so a directory that holds rows is refused at start, as is one that another
+//! node has open or owns, one that others can enter and one that cannot be written.
+//! `GET /api/metrics` then has `store`: the rows `saved`, the rows `queued`, and `error`
+//! while the last commit failed.
+//!
+//! - `MOIRAI_DATA_DIR` — the directory; unset or empty means nothing is saved
+//! - `MOIRAI_SAVE_INTERVAL_MS` — gap between two commits, default `1000`
+//!
 //! # Monitoring
 //!
 //! Set `DASHBOARD_URL` to have the replica post what it delivers, and what the
@@ -310,6 +323,7 @@ use moirai_netstack_http::{
 use moirai_netstack_interp::{Factory, InterpReplica, Model, factory, fold_writers};
 use moirai_netstack_node::{BatchOutcome, BatchResult, OpResult};
 use moirai_netstack_start::dashboard::{DashboardConfig, DashboardSink, SnapshotRecord, now_ms};
+use moirai_netstack_store::Store;
 use moirai_netstack_transport::HashMap;
 use moirai_netstack_transport::any_transport::AnyTransport;
 use moirai_netstack_transport::discovery::{Discovery, DiscoveryConfig};
@@ -728,6 +742,8 @@ struct Plane {
     /// While the node awaits its join (NW.39): the ops G held when it last grew from this node
     /// alone, so G growing past it means a peer's ops arrived.
     awaiting_join: Option<u64>,
+    /// What the node delivered, saved in the background when MOIRAI_DATA_DIR is set.
+    store: Option<Store>,
 }
 
 fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<std::cell::Ref<'a, InterpReplica>> {
@@ -776,6 +792,7 @@ impl Plane {
             gov_retry: BTreeMap::new(),
             self_only_rosters: Some(0),
             awaiting_join: None,
+            store: None,
         }
     }
 
@@ -1993,6 +2010,15 @@ impl Plane {
                 "frames_not_hosted".to_string(),
                 json!(node.frames_not_hosted()),
             );
+            if let Some(store) = &self.store {
+                let saved = store.saved();
+                let queued = store.last().saturating_sub(saved);
+                let mut entry = json!({ "saved": saved, "queued": queued });
+                if let Some(error) = store.error() {
+                    entry["error"] = json!(error);
+                }
+                fields.insert("store".to_string(), entry);
+            }
         }
         metrics
     }
@@ -2561,7 +2587,8 @@ struct Started {
 }
 
 /// The node over `transport`, hosting `log_id` with `members`, each of which
-/// must be a valid replica id, and G with `gov_ops` merged when `genesis` is given.
+/// must be a valid replica id, and G with `gov_ops` merged when `genesis` is given. What it
+/// delivers goes to `store`.
 fn open_node(
     replica_id: String,
     members: &[String],
@@ -2569,6 +2596,7 @@ fn open_node(
     log_id: LogId,
     genesis: Option<&GenesisCertificate>,
     gov_ops: &[SignedGovOp],
+    store: Option<&Store>,
 ) -> Node {
     for member in members {
         if let Err(error) = moirai_protocol::replica::validate_replica_id(member) {
@@ -2576,16 +2604,23 @@ fn open_node(
         }
     }
     // governance() refused a signed genesis without a key, so only lite and off reach governed().
-    let logs = match (genesis, node_key(&replica_id)) {
+    let mut inner = factory();
+    if let Some(store) = store {
+        inner.record_to(store.recorder());
+    }
+    let mut logs = match (genesis, node_key(&replica_id)) {
         (Some(genesis), Some(key)) if genesis.signed().is_signed() => {
-            let mut logs = moirai_netstack_governed::signed(factory(), genesis.clone(), key);
+            let mut logs = moirai_netstack_governed::signed(inner, genesis.clone(), key);
             if let Some(admin) = admin_key(&replica_id) {
                 logs.decide_as(admin);
             }
             logs
         }
-        (genesis, _) => governed(factory(), genesis.cloned()),
+        (genesis, _) => governed(inner, genesis.cloned()),
     };
+    if let Some(store) = store {
+        logs.record_to(store.recorder());
+    }
     if let Some(plane) = logs.plane() {
         // Before Node::new opens the model log, so its member table is the fold's.
         plane.merge(gov_ops.iter().cloned());
@@ -2640,6 +2675,7 @@ fn start_zenoh(
     log_id: LogId,
     genesis: Option<&GenesisCertificate>,
     gov_ops: &[SignedGovOp],
+    store: Option<&Store>,
 ) -> Started {
     let id = replica_id.to_string();
     let client = TransportConfig::from_env().is_ok_and(|config| config.is_client());
@@ -2727,7 +2763,7 @@ fn start_zenoh(
             (transport, members, listen_port, http_listener, http_port)
         }
     };
-    let node = open_node(id, &members, transport, log_id, genesis, gov_ops);
+    let node = open_node(id, &members, transport, log_id, genesis, gov_ops, store);
     Started {
         node,
         listen_port,
@@ -2740,6 +2776,33 @@ fn start_zenoh(
 fn refuse(replica_id: &str, why: impl std::fmt::Display) -> ! {
     eprintln!("[{replica_id}] {why}");
     std::process::exit(1);
+}
+
+/// The store in `MOIRAI_DATA_DIR`, when it is set; one that cannot be used ends the process,
+/// naming the variable, the path and why.
+fn data_store(replica_id: &str) -> Option<Store> {
+    let dir = path_var("MOIRAI_DATA_DIR")?;
+    let interval = env::var_os("MOIRAI_SAVE_INTERVAL_MS").filter(|value| !value.is_empty());
+    let every = match interval.map(|value| value.to_string_lossy().into_owned()) {
+        None => 1000,
+        Some(value) => value.parse().unwrap_or_else(|e| {
+            let why =
+                format!("MOIRAI_SAVE_INTERVAL_MS `{value}` is no number of milliseconds: {e}");
+            refuse(replica_id, why)
+        }),
+    };
+    let opened = Store::open(&dir, replica_id, Duration::from_millis(every));
+    let store = opened.unwrap_or_else(|e| refuse(replica_id, format!("MOIRAI_DATA_DIR {e}")));
+    // An empty node would give its own saved numbers out again.
+    if store.last() > 0 {
+        let why = format!(
+            "MOIRAI_DATA_DIR {}: it holds {} rows, and restart from them is not built yet; give an empty directory",
+            dir.display(),
+            store.last()
+        );
+        refuse(replica_id, why)
+    }
+    Some(store)
 }
 
 /// The seed file the Detune launcher mounts read-only (GV.12).
@@ -3100,6 +3163,7 @@ fn main() {
         })
         .kind();
 
+    let store = data_store(&replica_id);
     let mut awaiting_join = false;
     let Started {
         mut node,
@@ -3131,6 +3195,7 @@ fn main() {
                 log_id,
                 genesis.as_ref(),
                 &gov_ops,
+                store.as_ref(),
             );
             // Discovery names no member, so a node with no PEERS writes only once joined (NW.39).
             if peers_file.is_none()
@@ -3157,6 +3222,7 @@ fn main() {
             log_id,
             genesis.as_ref(),
             &gov_ops,
+            store.as_ref(),
         ),
     };
 
@@ -3225,6 +3291,7 @@ fn main() {
         }
     }
     let mut plane = Plane::new(&replica_id, descriptors);
+    plane.store = store;
     plane.governance = genesis
         .as_ref()
         .map(|genesis| moirai_netstack_governed::log_id(&genesis.session_id()));

@@ -25,6 +25,7 @@ members = [
     "moirai-governance",
     "adapters/governed",
     "adapters/audit",
+    "adapters/store",
     "tools/gov-mint",
 ]
 exclude = ["vendor"]
