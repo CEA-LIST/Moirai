@@ -4,7 +4,7 @@
 //! Under governance (plan D3, S4) each event travels with its cut and every
 //! remote one passes the fold's gate before `receive`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::iter::{once, successors};
 use std::ops::{Bound, Deref, DerefMut};
@@ -25,7 +25,7 @@ use moirai_interp::{ModelLog, ModelOp};
 use moirai_netstack::{
     LogId, LogPayload, Opaque, Progress, ReplicaFactory, ReplicaPort, decode_json,
 };
-use moirai_netstack_governed::{Gated, OpRow, Row, SharedJournal, SharedRecorder};
+use moirai_netstack_governed::{Gated, OpRow, Row, Saving, SharedJournal, SharedRecorder};
 use moirai_protocol::broadcast::{
     batch::Batch,
     internalizer::{Interner, Resolver, SharedInterner, lock_interner},
@@ -548,7 +548,12 @@ impl ReplicaFactory for Factory {
             data_lost: Value::Null,
             recording: self.recording.clone(),
             arrived: BTreeMap::new(),
+            waiting_for_peer: Cell::new(false),
+            unsaved: VecDeque::new(),
+            skipped: Cell::new(false),
         };
+        // What this replica made in an earlier life, if any, is not here yet.
+        replica.waiting_for_peer.set(replica.saving().is_some());
         replica.record_members();
         replica
     }
@@ -609,6 +614,12 @@ pub struct InterpReplica {
     /// While recording, the events the Tcsb took and did not deliver yet, by author and
     /// number: what its inbox holds.
     arrived: BTreeMap<String, BTreeMap<Seq, Event<ModelOp>>>,
+    /// While saving, whether this replica's ops wait for a peer that counts none under its name.
+    waiting_for_peer: Cell<bool>,
+    /// While saving, the row and number of this replica's ops that may be unsaved.
+    unsaved: VecDeque<(u64, Seq)>,
+    /// Whether ops of others were not taken since [`Self::ask_again`] last answered true.
+    skipped: Cell<bool>,
 }
 
 impl InterpReplica {
@@ -646,6 +657,60 @@ impl InterpReplica {
         self.data_lost.clone()
     }
 
+    /// How far the saving is, when something is saved in the background.
+    fn saving(&self) -> Option<Saving> {
+        self.recording.as_ref()?.recorder.saving()
+    }
+
+    /// Lets this replica's ops go, each once saved: it made this log, so no peer holds
+    /// older ones.
+    pub fn let_go(&self) {
+        self.waiting_for_peer.set(false);
+    }
+
+    /// [`Self::let_go`], when a peer's `version` counts none of this replica's ops.
+    fn let_go_at(&self, version: &Version) {
+        if seq_of(version, self.replica.id()) == 0 {
+            self.let_go();
+        }
+    }
+
+    /// Whether none of this replica's ops may be sent, saved or not.
+    pub fn holds_back(&self) -> bool {
+        self.saving().is_some() && (self.waiting_for_peer.get() || !self.data_lost.is_null())
+    }
+
+    /// The highest number of this replica's ops that a peer may get.
+    fn sendable(&self) -> Seq {
+        let own = self.delivered(self.replica_id());
+        let Some(saving) = self.saving() else {
+            return own;
+        };
+        if self.holds_back() {
+            return 0;
+        }
+        let mut unsaved = self.unsaved.iter();
+        let first = unsaved.find(|(row, _)| *row > saving.saved);
+        first.map_or(own, |(_, seq)| seq - 1)
+    }
+
+    /// Why no state of this log is given now.
+    fn withheld(&self) -> Option<String> {
+        let saving = self.saving()?;
+        if saving.recorded > saving.saved {
+            return Some("this replica is saving what it holds, ask again".to_string());
+        }
+        (!self.data_lost.is_null() || self.sendable() < self.delivered(self.replica_id()))
+            .then(|| "this replica holds its own ops of this log back".to_string())
+    }
+
+    /// Whether ops of others were not taken, and now would be: the caller asks for them.
+    pub fn ask_again(&self) -> bool {
+        self.skipped.get()
+            && self.saving().is_none_or(|saving| saving.full.is_none())
+            && self.skipped.replace(false)
+    }
+
     /// Warns that `peer` shows `shown` ops under this replica's name, unless the warning
     /// has as many already.
     fn notice(&mut self, peer: &str, shown: Seq) {
@@ -664,10 +729,15 @@ impl InterpReplica {
         self.count();
     }
 
-    /// Warns when `peer`'s `version` shows more ops under this replica's name than it made.
+    /// Warns when `peer`'s `version` shows more ops under this replica's name than it sent
+    /// or, once let go, made.
     fn compare(&mut self, peer: &str, version: &Version) {
         let shown = seq_of(version, self.replica.id());
-        if shown > self.delivered(self.replica_id()) {
+        let own = match self.waiting_for_peer.get() {
+            true => 0,
+            false => self.delivered(self.replica_id()),
+        };
+        if shown > own {
             self.notice(peer, shown);
         }
     }
@@ -894,14 +964,14 @@ impl InterpReplica {
                 if events.is_empty() {
                     done.remove(&author);
                 }
-                self.record_op(event, survived);
+                self.record_op(&event, survived);
             }
         }
     }
 
     /// Records one delivered event, under its cut and name when governed.
-    fn record_op(&self, event: Event<ModelOp>, survived: bool) {
-        let Some(recording) = &self.recording else {
+    fn record_op(&mut self, event: &Event<ModelOp>, survived: bool) {
+        let Some(recording) = self.recording.clone() else {
             return;
         };
         // A send may have put a table the fold rebuilt in force.
@@ -916,12 +986,13 @@ impl InterpReplica {
             heads.extend(plane.gref().heads().iter().map(ToString::to_string));
             if let Some((cut, named)) = gate.cuts.get(&(author.clone(), seq)) {
                 name = named.map(|name| name.to_string());
-                payload = Payload::Governed(event, cut.clone());
+                payload = Payload::Governed(event.clone(), cut.clone());
             }
         }
+        let local = author == self.replica_id();
         recording.recorder.record(Row::Op(OpRow {
             log: self.log.clone(),
-            local: author == self.replica_id(),
+            local,
             author,
             seq: seq as u64,
             survived,
@@ -929,6 +1000,14 @@ impl InterpReplica {
             name,
             frame: self.message(payload, &table).to_string().into_bytes(),
         }));
+        if local && let Some(saving) = recording.recorder.saving() {
+            while let Some((row, _)) = self.unsaved.front()
+                && *row <= saving.saved
+            {
+                self.unsaved.pop_front();
+            }
+            self.unsaved.push_back((saving.recorded, seq));
+        }
     }
 
     /// The copies held here of the `wanted` ops (author and number): held or waiting at
@@ -959,7 +1038,8 @@ impl InterpReplica {
     }
 
     /// For each of a frame's events, whether another op of its author holds its number
-    /// here. Governance off, of this replica's own events only.
+    /// here. Governance off, of this replica's own events only: all of them while none of
+    /// its ops was sent.
     fn clashes(&self, events: &[&Event<ModelOp>], table: &Resolver) -> Vec<bool> {
         let wanted: HashSet<(&str, Seq)> = events
             .iter()
@@ -974,6 +1054,9 @@ impl InterpReplica {
             .iter()
             .map(|event| {
                 let author = event.id().origin_id();
+                if author == self.replica.id() && self.waiting_for_peer.get() {
+                    return true;
+                }
                 // A signature covers the event's own table, not the frame's.
                 let table = match author == self.replica.id() {
                     true => event.version().resolver(),
@@ -1762,7 +1845,7 @@ impl ReplicaPort for InterpReplica {
         self.operations.push(op);
         let event = message.event().clone();
         let Some(mut cut) = cut else {
-            self.record_op(event.clone(), false);
+            self.record_op(&event, false);
             return Ok(self.message(Payload::Event(event), message.resolver()));
         };
         if let Some(gate) = &mut self.gate {
@@ -1772,11 +1855,15 @@ impl ReplicaPort for InterpReplica {
             let key = (event.id().origin_id().0.clone(), event.id().seq());
             gate.cuts.insert(key, (cut.clone(), name));
         }
-        self.record_op(event.clone(), false);
+        self.record_op(&event, false);
         Ok(self.message(Payload::Governed(event, cut), message.resolver()))
     }
 
     fn apply_remote(&mut self, from: &str, ops: Opaque) -> Result<(), String> {
+        if self.saving().is_some_and(|saving| saving.full.is_some()) {
+            self.skipped.set(true);
+            return Ok(());
+        }
         let Message {
             payload, resolver, ..
         } = self.read(ops).map_err(|e| format!("from {from}: {e}"))?;
@@ -1801,6 +1888,7 @@ impl ReplicaPort for InterpReplica {
                     if self.gate.as_ref().is_some_and(|gate| gate.signer.is_none()) {
                         self.compare(from, batch.version());
                     }
+                    self.let_go_at(batch.version());
                     batch.into_events().into_iter().zip(cuts).collect()
                 }
                 Payload::Since(_) => return Err(format!("a frontier from {from} is not an event")),
@@ -1849,6 +1937,7 @@ impl ReplicaPort for InterpReplica {
                 let (sent, version) = (batch.events().len(), batch.version().clone());
                 self.compare(from, &version);
                 self.look(from, batch.events(), &resolver);
+                self.let_go_at(&version);
                 // The Tcsb reads a batch's origins through the frame's member table.
                 let events: Vec<Event<ModelOp>> = batch
                     .into_events()
@@ -1890,7 +1979,10 @@ impl ReplicaPort for InterpReplica {
         #[allow(clippy::mutable_key_type)]
         let mut except = message.since().except().clone();
         except.extend(waiting);
-        let since = Since::new(version.clone(), except);
+        // Only what may be sent: a peer asks back once for a number it sees here.
+        let mut version = version.clone();
+        version.set_by_idx(version.origin_idx(), self.sendable());
+        let since = Since::new(version, except);
         self.message(Payload::Since(since), message.resolver())
     }
 
@@ -1907,17 +1999,30 @@ impl ReplicaPort for InterpReplica {
         if !self.gate.as_ref().is_some_and(|gate| gate.signer.is_some()) {
             self.compare(&since.origin_id().0, since.version());
         }
+        self.let_go_at(since.version());
+        // With a part of the log whose rest is stable, a peer would have history and never
+        // ask for the state again.
+        if since.version().sum() == 0
+            && self.replica.tcsb().last_stable_version().sum() > 0
+            && let Some(why) = self.withheld()
+        {
+            return Err(why);
+        }
         let answer = self.replica.pull(SinceMessage::new(since, resolver));
         self.record_members();
+        let sendable = self.sendable();
+        let me = self.replica.id();
         let batch = answer.batch().clone();
+        let version = batch.version().clone();
+        let events = batch
+            .into_events()
+            .into_iter()
+            .filter(|event| event.id().origin_id() != me || event.id().seq() <= sendable);
         let payload = match &self.gate {
-            None => Payload::Batch(batch),
+            None => Payload::Batch(Batch::new(events.collect(), version)),
             Some(gate) => {
                 // Never a cut-less event: a peer would judge it at the wrong gref.
-                let version = batch.version().clone();
-                let (events, cuts) = batch
-                    .into_events()
-                    .into_iter()
+                let (events, cuts) = events
                     .filter_map(|event| {
                         let key = (event.id().origin_id().0.clone(), event.id().seq());
                         let cut = gate.cuts.get(&key)?.0.clone();
@@ -2064,6 +2169,9 @@ impl ReplicaPort for InterpReplica {
 
     /// The log is exported before the requester is admitted, as model_node does.
     fn state_transfer(&mut self, requester: &str) -> Option<Result<(Opaque, LogPayload), String>> {
+        if let Some(why) = self.withheld() {
+            return Some(Err(why));
+        }
         let mut exported = match serde_json::to_value(self.replica.log()) {
             Ok(exported) => exported,
             Err(e) => {
@@ -2130,6 +2238,9 @@ impl ReplicaPort for InterpReplica {
         snapshot: Opaque,
         log: LogPayload,
     ) -> Result<(), String> {
+        if let Some(full) = self.saving().and_then(|saving| saving.full) {
+            return Err(format!("a state from {from} is not taken now: {full}"));
+        }
         let (snapshot, state, cuts) = match self.read_transfer(from, snapshot, log) {
             Ok(read) => read,
             Err((check, why)) => {
