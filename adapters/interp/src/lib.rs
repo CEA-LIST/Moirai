@@ -10,8 +10,9 @@ use std::iter::{once, successors};
 use std::ops::{Bound, Deref, DerefMut};
 use std::rc::Rc;
 
+use moirai_audit::history::{Admission, Entry, Issue};
 use moirai_governance::key::unhex;
-use moirai_governance::model::{TransferStatement, digest_of};
+use moirai_governance::model::{TransferStatement, digest_of, model_preimage_for};
 use moirai_governance::seam::admission::AdmissionRequest;
 use moirai_governance::seam::gref::Gref;
 use moirai_governance::seam::hash::Hash;
@@ -197,6 +198,34 @@ fn envelope(event: &Event<ModelOp>, cut: &Cut) -> Envelope<ModelOp> {
         cut.predecessors.clone(),
     )
     .with_signature(cut.signature)
+}
+
+/// The record of a saved operation, made from its row alone; its signature is not verified here.
+pub fn history_entry(row: &OpRow) -> Result<Entry, String> {
+    let no = |what: &str| format!("{}'s saved op {} has no {what}", row.author, row.seq);
+    let Message { payload, .. } = decode_json(&row.frame)
+        .map_err(|e| format!("{}'s saved op {} does not read: {e}", row.author, row.seq))?;
+    let Payload::Governed(event, cut) = payload else {
+        return Err(no("cut"));
+    };
+    let signature = cut.signature.ok_or_else(|| no("signature"))?;
+    let heads: Option<Vec<[u8; 32]>> = row.heads.iter().map(|head| unhex(head)).collect();
+    Ok(Entry {
+        issue: match row.local {
+            true => Issue::Local,
+            false => Issue::Remote,
+        },
+        admission: match (row.local, row.survived) {
+            (true, _) => Admission::LocalUngated,
+            (false, true) => Admission::FenceAdmit,
+            (false, false) => Admission::GateAdmit,
+        },
+        author: unhex(&row.author).ok_or_else(|| no("key as its author"))?,
+        signature: *signature.bytes(),
+        preimage: model_preimage_for(&row.log, &envelope(&event, &cut))
+            .ok_or_else(|| no("bytes that were signed"))?,
+        receiver_heads: heads.ok_or_else(|| no("heads that read"))?,
+    })
 }
 
 /// What the gate saw of one remote event.

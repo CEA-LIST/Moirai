@@ -1,21 +1,28 @@
 //! What a node delivered, in one SQLite file: rows are queued in memory, in order, and a
-//! thread of its own saves what has accumulated, as one transaction per interval.
+//! thread of its own saves what has accumulated, as one transaction per interval. It then
+//! writes the signed history of the logs that are captured.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::mem;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use moirai_audit::history::chain_start;
+use moirai_governance::ReplicaKeypair;
 use moirai_netstack_governed::{OpRow, Recorder, Row, Saving, SharedRecorder};
 use rusqlite::types::Type;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
+
+use history::{Chain, Checkpoint, Export, History, Render, complete_all};
+
+mod history;
 
 const FILE: &str = "store.sqlite";
 
@@ -43,6 +50,11 @@ const SCHEMA: &str = "
     CREATE UNIQUE INDEX names ON entries (kind, name) WHERE kind IN ('member', 'gov');
 ";
 
+const COLUMNS: &str = "n, kind, log, author, seq, local, survived, heads, name, body";
+
+/// The writer's stack, the main thread's usual one: it reads operations back, which nest deep.
+const STACK: usize = 8 * 1024 * 1024;
+
 /// The shortest wait before a failed commit is tried again.
 const RETRY: Duration = Duration::from_millis(100);
 
@@ -66,6 +78,10 @@ struct State {
     max_bytes: u64,
     error: Option<String>,
     stop: bool,
+    history: Option<History>,
+    captured: BTreeMap<String, Chain>,
+    /// Made and not yet taken by the writer. One follows its records in `queue`.
+    checkpoints: Vec<Checkpoint>,
 }
 
 impl State {
@@ -77,11 +93,23 @@ impl State {
         (self.bytes > self.max_bytes)
             .then(|| format!("past the limit of {} unsaved bytes", self.max_bytes))
     }
+
+    /// Counts `op` in its log's history, or answers why that stops.
+    fn chain(&mut self, op: &OpRow) -> Option<String> {
+        let render = self.history.as_ref()?.render;
+        let chain = self.captured.get_mut(&op.log)?;
+        if chain.broken.is_some() {
+            return None;
+        }
+        chain.add(render, op).err()
+    }
 }
 
 #[derive(Default)]
 struct Shared {
     owner: String,
+    /// Whether the rows are kept in a file, so that what is unsaved is held back.
+    on_disk: bool,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -97,6 +125,18 @@ impl Shared {
             recorded: state.recorded,
             saved: state.done,
             full: state.full(),
+        }
+    }
+
+    /// Stops the export of a log for good, and says why.
+    fn break_off(&self, log: &str, why: &str) {
+        let mut state = self.lock();
+        if let Some(chain) = state.captured.get_mut(log)
+            && chain.broken.is_none()
+        {
+            chain.broken = Some(why.to_string());
+            let owner = &self.owner;
+            eprintln!("[{owner}] capture_invariant_broken: the history of log {log} stops: {why}");
         }
     }
 }
@@ -118,12 +158,19 @@ impl Recorder for Queue {
         let mut state = self.0.lock();
         let was_full = state.full().is_some();
         state.bytes += body_len(&row);
+        let stopped = match &row {
+            Row::Op(op) => state.chain(op).map(|why| (op.log.clone(), why)),
+            _ => None,
+        };
         state.queue.push(row);
         state.last += 1;
         state.recorded += 1;
         self.0.wake.notify_one();
         let full = state.full();
         drop(state);
+        if let Some((log, why)) = stopped {
+            self.0.break_off(&log, &why);
+        }
         if !was_full && let Some(full) = full {
             eprintln!(
                 "[{}] not taking operations from others: {full}",
@@ -133,7 +180,7 @@ impl Recorder for Queue {
     }
 
     fn saving(&self) -> Option<Saving> {
-        Some(self.0.saving())
+        self.0.on_disk.then(|| self.0.saving())
     }
 }
 
@@ -141,8 +188,10 @@ impl Recorder for Queue {
 pub struct Store {
     shared: Arc<Shared>,
     writer: Option<JoinHandle<()>>,
+    /// The file, unless the rows are kept in memory.
+    path: Option<PathBuf>,
     /// Held until the writer has ended.
-    _lock: File,
+    _lock: Option<File>,
 }
 
 impl Store {
@@ -150,6 +199,127 @@ impl Store {
     /// then on (zero: as soon as the commit before has ended).
     pub fn open(dir: &Path, owner: &str, every: Duration) -> Result<Self, String> {
         start(dir, owner, every).map_err(|e| format!("{}: {e}", dir.display()))
+    }
+
+    /// A store that keeps its rows in memory until they are exported: nothing is held back.
+    pub fn in_memory(owner: &str, every: Duration) -> Result<Self, String> {
+        let open = || -> Result<Self, Failure> {
+            let file = Connection::open_in_memory()?;
+            file.execute_batch(SCHEMA)?;
+            let store = spawn(file, 0, None, None, owner, every)?;
+            store.limit(u64::MAX, u64::MAX);
+            Ok(store)
+        };
+        open().map_err(|e| format!("a store in memory: {e}"))
+    }
+
+    /// Whether the rows are kept in a file, so that what is unsaved is held back.
+    pub fn on_disk(&self) -> bool {
+        self.shared.on_disk
+    }
+
+    /// Writes the history of each log given to [`Self::capture`] under `dir`, which is made when
+    /// absent, with checkpoints signed by `key`. What an earlier run left there is first completed
+    /// from the rows. Before any row is recorded.
+    pub fn export_to(
+        &self,
+        dir: &Path,
+        key: &ReplicaKeypair,
+        session: &[u8; 32],
+        render: Render,
+    ) -> Result<(), String> {
+        let start = || -> Result<(), Failure> {
+            prepare(dir)?;
+            let file = match &self.path {
+                Some(path) => Some(connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?),
+                None => None,
+            };
+            complete_all(dir, file.as_ref(), key, session, render)
+        };
+        start().map_err(|e| format!("{}: {e}", dir.display()))?;
+        self.shared.lock().history = Some(History {
+            dir: dir.to_owned(),
+            recorder: *key.key().as_bytes(),
+            render,
+        });
+        Ok(())
+    }
+
+    /// Captures a log that its node makes, before its first row is recorded. Does nothing
+    /// without [`Self::export_to`].
+    pub fn capture(&self, log: &str) {
+        let mut state = self.shared.lock();
+        let Some(history) = &state.history else {
+            return;
+        };
+        let chain = Chain {
+            last: 0,
+            head: chain_start(log, &history.recorder),
+            covered: 0,
+            since: None,
+            broken: None,
+        };
+        state.captured.insert(log.to_string(), chain);
+    }
+
+    /// Whether a log is captured, and why its export has stopped, if it has.
+    pub fn captured(&self, log: &str) -> Option<Option<String>> {
+        let state = self.shared.lock();
+        Some(state.captured.get(log)?.broken.clone())
+    }
+
+    /// The logs whose export has stopped, and why.
+    pub fn broken(&self) -> BTreeMap<String, String> {
+        let state = self.shared.lock();
+        let broken = state.captured.iter();
+        broken
+            .filter_map(|(log, chain)| Some((log.clone(), chain.broken.clone()?)))
+            .collect()
+    }
+
+    /// Stops the export of a log for good, and says why.
+    pub fn break_off(&self, log: &str, why: &str) {
+        self.shared.break_off(log, why);
+    }
+
+    /// The logs for which a checkpoint is due, or that have anything to cover, with their last
+    /// record and its link.
+    pub fn due(&self, all: bool) -> Vec<(String, u64, [u8; 32])> {
+        let state = self.shared.lock();
+        let due = state.captured.iter().filter(|(_, chain)| chain.due(all));
+        due.map(|(log, chain)| (log.clone(), chain.last, chain.head))
+            .collect()
+    }
+
+    /// Queues a signed checkpoint over the first `last` records of a log, all that it has.
+    pub fn checkpoint(&self, log: &str, last: u64, bin: Vec<u8>, sig: [u8; 64]) {
+        let mut state = self.shared.lock();
+        if let Some(chain) = state.captured.get_mut(log) {
+            (chain.covered, chain.since) = (last, None);
+        }
+        let log = log.to_string();
+        state.checkpoints.push(Checkpoint {
+            log,
+            last,
+            bin,
+            sig,
+        });
+        self.shared.wake.notify_one();
+    }
+
+    /// Saves and exports what is queued, trying once, and ends the writer. Answers how many rows
+    /// are not saved, and how many of them are the node's own operations.
+    pub fn close(&mut self) -> (u64, usize) {
+        self.shared.lock().stop = true;
+        self.shared.wake.notify_one();
+        if let Some(writer) = self.writer.take() {
+            // A writer that panicked has said so.
+            let _ = writer.join();
+        }
+        let state = self.shared.lock();
+        let own = |row: &&Row| matches!(row, Row::Op(op) if op.local);
+        let edits = state.queue.iter().filter(own).count();
+        (state.recorded - state.done, edits)
     }
 
     /// Sets the limits in place of [`UNSAVED_ROWS`] and [`UNSAVED_BYTES`].
@@ -185,12 +355,7 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        self.shared.lock().stop = true;
-        self.shared.wake.notify_one();
-        if let Some(writer) = self.writer.take() {
-            // A writer that panicked has said so.
-            let _ = writer.join();
-        }
+        self.close();
     }
 }
 
@@ -202,9 +367,23 @@ fn start(dir: &Path, owner: &str, every: Duration) -> Result<Store, Failure> {
         Err(TryLockError::WouldBlock) => return Err("it is locked: a node has it open".into()),
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
-    let (file, saved) = open(&dir.join(FILE), owner)?;
+    let path = dir.join(FILE);
+    let (file, saved) = open(&path, owner)?;
+    spawn(file, saved, Some(path), Some(lock), owner, every)
+}
+
+/// The store over `file`, whose last row is `saved`.
+fn spawn(
+    file: Connection,
+    saved: u64,
+    path: Option<PathBuf>,
+    lock: Option<File>,
+    owner: &str,
+    every: Duration,
+) -> Result<Store, Failure> {
     let shared = Arc::new(Shared {
         owner: owner.to_string(),
+        on_disk: path.is_some(),
         ..Shared::default()
     });
     {
@@ -215,16 +394,22 @@ fn start(dir: &Path, owner: &str, every: Duration) -> Result<Store, Failure> {
     let writer = Writer {
         shared: shared.clone(),
         file,
-        place: format!("[{owner}] cannot save to {}", dir.display()),
+        place: match path.as_ref().and_then(|path| path.parent()) {
+            Some(dir) => format!("[{owner}] cannot save to {}", dir.display()),
+            None => format!("[{owner}] cannot save to memory"),
+        },
         every,
+        export: Export::default(),
     };
     Ok(Store {
         shared,
         writer: Some(
             thread::Builder::new()
                 .name("moirai-store".into())
+                .stack_size(STACK)
                 .spawn(move || writer.run())?,
         ),
+        path,
         _lock: lock,
     })
 }
@@ -323,6 +508,7 @@ struct Writer {
     /// How a line about a failure starts.
     place: String,
     every: Duration,
+    export: Export,
 }
 
 impl Writer {
@@ -331,9 +517,13 @@ impl Writer {
         let mut logged = BTreeSet::new();
         let mut wait = self.every;
         loop {
-            let stop = {
-                let idle =
-                    |state: &mut State| state.queue.is_empty() && rows.is_empty() && !state.stop;
+            let (stop, made) = {
+                let idle = |state: &mut State| {
+                    state.queue.is_empty()
+                        && state.checkpoints.is_empty()
+                        && rows.is_empty()
+                        && !state.stop
+                };
                 let state = self.shared.wake.wait_while(self.shared.lock(), idle);
                 let state = state.unwrap_or_else(PoisonError::into_inner);
                 let timed = self
@@ -342,7 +532,7 @@ impl Writer {
                     .wait_timeout_while(state, wait, |state| !state.stop);
                 let (mut state, _) = timed.unwrap_or_else(PoisonError::into_inner);
                 rows.append(&mut mem::take(&mut state.queue));
-                state.stop
+                (state.stop, mem::take(&mut state.checkpoints))
             };
             let saved = save(&mut self.file, &rows);
             let freed: u64 = rows.drain(..saved.taken).map(|row| body_len(&row)).sum();
@@ -363,9 +553,19 @@ impl Writer {
                 state.bytes -= freed;
                 state.error = saved.error;
             }
+            if saved.added > 0 || !made.is_empty() {
+                self.export.pass(&self.file, &self.shared, made);
+                if !self.shared.on_disk {
+                    // The last one stays: the next number follows it.
+                    let read = [self.export.row() as i64];
+                    let gone = self.file.execute("DELETE FROM entries WHERE n < ?1", read);
+                    gone.expect("a table in memory");
+                }
+            }
             if stop {
                 if !rows.is_empty() {
                     eprintln!("{}: closed with {} rows not saved", self.place, rows.len());
+                    self.shared.lock().queue = rows;
                 }
                 return;
             }
@@ -471,25 +671,27 @@ pub fn read(dir: &Path) -> Result<Stored, String> {
     read_file(&dir.join(FILE)).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+fn op_row(row: &rusqlite::Row) -> rusqlite::Result<OpRow> {
+    Ok(OpRow {
+        log: row.get(2)?,
+        author: row.get(3)?,
+        seq: row.get::<_, i64>(4)? as u64,
+        local: row.get(5)?,
+        survived: row.get(6)?,
+        heads: row.get::<_, String>(7)?.lines().map(String::from).collect(),
+        name: row.get(8)?,
+        frame: row.get(9)?,
+    })
+}
+
 fn read_file(path: &Path) -> Result<Stored, Failure> {
     let file = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let owner = owner_of(&file)?;
-    let mut all = file.prepare(
-        "SELECT n, kind, log, author, seq, local, survived, heads, name, body FROM entries ORDER BY n",
-    )?;
+    let mut all = file.prepare(&format!("SELECT {COLUMNS} FROM entries ORDER BY n"))?;
     let rows = all.query_map([], |row| {
         let kind: String = row.get(1)?;
         let read = match kind.as_str() {
-            "op" => Row::Op(OpRow {
-                log: row.get(2)?,
-                author: row.get(3)?,
-                seq: row.get::<_, i64>(4)? as u64,
-                local: row.get(5)?,
-                survived: row.get(6)?,
-                heads: row.get::<_, String>(7)?.lines().map(String::from).collect(),
-                name: row.get(8)?,
-                frame: row.get(9)?,
-            }),
+            "op" => Row::Op(op_row(row)?),
             "member" => Row::Member { id: row.get(8)? },
             "gov" => Row::Gov {
                 hash: row.get(8)?,
