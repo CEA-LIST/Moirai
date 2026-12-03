@@ -825,6 +825,9 @@ fn frontier(hosted: &InterpReplica) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// A checkpoint's bytes and their signature.
+type Signed = (Vec<u8>, [u8; 64]);
+
 /// The state a model is served in, and its version's payload.
 fn version(
     hosted: &InterpReplica,
@@ -1232,7 +1235,7 @@ impl Plane {
         log: &str,
         last: u64,
         head: &[u8; 32],
-    ) -> Result<Option<(Vec<u8>, [u8; 64])>, String> {
+    ) -> Result<Option<Signed>, String> {
         let log_id = LogId::parse(log).map_err(|e| e.to_string())?;
         let hosted = replica(node, &log_id).ok_or("it is not hosted")?;
         let Some(descriptor) = descriptor_in_force(hosted.model()) else {
