@@ -619,7 +619,7 @@ where
 /// in every build, the length-prefixed text of `log_id` (the log that issues
 /// or receives the operation, never the envelope's), then [`model_preimage`]'s
 /// fields unchanged.
-fn model_preimage_for<O>(log_id: &str, event: &Envelope<O>) -> Option<Vec<u8>>
+pub fn model_preimage_for<O>(log_id: &str, event: &Envelope<O>) -> Option<Vec<u8>>
 where
     O: Serialize,
 {

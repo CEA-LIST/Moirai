@@ -8,6 +8,8 @@ homepage.workspace = true
 description = "Signed versions of a model: the v1 payload, its attestation and the verifier of both"
 
 [dependencies]
+# A history line's preimage; the version moirai-governance has.
+base64 = "0.22"
 moirai-governance = { path = "../../moirai-governance" }
 # metamodel_digest: the rules digest a descriptor is checked against.
 moirai-semantics = { path = "../../moirai-semantics" }
