@@ -4,9 +4,11 @@
 //! Under governance (plan D3, S4) each event travels with its cut and every
 //! remote one passes the fold's gate before `receive`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::iter::{once, successors};
 use std::ops::{Bound, Deref, DerefMut};
+use std::rc::Rc;
 
 use moirai_governance::key::unhex;
 use moirai_governance::model::{TransferStatement, digest_of};
@@ -23,7 +25,7 @@ use moirai_interp::{ModelLog, ModelOp};
 use moirai_netstack::{
     LogId, LogPayload, Opaque, Progress, ReplicaFactory, ReplicaPort, decode_json,
 };
-use moirai_netstack_governed::{Gated, SharedJournal};
+use moirai_netstack_governed::{Gated, OpRow, Row, SharedJournal, SharedRecorder};
 use moirai_protocol::broadcast::{
     batch::Batch,
     internalizer::{Interner, Resolver, SharedInterner, lock_interner},
@@ -491,6 +493,24 @@ fn fenced_cause(origin: &str) -> String {
 pub struct Factory {
     state: Option<ModelLog>,
     tables: BTreeMap<String, SharedInterner>,
+    recording: Option<Rc<Recording>>,
+}
+
+/// Where a factory's replicas record, and the members they recorded.
+struct Recording {
+    recorder: SharedRecorder,
+    members: RefCell<BTreeSet<String>>,
+}
+
+impl Factory {
+    /// Hands every op a replica delivers, and every member of its table, to `recorder`;
+    /// before any log is opened.
+    pub fn record_to(&mut self, recorder: SharedRecorder) {
+        self.recording = Some(Rc::new(Recording {
+            recorder,
+            members: RefCell::default(),
+        }));
+    }
 }
 
 impl ReplicaFactory for Factory {
@@ -515,7 +535,7 @@ impl ReplicaFactory for Factory {
                 Replica::bootstrap_with_interner(id, &members, table)
             }
         };
-        InterpReplica {
+        let replica = InterpReplica {
             replica: Hosted {
                 replica,
                 waiting: Waiting::new(),
@@ -526,7 +546,11 @@ impl ReplicaFactory for Factory {
             floored: false,
             lost: Losses::default(),
             data_lost: Value::Null,
-        }
+            recording: self.recording.clone(),
+            arrived: BTreeMap::new(),
+        };
+        replica.record_members();
+        replica
     }
 }
 
@@ -549,6 +573,7 @@ pub fn factory() -> Factory {
     Factory {
         state: None,
         tables: BTreeMap::new(),
+        recording: None,
     }
 }
 
@@ -562,6 +587,7 @@ pub fn installed(install: ModelOp) -> Factory {
     Factory {
         state: Some(installer.log().clone()),
         tables: BTreeMap::new(),
+        recording: None,
     }
 }
 
@@ -579,6 +605,10 @@ pub struct InterpReplica {
     lost: Losses,
     /// What [`Self::data_lost`] answers.
     data_lost: Value,
+    recording: Option<Rc<Recording>>,
+    /// While recording, the events the Tcsb took and did not deliver yet, by author and
+    /// number: what its inbox holds.
+    arrived: BTreeMap<String, BTreeMap<Seq, Event<ModelOp>>>,
 }
 
 impl InterpReplica {
@@ -763,8 +793,142 @@ impl InterpReplica {
 
     fn receive(&mut self, event: Event<ModelOp>, resolver: Resolver) {
         self.hold_frontier_before(event.id().origin_id(), &resolver);
-        self.replica.receive(EventMessage::new(event, resolver));
+        let taken = self.taken(once((event.id().origin_id(), &event)), &resolver);
+        self.replica
+            .receive(EventMessage::new(event, resolver.clone()));
+        self.arrive(taken, &resolver);
         self.hold_frontier();
+    }
+
+    /// While recording, those of a frame's events the Tcsb will take, each with the author
+    /// it reads.
+    fn taken<'a>(
+        &self,
+        events: impl Iterator<Item = (&'a ReplicaId, &'a Event<ModelOp>)>,
+        table: &Resolver,
+    ) -> Vec<(ReplicaId, Event<ModelOp>)> {
+        if self.recording.is_none() {
+            return Vec::new();
+        }
+        let delivered = self.delivered_by_origin();
+        events
+            .filter(|(author, event)| {
+                event.id().seq() > delivered.get(&author.0).copied().unwrap_or(0)
+                    && !self.stale(event, table)
+            })
+            .map(|(author, event)| (author.clone(), event.clone()))
+            .collect()
+    }
+
+    /// Keeps the events of one frame the Tcsb has just taken, in this replica's member table,
+    /// as the Tcsb does; like there, the later of two under one number stays.
+    fn arrive(&mut self, taken: Vec<(ReplicaId, Event<ModelOp>)>, table: &Resolver) {
+        let version = self.replica.tcsb().matrix_clock().origin_version();
+        let own = version.resolver().clone();
+        let local = |id: &ReplicaId| own.get(id).expect("the Tcsb took in the frame's members");
+        for (author, event) in taken {
+            let (idx, seq) = (local(&author), event.id().seq());
+            let mut version = Version::new(idx, own.clone());
+            for (theirs, seq) in event.version().iter() {
+                let id = table.resolve(theirs).expect("the Tcsb read this entry");
+                version.set_by_idx(local(id), seq);
+            }
+            let id = EventId::new(idx, seq, own.clone());
+            let event = Event::new(id, *event.lamport(), event.op().clone(), version);
+            self.arrived.entry(author.0).or_default().insert(seq, event);
+        }
+    }
+
+    /// Records the members of the node's table that are not recorded yet.
+    fn record_members(&self) {
+        let Some(recording) = &self.recording else {
+            return;
+        };
+        let version = self.replica.tcsb().matrix_clock().origin_version();
+        for ReplicaId(id) in version.resolver().into_vec() {
+            if recording.members.borrow_mut().insert(id.clone()) {
+                recording.recorder.record(Row::Member { id });
+            }
+        }
+    }
+
+    /// Records the events that arrived and are delivered now, each after those it follows.
+    fn record_delivered(&mut self, survived: bool) {
+        self.record_members();
+        if self.arrived.is_empty() {
+            return;
+        }
+        let delivered = self.delivered_by_origin();
+        let mut done = BTreeMap::new();
+        for (author, events) in &mut self.arrived {
+            let rest = events.split_off(&(delivered.get(author).copied().unwrap_or(0) + 1));
+            let now = std::mem::replace(events, rest);
+            if !now.is_empty() {
+                done.insert(author.clone(), now);
+            }
+        }
+        self.arrived.retain(|_, events| !events.is_empty());
+        let follows_none = |event: &Event<ModelOp>, done: &BTreeMap<String, BTreeMap<Seq, _>>| {
+            event.version().iter().all(|(idx, seq)| {
+                let id = event.version().resolver().resolve(idx);
+                id.is_none_or(|id| {
+                    let first = done.get(&id.0).and_then(BTreeMap::first_key_value);
+                    id == event.id().origin_id() || first.is_none_or(|(first, _)| *first > seq)
+                })
+            })
+        };
+        while let Some(author) = done
+            .iter()
+            .find(|(_, events)| {
+                events
+                    .values()
+                    .next()
+                    .is_some_and(|e| follows_none(e, &done))
+            })
+            .or_else(|| done.iter().next())
+            .map(|(author, _)| author.clone())
+        {
+            if let Some(events) = done.get_mut(&author)
+                && let Some((_, event)) = events.pop_first()
+            {
+                if events.is_empty() {
+                    done.remove(&author);
+                }
+                self.record_op(event, survived);
+            }
+        }
+    }
+
+    /// Records one delivered event, under its cut and name when governed.
+    fn record_op(&self, event: Event<ModelOp>, survived: bool) {
+        let Some(recording) = &self.recording else {
+            return;
+        };
+        // A send may have put a table the fold rebuilt in force.
+        self.record_members();
+        let (author, seq) = (event.id().origin_id().0.clone(), event.id().seq());
+        let table = event.version().resolver().clone();
+        let mut heads = Vec::new();
+        let mut name = None;
+        let mut payload = Payload::Event(event.clone());
+        if let Some(gate) = &self.gate {
+            let plane = gate.plane.read();
+            heads.extend(plane.gref().heads().iter().map(ToString::to_string));
+            if let Some((cut, named)) = gate.cuts.get(&(author.clone(), seq)) {
+                name = named.map(|name| name.to_string());
+                payload = Payload::Governed(event, cut.clone());
+            }
+        }
+        recording.recorder.record(Row::Op(OpRow {
+            log: self.log.clone(),
+            local: author == self.replica_id(),
+            author,
+            seq: seq as u64,
+            survived,
+            heads,
+            name,
+            frame: self.message(payload, &table).to_string().into_bytes(),
+        }));
     }
 
     /// The copies held here of the `wanted` ops (author and number): held or waiting at
@@ -930,6 +1094,7 @@ impl InterpReplica {
                     .record_fence(&request, &Verdict::Survived);
             }
             gate.cuts.insert(key, (op.cut, op.name));
+            self.record_delivered(survived);
             return;
         }
         // The Tcsb drops a stale event without a word.
@@ -942,6 +1107,7 @@ impl InterpReplica {
                 .borrow_mut()
                 .record(&me, &self.log, &origin, "refused", &cause);
         }
+        self.record_members();
     }
 
     /// Whether `event` is neither delivered here nor waiting nor held.
@@ -1596,6 +1762,7 @@ impl ReplicaPort for InterpReplica {
         self.operations.push(op);
         let event = message.event().clone();
         let Some(mut cut) = cut else {
+            self.record_op(event.clone(), false);
             return Ok(self.message(Payload::Event(event), message.resolver()));
         };
         if let Some(gate) = &mut self.gate {
@@ -1605,6 +1772,7 @@ impl ReplicaPort for InterpReplica {
             let key = (event.id().origin_id().0.clone(), event.id().seq());
             gate.cuts.insert(key, (cut.clone(), name));
         }
+        self.record_op(event.clone(), false);
         Ok(self.message(Payload::Governed(event, cut), message.resolver()))
     }
 
@@ -1674,6 +1842,7 @@ impl ReplicaPort for InterpReplica {
                     self.count_drops(once((event.id().origin_id(), &event)), &resolver);
                     self.operations.push(event.op().clone());
                     self.receive(event, resolver);
+                    self.record_delivered(false);
                 }
             }
             Payload::Batch(batch) | Payload::GovernedBatch(batch, _) => {
@@ -1693,12 +1862,15 @@ impl ReplicaPort for InterpReplica {
                 let authored = events
                     .iter()
                     .filter_map(|event| Some((resolver.resolve(event.id().idx())?, event)));
+                let taken = self.taken(authored.clone(), &resolver);
                 self.count_drops(authored, &resolver);
                 self.operations
                     .extend(events.iter().map(|event| event.op().clone()));
                 let batch = Batch::new(events, version);
                 self.replica
-                    .receive_batch(BatchMessage::new(batch, resolver));
+                    .receive_batch(BatchMessage::new(batch, resolver.clone()));
+                self.arrive(taken, &resolver);
+                self.record_delivered(false);
                 self.hold_frontier();
             }
             Payload::Since(_) => return Err(format!("a frontier from {from} is not an event")),
@@ -1736,6 +1908,7 @@ impl ReplicaPort for InterpReplica {
             self.compare(&since.origin_id().0, since.version());
         }
         let answer = self.replica.pull(SinceMessage::new(since, resolver));
+        self.record_members();
         let batch = answer.batch().clone();
         let payload = match &self.gate {
             None => Payload::Batch(batch),
@@ -1816,6 +1989,7 @@ impl ReplicaPort for InterpReplica {
         if self.gate.is_none() {
             lock_interner(self.replica.tcsb().shared_interner())
                 .intern(&ReplicaId::from(requester));
+            self.record_members();
         }
         let mut snapshot = match serde_json::to_value(self.replica.snapshot()) {
             Ok(snapshot) => snapshot,
@@ -1970,6 +2144,9 @@ impl ReplicaPort for InterpReplica {
             }
         };
         self.replica.adopt(snapshot, state);
+        // Adopting empties the inbox.
+        self.arrived.clear();
+        self.record_members();
         self.floored = false;
         // Adopting drops the mask, and the waiting events go with it: the carried cuts may put
         // the mask back, and every cut past the adopted delivered frontier goes (the adopted
@@ -2060,6 +2237,7 @@ impl Gated for InterpReplica {
             let since = self.replica.since();
             self.replica.pull(since);
         }
+        self.record_members();
         self.drain();
         self.prune_cuts();
         self.count();

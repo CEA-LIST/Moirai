@@ -24,6 +24,45 @@ pub fn log_id(session: &SessionId) -> LogId {
     LogId::from_bytes_named(bytes, "governance")
 }
 
+/// One thing a node saves, in the order the node did them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Row {
+    /// A model op this node delivered.
+    Op(OpRow),
+    /// A member of the node's member table.
+    Member { id: String },
+    /// A governance op G placed, as JSON.
+    Gov { hash: String, op: Vec<u8> },
+    /// A log's saved state.
+    State { log: String, body: Vec<u8> },
+}
+
+/// A delivered model op. Governance off, `heads` is empty, `name` none, `survived` false.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpRow {
+    pub log: String,
+    pub author: String,
+    pub seq: u64,
+    /// Whether this node made it.
+    pub local: bool,
+    /// Whether a survivor's op lifted its fence.
+    pub survived: bool,
+    /// This node's governance heads when it delivered the op.
+    pub heads: Vec<String>,
+    /// The hash by which the predecessors of a later cut name it.
+    pub name: Option<String>,
+    /// The frame of this one op, as JSON.
+    pub frame: Vec<u8>,
+}
+
+/// Takes the rows of a node, in order, in the call that did what they say.
+pub trait Recorder {
+    fn record(&self, row: Row);
+}
+
+/// One recorder, shared by a node's logs.
+pub type SharedRecorder = Rc<dyn Recorder>;
+
 /// Every G body, event, batch answer or transfer: governance ops in any order,
 /// each decoded (and, signed, verified) on its own.
 #[derive(Deserialize)]
@@ -49,6 +88,9 @@ pub struct Journal {
     held: BTreeMap<String, Value>,
     decisions: VecDeque<Value>,
     wanted: BTreeSet<String>,
+    recorder: Option<SharedRecorder>,
+    /// The governance ops recorded.
+    recorded: BTreeSet<Hash>,
 }
 
 /// One node's journal, shared by G and its model logs.
@@ -121,6 +163,25 @@ impl Journal {
             && !warning.is_null()
         {
             entry["data_lost"] = warning;
+        }
+    }
+
+    /// Records the governance ops of `plane` that are not recorded yet.
+    fn record_placed(&mut self, plane: &SharedPlane) {
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        let plane = plane.read();
+        if plane.dag().operation_count() == self.recorded.len() {
+            return;
+        }
+        for op in plane.dag().ordered() {
+            if self.recorded.insert(*op.hash()) {
+                recorder.record(Row::Gov {
+                    hash: op.hash().to_string(),
+                    op: serde_json::to_vec(op).expect("a governance op serializes"),
+                });
+            }
         }
     }
 
@@ -219,8 +280,10 @@ impl GovLog {
         journal.held.retain(hosted);
     }
 
-    /// After G moved: every model log rereads the fold and delivers what it admits.
+    /// After G moved: what it placed is recorded, then every model log rereads the fold and
+    /// delivers what it admits.
     fn refold_models(&self) {
+        self.journal.borrow_mut().record_placed(&self.plane);
         self.forget_dropped();
         let models: Vec<(String, Rc<RefCell<dyn Gated>>)> = self
             .models
@@ -749,6 +812,13 @@ impl<F> GovernedFactory<F> {
         self.governance.as_ref().map(|governance| &governance.plane)
     }
 
+    /// Hands every op G places to `recorder`, the genesis included; before any log is opened.
+    pub fn record_to(&mut self, recorder: SharedRecorder) {
+        if let Some(governance) = &self.governance {
+            governance.journal.borrow_mut().recorder = Some(recorder);
+        }
+    }
+
     /// Signs the G ops written here with `admin` and no longer with the node's key,
     /// which still signs the model ops.
     pub fn decide_as(&mut self, admin: ReplicaKeypair) {
@@ -801,6 +871,10 @@ where
     type Replica = Governed<F::Replica>;
 
     fn open(&mut self, log: &str, self_id: &str, members: &[String]) -> Self::Replica {
+        if let Some(governance) = &self.governance {
+            let mut journal = governance.journal.borrow_mut();
+            journal.record_placed(&governance.plane);
+        }
         match &self.governance {
             Some(governance) if governance.id.as_str() == log => Governed::Gov(GovLog {
                 me: self_id.to_string(),
