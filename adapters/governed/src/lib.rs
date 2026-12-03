@@ -58,6 +58,19 @@ pub struct OpRow {
 /// Takes the rows of a node, in order, in the call that did what they say.
 pub trait Recorder {
     fn record(&self, row: Row);
+    /// How far the saving is; `None` when every row is saved once it is recorded.
+    fn saving(&self) -> Option<Saving> {
+        None
+    }
+}
+
+/// How far a recorder's saving is.
+pub struct Saving {
+    /// The rows recorded, and how many of them, from the first, need no more saving.
+    pub recorded: u64,
+    pub saved: u64,
+    /// The limit that the unsaved rows have passed: ops of others are not taken meanwhile.
+    pub full: Option<String>,
 }
 
 /// One recorder, shared by a node's logs.

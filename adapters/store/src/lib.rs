@@ -13,7 +13,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use moirai_netstack_governed::{OpRow, Recorder, Row, SharedRecorder};
+use moirai_netstack_governed::{OpRow, Recorder, Row, Saving, SharedRecorder};
+use rusqlite::types::Type;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 
 const FILE: &str = "store.sqlite";
@@ -45,6 +46,10 @@ const SCHEMA: &str = "
 /// The shortest wait before a failed commit is tried again.
 const RETRY: Duration = Duration::from_millis(100);
 
+/// Past so many unsaved rows, or bytes of their bodies, a node takes no model ops of others.
+pub const UNSAVED_ROWS: u64 = 100_000;
+pub const UNSAVED_BYTES: u64 = 256 * 1024 * 1024;
+
 type Failure = Box<dyn Error>;
 
 #[derive(Default)]
@@ -52,12 +57,31 @@ struct State {
     queue: Vec<Row>,
     last: u64,
     saved: u64,
+    /// Every row recorded, and those the writer is done with: a repeat counts in both.
+    recorded: u64,
+    done: u64,
+    /// The bytes of the unsaved rows' bodies.
+    bytes: u64,
+    max_rows: u64,
+    max_bytes: u64,
     error: Option<String>,
     stop: bool,
 }
 
+impl State {
+    /// The limit passed, if any.
+    fn full(&self) -> Option<String> {
+        if self.recorded - self.done > self.max_rows {
+            return Some(format!("past the limit of {} unsaved rows", self.max_rows));
+        }
+        (self.bytes > self.max_bytes)
+            .then(|| format!("past the limit of {} unsaved bytes", self.max_bytes))
+    }
+}
+
 #[derive(Default)]
 struct Shared {
+    owner: String,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -66,6 +90,25 @@ impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn saving(&self) -> Saving {
+        let state = self.lock();
+        Saving {
+            recorded: state.recorded,
+            saved: state.done,
+            full: state.full(),
+        }
+    }
+}
+
+fn body_len(row: &Row) -> u64 {
+    let len = match row {
+        Row::Op(op) => op.frame.len(),
+        Row::Member { .. } => 0,
+        Row::Gov { op, .. } => op.len(),
+        Row::State { body, .. } => body.len(),
+    };
+    len as u64
 }
 
 struct Queue(Arc<Shared>);
@@ -73,9 +116,24 @@ struct Queue(Arc<Shared>);
 impl Recorder for Queue {
     fn record(&self, row: Row) {
         let mut state = self.0.lock();
+        let was_full = state.full().is_some();
+        state.bytes += body_len(&row);
         state.queue.push(row);
         state.last += 1;
+        state.recorded += 1;
         self.0.wake.notify_one();
+        let full = state.full();
+        drop(state);
+        if !was_full && let Some(full) = full {
+            eprintln!(
+                "[{}] not taking operations from others: {full}",
+                self.0.owner
+            );
+        }
+    }
+
+    fn saving(&self) -> Option<Saving> {
+        Some(self.0.saving())
     }
 }
 
@@ -92,6 +150,16 @@ impl Store {
     /// then on (zero: as soon as the commit before has ended).
     pub fn open(dir: &Path, owner: &str, every: Duration) -> Result<Self, String> {
         start(dir, owner, every).map_err(|e| format!("{}: {e}", dir.display()))
+    }
+
+    /// Sets the limits in place of [`UNSAVED_ROWS`] and [`UNSAVED_BYTES`].
+    pub fn limit(&self, rows: u64, bytes: u64) {
+        let mut state = self.shared.lock();
+        (state.max_rows, state.max_bytes) = (rows, bytes);
+    }
+
+    pub fn saving(&self) -> Saving {
+        self.shared.saving()
     }
 
     pub fn recorder(&self) -> SharedRecorder {
@@ -135,10 +203,14 @@ fn start(dir: &Path, owner: &str, every: Duration) -> Result<Store, Failure> {
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
     let (file, saved) = open(&dir.join(FILE), owner)?;
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared {
+        owner: owner.to_string(),
+        ..Shared::default()
+    });
     {
         let mut state = shared.lock();
         (state.last, state.saved) = (saved, saved);
+        (state.max_rows, state.max_bytes) = (UNSAVED_ROWS, UNSAVED_BYTES);
     }
     let writer = Writer {
         shared: shared.clone(),
@@ -180,7 +252,11 @@ fn open(path: &Path, owner: &str) -> Result<(Connection, u64), Failure> {
     let mut made = OpenOptions::new();
     match made.write(true).create_new(true).mode(0o600).open(path) {
         Ok(_) => fs::set_permissions(path, Permissions::from_mode(0o600))?,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        // SQLite would open a file it cannot write for reading only.
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let file = OpenOptions::new().write(true).open(path);
+            file.map_err(|e| format!("{FILE}: {e}"))?;
+        }
         Err(e) => return Err(e.into()),
     }
     let mut file = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -269,7 +345,7 @@ impl Writer {
                 state.stop
             };
             let saved = save(&mut self.file, &rows);
-            rows.drain(..saved.taken);
+            let freed: u64 = rows.drain(..saved.taken).map(|row| body_len(&row)).sum();
             match &saved.error {
                 None => logged.clear(),
                 Some(e) if logged.insert(e.clone()) => eprintln!("{}: {e}", self.place),
@@ -283,6 +359,8 @@ impl Writer {
                 let mut state = self.shared.lock();
                 state.saved += saved.added;
                 state.last -= saved.taken as u64 - saved.added;
+                state.done += saved.taken as u64;
+                state.bytes -= freed;
                 state.error = saved.error;
             }
             if stop {
@@ -417,10 +495,18 @@ fn read_file(path: &Path) -> Result<Stored, Failure> {
                 hash: row.get(8)?,
                 op: row.get(9)?,
             },
-            _ => Row::State {
+            "state" => Row::State {
                 log: row.get(2)?,
                 body: row.get(9)?,
             },
+            other => {
+                let why = format!("{other} is no kind of row").into();
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    Type::Text,
+                    why,
+                ));
+            }
         };
         Ok((row.get::<_, i64>(0)? as u64, read))
     })?;
