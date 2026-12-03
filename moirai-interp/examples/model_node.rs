@@ -149,11 +149,19 @@
 //! edit waits for the disk. The node makes the directory, for its owner only. Nothing is
 //! read back yet, so a directory that holds rows is refused at start, as is one that another
 //! node has open or owns, one that others can enter and one that cannot be written.
-//! `GET /api/metrics` then has `store`: the rows `saved`, the rows `queued`, and `error`
-//! while the last commit failed.
+//! `GET /api/metrics` then has `store`: the rows `saved`, the rows `queued`, the node's own
+//! operations not sent yet (`unsent`), and `error` while the last commit failed.
+//!
+//! The node sends its own model operations only once they are saved, and gives its state to
+//! a joiner only once everything is. In a log it did not make itself it sends none of its own
+//! before a peer has shown that it holds none under the node's name; one that holds some
+//! means that the node lost its data, and then none is sent in that log. Past a limit of
+//! unsaved rows (`full` in `store`) it takes no model operations of others.
 //!
 //! - `MOIRAI_DATA_DIR` — the directory; unset or empty means nothing is saved
 //! - `MOIRAI_SAVE_INTERVAL_MS` — gap between two commits, default `1000`
+//! - `MOIRAI_UNSAVED_ROWS`, `MOIRAI_UNSAVED_BYTES` — the limits, default `100000` and
+//!   `268435456` (of the rows' bodies)
 //!
 //! # Monitoring
 //!
@@ -323,7 +331,7 @@ use moirai_netstack_http::{
 use moirai_netstack_interp::{Factory, InterpReplica, Model, factory, fold_writers};
 use moirai_netstack_node::{BatchOutcome, BatchResult, OpResult};
 use moirai_netstack_start::dashboard::{DashboardConfig, DashboardSink, SnapshotRecord, now_ms};
-use moirai_netstack_store::Store;
+use moirai_netstack_store::{Store, UNSAVED_BYTES, UNSAVED_ROWS};
 use moirai_netstack_transport::HashMap;
 use moirai_netstack_transport::any_transport::AnyTransport;
 use moirai_netstack_transport::discovery::{Discovery, DiscoveryConfig};
@@ -501,6 +509,9 @@ const COPY_STEP: Duration = Duration::from_millis(50);
 
 /// How long a peer an ask for G could not reach waits before it is asked again.
 const GOV_RETRY: Duration = Duration::from_secs(1);
+
+/// How long until a log whose own operations wait for a peer's answer is asked for again.
+const ASK_AGAIN: Duration = Duration::from_secs(30);
 
 /// How many events of a copy go out in one frame.
 const COPY_BROADCAST_EVERY: usize = 512;
@@ -744,6 +755,19 @@ struct Plane {
     awaiting_join: Option<u64>,
     /// What the node delivered, saved in the background when MOIRAI_DATA_DIR is set.
     store: Option<Store>,
+    /// Model events still to be sent, in row order.
+    unsent: VecDeque<Unsent>,
+    /// How many events will never be sent: those of logs that lost their data.
+    kept_back: usize,
+    /// The logs whose events wait for a peer's answer, with when the peers were asked.
+    asked: BTreeMap<LogId, Instant>,
+}
+
+/// The events of one frame, which may go once every row up to `row` is saved.
+struct Unsent {
+    row: u64,
+    log_id: LogId,
+    events: Vec<Value>,
 }
 
 fn replica<'a>(node: &'a Node, log_id: &LogId) -> Option<std::cell::Ref<'a, InterpReplica>> {
@@ -793,6 +817,9 @@ impl Plane {
             self_only_rosters: Some(0),
             awaiting_join: None,
             store: None,
+            unsent: VecDeque::new(),
+            kept_back: 0,
+            asked: BTreeMap::new(),
         }
     }
 
@@ -1377,6 +1404,9 @@ impl Plane {
         if let Some(hosted) = node.hosted(&log_id) {
             hosted.expect_rules_digest(&key);
         }
+        if created && let Some(hosted) = replica(node, &log_id) {
+            hosted.let_go();
+        }
         self.bindings.insert(
             log_id.clone(),
             Binding {
@@ -1457,11 +1487,79 @@ impl Plane {
         }
     }
 
+    /// Queues the events applied to `log_id` since the last call, and sends what may go.
+    fn send_events(&mut self, node: &mut Node, log_id: &LogId, events: Vec<Value>) {
+        if events.is_empty() {
+            return;
+        }
+        let saving = self.store.as_ref().map(Store::saving);
+        self.unsent.push_back(Unsent {
+            row: saving.map_or(0, |saving| saving.recorded),
+            log_id: log_id.clone(),
+            events,
+        });
+        self.send_saved(node);
+    }
+
+    /// Sends the queued events that are saved, but for those of logs that hold theirs back.
+    fn send_saved(&mut self, node: &mut Node) {
+        let saving = self.store.as_ref().map(Store::saving);
+        let saved = saving.map_or(u64::MAX, |saving| saving.saved);
+        let ready = self.unsent.partition_point(|unsent| unsent.row <= saved);
+        let ready: Vec<Unsent> = self.unsent.drain(..ready).collect();
+        let mut waiting = Vec::new();
+        for unsent in ready {
+            let (lost, held) = replica(node, &unsent.log_id).map_or((false, false), |log| {
+                (!log.data_lost().is_null(), log.holds_back())
+            });
+            if held && lost {
+                self.kept_back += unsent.events.len();
+            } else if held {
+                waiting.push(unsent);
+            } else {
+                self.asked.remove(&unsent.log_id);
+                node.broadcast_events(&unsent.log_id, unsent.events);
+            }
+        }
+        for unsent in waiting.into_iter().rev() {
+            let asked = self.asked.get(&unsent.log_id);
+            if asked.is_none_or(|asked| asked.elapsed() >= ASK_AGAIN) {
+                self.ask_peers(node, &unsent.log_id);
+                self.asked.insert(unsent.log_id.clone(), Instant::now());
+            }
+            self.unsent.push_front(unsent);
+        }
+    }
+
+    /// Asks every peer for what this node lacks of `log_id`.
+    fn ask_peers(&self, node: &mut Node, log_id: &LogId) {
+        let Some(hosted) = node.hosted(log_id) else {
+            return;
+        };
+        let since = hosted.sync_body(log_id);
+        let ask = moirai_netstack::TransportMessage::SyncRequest { since };
+        if let Err(e) = node.transport_mut().broadcast(ask) {
+            eprintln!("[{}] could not ask for log {log_id}: {e}", self.replica_id);
+        }
+    }
+
+    /// Asks for the operations of others that were not taken past a limit, once they would be.
+    fn take_skipped(&self, node: &mut Node) {
+        let logs = node.hosted_logs();
+        let skipped: Vec<LogId> = logs
+            .filter(|log_id| replica(node, log_id).is_some_and(|log| log.ask_again()))
+            .cloned()
+            .collect();
+        for log_id in skipped {
+            self.ask_peers(node, &log_id);
+        }
+    }
+
     /// Apply one operation to `log_id` and broadcast it.
     fn apply_op_to(&mut self, node: &mut Node, log_id: &LogId, op: ModelOp) -> OpResult {
         match self.apply_local(node, log_id, op) {
             Ok(event) => {
-                node.broadcast_events(log_id, vec![event]);
+                self.send_events(node, log_id, vec![event]);
                 OpResult {
                     success: true,
                     message: "Applied and broadcasted".to_string(),
@@ -1557,7 +1655,7 @@ impl Plane {
             match self.apply_local(node, &log_id, op) {
                 Ok(event) => events.push(event),
                 Err(reason) => {
-                    node.broadcast_events(&log_id, events);
+                    self.send_events(node, &log_id, events);
                     return answer(
                         BatchOutcome::Refused,
                         index,
@@ -1571,7 +1669,7 @@ impl Plane {
                 }
             }
         }
-        node.broadcast_events(&log_id, events);
+        self.send_events(node, &log_id, events);
         answer(
             BatchOutcome::Applied,
             of,
@@ -1642,7 +1740,7 @@ impl Plane {
                 ),
             )
         })?;
-        node.broadcast_events(log_id, vec![event]);
+        self.send_events(node, log_id, vec![event]);
         self.follow_descriptors(node);
         eprintln!(
             "[{}] rebased model {} in place onto metamodel {}",
@@ -1719,6 +1817,9 @@ impl Plane {
         })?;
         node.host_log(successor.clone())
             .expect("the successor's id was checked free");
+        if let Some(hosted) = replica(node, &successor) {
+            hosted.let_go();
+        }
         self.bindings.insert(
             successor.clone(),
             Binding {
@@ -1729,7 +1830,7 @@ impl Plane {
                 generation: 0,
             },
         );
-        node.broadcast_events(log_id, vec![cut]);
+        self.send_events(node, log_id, vec![cut]);
         eprintln!(
             "[{}] migrated model {} to {} under metamodel {}: the cut is written, {} operations \
              to copy (planned in {} ms, cut in {} ms)",
@@ -1793,13 +1894,13 @@ impl Plane {
                 }
             }
             if events.len() >= COPY_BROADCAST_EVERY {
-                node.broadcast_events(&job.successor, std::mem::take(&mut events));
+                self.send_events(node, &job.successor, std::mem::take(&mut events));
             }
             if until.is_some_and(|until| Instant::now() >= until) {
                 break;
             }
         }
-        node.broadcast_events(&job.successor, events);
+        self.send_events(node, &job.successor, events);
         let whole = job.applied == job.of;
         if whole {
             eprintln!(
@@ -2013,7 +2114,12 @@ impl Plane {
             if let Some(store) = &self.store {
                 let saved = store.saved();
                 let queued = store.last().saturating_sub(saved);
-                let mut entry = json!({ "saved": saved, "queued": queued });
+                let unsent: usize = self.unsent.iter().map(|unsent| unsent.events.len()).sum();
+                let unsent = unsent + self.kept_back;
+                let mut entry = json!({ "saved": saved, "queued": queued, "unsent": unsent });
+                if let Some(full) = store.saving().full {
+                    entry["full"] = json!(full);
+                }
                 if let Some(error) = store.error() {
                     entry["error"] = json!(error);
                 }
@@ -2782,15 +2888,19 @@ fn refuse(replica_id: &str, why: impl std::fmt::Display) -> ! {
 /// naming the variable, the path and why.
 fn data_store(replica_id: &str) -> Option<Store> {
     let dir = path_var("MOIRAI_DATA_DIR")?;
-    let interval = env::var_os("MOIRAI_SAVE_INTERVAL_MS").filter(|value| !value.is_empty());
-    let every = match interval.map(|value| value.to_string_lossy().into_owned()) {
-        None => 1000,
-        Some(value) => value.parse().unwrap_or_else(|e| {
-            let why =
-                format!("MOIRAI_SAVE_INTERVAL_MS `{value}` is no number of milliseconds: {e}");
-            refuse(replica_id, why)
-        }),
+    let number = |name: &str, unit: &str, default: u64| {
+        let value = env::var_os(name).filter(|value| !value.is_empty());
+        match value.map(|value| value.to_string_lossy().into_owned()) {
+            None => default,
+            Some(value) => value.parse().unwrap_or_else(|e| {
+                let why = format!("{name} `{value}` is no number of {unit}: {e}");
+                refuse(replica_id, why)
+            }),
+        }
     };
+    let every = number("MOIRAI_SAVE_INTERVAL_MS", "milliseconds", 1000);
+    let rows = number("MOIRAI_UNSAVED_ROWS", "rows", UNSAVED_ROWS);
+    let bytes = number("MOIRAI_UNSAVED_BYTES", "bytes", UNSAVED_BYTES);
     let opened = Store::open(&dir, replica_id, Duration::from_millis(every));
     let store = opened.unwrap_or_else(|e| refuse(replica_id, format!("MOIRAI_DATA_DIR {e}")));
     // An empty node would give its own saved numbers out again.
@@ -2802,6 +2912,7 @@ fn data_store(replica_id: &str) -> Option<Store> {
         );
         refuse(replica_id, why)
     }
+    store.limit(rows, bytes);
     Some(store)
 }
 
@@ -3130,15 +3241,18 @@ fn main() {
     // unset, a fresh id is minted and printed, which is right only for the
     // replica that creates the session — peers hosting a different log refuse
     // each other's events.
-    let log_id = match env::var("LOG_ID") {
-        Ok(raw) => LogId::parse(&raw).unwrap_or_else(|err| {
-            eprintln!("[{replica_id}] invalid LOG_ID `{raw}`: {err}");
-            std::process::exit(1);
-        }),
+    let (log_id, minted) = match env::var("LOG_ID") {
+        Ok(raw) => {
+            let id = LogId::parse(&raw).unwrap_or_else(|err| {
+                eprintln!("[{replica_id}] invalid LOG_ID `{raw}`: {err}");
+                std::process::exit(1);
+            });
+            (id, false)
+        }
         Err(_) => {
             let id = LogId::generate();
             eprintln!("[{replica_id}] log id: {id}");
-            id
+            (id, true)
         }
     };
     if let Some(genesis) = &genesis
@@ -3225,6 +3339,10 @@ fn main() {
             store.as_ref(),
         ),
     };
+
+    if minted && let Some(hosted) = replica(&node, node.log_id()) {
+        hosted.let_go();
+    }
 
     // Metamodel discovery, on the same terms as everything below: no readable
     // descriptor, no `/api/metamodel` — the endpoint answers 404 exactly as it
@@ -3367,6 +3485,8 @@ fn main() {
         plane.reconcile_discovered_peers(&mut node);
         plane.resolve_bindings(&node);
         node.poll();
+        plane.send_saved(&mut node);
+        plane.take_skipped(&mut node);
         plane.join_on_peer_history(&mut node);
         plane.sync_governance(&mut node);
         plane.broadcast_imported(&mut node);
