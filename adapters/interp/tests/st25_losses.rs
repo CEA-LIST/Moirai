@@ -635,8 +635,9 @@ fn st25_governed_a_stale_op_is_logged_once() {
     }
 }
 
-/// a and c in one session; a holds c's two ops when "both", else only the second, which waits.
-/// Another c, with the same key, writes other ops under the same numbers.
+/// a, b and c in one session; a holds c's two ops when "both", else only the second, which waits.
+/// b never writes, so a folds nothing and keeps its copies of c's ops. Another c, with the same key,
+/// writes other ops under the same numbers.
 struct Twice {
     a: Peer,
     c: String,
@@ -648,11 +649,13 @@ struct Twice {
 
 fn twice(mode: Mode, both: bool) -> Twice {
     let mut a = peer(mode, "a");
-    let admitted = admit(&mut a, "c");
+    let admitted = [admit(&mut a, "b"), admit(&mut a, "c")];
     let opened = install(&mut a.model);
     let c_writes = |k: [&str; 2]| {
         let mut c = peer(mode, "c");
-        g_take(&mut c, &admitted);
+        for op in &admitted {
+            g_take(&mut c, op);
+        }
         take(&mut c.model, &id(mode, "a"), &opened);
         k.map(|key| submit(&mut c.model, key))
     };
@@ -663,6 +666,11 @@ fn twice(mode: Mode, both: bool) -> Twice {
         take(&mut a.model, &c, &c1);
     }
     take(&mut a.model, &c, &c2);
+    let folded = a.frontier();
+    assert!(
+        folded.values().all(|n| *n == 0),
+        "set-up: nothing folded, {folded:?}"
+    );
     Twice {
         a,
         c,
