@@ -2,8 +2,8 @@
 # GV.17 gate (vault spec/items/GV.17.md): the signed history a model_node writes under MOIRAI_HISTORY_DIR, from
 # the rows it saved, and its end on SIGTERM. Checks, each PASS, FAIL or NOT RUN:
 #  0 oracle_unchanged: nothing under a tests/ folder changed since the newest commit whose subject
-#    starts "GV.17 oracle" (GV17_SPEC overrides), and no #[test] or #[cfg(test)] line added or
-#    removed in any other .rs file since then.
+#    starts "GV.17 oracle" (GV17_SPEC overrides); nothing but nodes.py and gate.sh of this item changed there since
+#    a59fa86, the first one, and no #[test] or #[cfg(test)] line was added or removed in any other .rs file since a59fa86.
 #  1 change_set since 5408063: only adapters/{audit,store,interp,governed}/{src/**.rs,Cargo.toml},
 #    moirai-governance/src/{model,lib}.rs, moirai-interp/{Cargo.toml,examples/model_node.rs}, Cargo.lock and this item's
 #    oracle files; moirai-governance gains at most one pub fn.
@@ -34,6 +34,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd); cd "$ROOT" || exit 2
 SUBSET=0
 case "${1:-}" in --subset) SUBSET=1 ;; "") ;; *) echo "SETUP: unknown argument $1"; exit 2 ;; esac
 BASE=5408063
+FIRST=a59fa86
 LOCKS=$HOME/.cache/cea-crdt-scratch
 OUT=${GV17_OUT:-$LOCKS/GV.17/gate}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$LOCKS/targets/model-store}
@@ -82,8 +83,9 @@ names() {
 if on oracle_unchanged; then
   if [ -z "$SPEC" ]; then bad oracle_unchanged "no GV.17 oracle commit"
   else
-    t=$({ git diff --name-only "$SPEC" -- tests '*/tests/*'; git ls-files --others --exclude-standard -- tests '*/tests/*'; } | sort -u)
-    inline=$(git diff "$SPEC" -- '*.rs' ':(exclude)tests' ':(exclude)*/tests/*' | grep -E '^[+-][^+-].*#\[(cfg\(test\)|test)\]' | head -n 3)
+    t=$({ git diff --name-only "$SPEC" -- tests '*/tests/*'; git diff --name-only "$FIRST" -- tests '*/tests/*' ':(exclude)tests/gv17/nodes.py' ':(exclude)tests/gv17/gate.sh'
+      git ls-files --others --exclude-standard -- tests '*/tests/*'; } | sort -u)
+    inline=$(git diff "$FIRST" -- '*.rs' ':(exclude)tests' ':(exclude)*/tests/*' | grep -E '^[+-][^+-].*#\[(cfg\(test\)|test)\]' | head -n 3)
     if [ -z "$t" ] && [ -z "$inline" ]; then echo "PASS oracle_unchanged ($SPEC)"
     else bad oracle_unchanged "since $SPEC: $(echo $t | head -c 400) $inline"; fi
   fi

@@ -21,7 +21,8 @@ MOIRAI_HISTORY_DIR, on real processes. Checks, each printed as "GV17 nodes <chec
               record, exit 0
   term_busy   SIGTERM while edits come in: every edit that was answered is saved and in the history, exit 0
   term_full_off, term_full_signed   SIGTERM with the disk full: an exit that is not 0, and how many edits were not saved
-  drain       40,000 edits are queued while the disk is full; with room again every new edit answers in time
+  drain       40,000 edits are queued while the disk is full; with room again every new edit answers in time and the
+              queue is sent; again with 3,000, and then the other node holds every edit once, within 60 s
   audit_only  no MOIRAI_DATA_DIR: lines and checkpoints, no other file, and no edit is held back
   refused     start refusals, with their cause
   modes       under umask 000 the directories are 0700 and the files 0600
@@ -32,7 +33,7 @@ process, which needs root in that namespace; the others run as a user who is not
 directory on a file system of 2 MiB, for full. The rig is ST.28's (tests/st28/nodes.py); the record format is read
 by note 28's own script (dt28_vectors.py), which no part of the node shares.
 """
-import argparse, hashlib, http.client as hc, importlib.util, json, os, random, re, shutil, signal, sqlite3, subprocess, sys, threading, time, traceback
+import argparse, collections, hashlib, http.client as hc, importlib.util, json, os, random, re, shutil, signal, sqlite3, subprocess, sys, threading, time, traceback
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # the earlier items' folders must gain no file
@@ -56,7 +57,7 @@ keys, count, edit, batch, link, release, no_room, room, path, settled_or_saved =
 Fail, SetUp, LOG_ID, HOUR, EDIT = (rig[k] for k in ("Fail", "SetUp", "LOG_ID", "HOUR", "EDIT"))
 HISTORY = "MOIRAI_HISTORY_DIR"
 NO_LOG = {"LOG_ID": "none"}  # the wrapper of A["node"] unsets it: the node makes its default log
-FOR_A_START, FOR_AN_END = 20, 25
+FOR_A_START, FOR_AN_END, ALL_THERE = 20, 25, 60
 
 
 # ---- The files
@@ -274,11 +275,15 @@ def alone(interval="100", env=None, small=None):
 def written(n, hist, log, why):
     """Waits until everything n saved in log is in its export; that export."""
     until(lambda: (hist / log / "records.jsonl").is_file() or None, f"{why}: no records.jsonl of {log} in {hist}")
+    return until(lambda: whole(n, hist, log), f"{why}: the saved operations are not all in the export")
 
-    def ok():
-        x = Export(hist, log, n.data)
-        return x if n.store()["queued"] == 0 and not x.torn and len(x.recs) == len(x.rows) else None
-    return until(ok, f"{why}: the saved operations are not all in the export")
+
+def whole(n, hist, log):
+    """The export if it has every row; else None. The queue is asked first: what it held is then a row that is read."""
+    if n.store()["queued"]:
+        return None
+    x = Export(hist, log, n.data)
+    return x if not x.torn and len(x.recs) == len(x.rows) else None
 
 
 def covered(n, hist, log, why):
@@ -286,8 +291,8 @@ def covered(n, hist, log, why):
     written(n, hist, log, why)
 
     def ok():
-        x = Export(hist, log, n.data)
-        return x if x.last() == len(x.rows) else None
+        x = whole(n, hist, log)
+        return x if x and x.last() == len(x.rows) else None
     return until(ok, f"{why}: no checkpoint covers the last record")
 
 
@@ -567,7 +572,8 @@ def says_broken(n, log, cause):
     claim(isinstance(got, str) and cause in got, f"capture_invariant_cause is {got}, not {cause}")
     health = n.get("/api/health").get("capture_invariant_broken")
     claim(isinstance(health, dict) and health.get(log) == got, f"the health answer has {health}")
-    lines = [x for x in n.log.read_text(errors="replace").splitlines() if "capture_invariant_broken" in x and log in x]
+    lines = until(lambda: [x for x in n.log.read_text(errors="replace").splitlines() if "capture_invariant_broken" in x and log in x] or None,
+                  f"no log line says that the export of {log} stopped")
     claim(len(lines) == 1 and cause in lines[0], f"{len(lines)} log lines with capture_invariant_broken: {lines[:2]}")
 
 
@@ -720,7 +726,9 @@ def term_full(mode):
     claim(not any(set(mine) & set(keys(n)) for n in (a, b)), "an edit that is not saved was sent")
 
 
-def drain():
+def outage(batches):
+    """c queues that many batches of 100 edits while its disk is full, then there is room: every new edit answers in
+    time and the queue is sent. Answers a, c, the number of new edits and the moment there was room."""
     r = Rig("off", "ac")
     with set_up():
         a, c = r.start("a", "c"), r.start("c", "a", data("data-c"))
@@ -730,7 +738,7 @@ def drain():
         edit(c, "c-first")
         until(lambda: "c-first" in keys(a) or None, "c's first edit never reached a")
         settled_or_saved(c)
-    hard, todo, lock, wrong = no_room(c), iter(range(400)), threading.Lock(), []
+    hard, todo, lock, wrong = no_room(c), iter(range(batches)), threading.Lock(), []
 
     def work():
         while not wrong:
@@ -751,9 +759,11 @@ def drain():
         t.join()
     claim(not wrong, f"while the disk is full: {wrong[:2]}")
     with set_up():
-        claim(c.store()["unsent"] >= 40000 and c.store().get("error"), f"{c.store()}")
+        until(lambda: c.store().get("error"), "no commit fails")
+        claim(c.store()["unsent"] >= 100 * batches, f"{c.store()}")
     room(c, hard)
-    n, worst, end = 0, 0.0, time.monotonic() + 180
+    since = time.monotonic()
+    n, worst, end = 0, 0.0, since + 180
     while time.monotonic() < end:
         start = time.monotonic()
         c.write(f"new{n}")
@@ -764,11 +774,29 @@ def drain():
         time.sleep(0.02)
     claim(worst <= EDIT, f"the disk has room again, and an edit waits {worst:.1f} s while the queue is sent")
     claim(s["unsent"] < 50, f"the queue is not sent in 180 s: {s}")
-    end = time.monotonic() + 180
-    while count(a, c) != count(c, c) and time.monotonic() < end:
+    return a, c, n, since
+
+
+def drain():
+    a, c, n, _ = outage(400)
+    claim(count(c, c) == 40001 + n, f"c made {40001 + n} operations and counts {count(c, c)}")
+    for node in (a, c):  # what a holds of 40,000 is not asked: see the spec
+        node.stop()
+    A["check"] += "2"
+    a, c, n, since = outage(30)
+    want = sorted(["c-first"] + [f"q{k}-{j}" for k in range(30) for j in range(100)] + [f"new{k}" for k in range(n)])
+    got, took = 0, 0.0
+    while got != len(want) and took <= ALL_THERE:
         time.sleep(0.5)
-    claim(count(a, c) == count(c, c) == 40001 + n, f"a holds {count(a, c)} operations of c, c made {count(c, c)}")
-    claim(a.get("/api/metrics")["pending_ops"] == 0 and "lost_ops" not in a.get("/api/metrics"), "a dropped or waits for an operation")
+        status, _, v = http(a.port, "GET", path(LOG_ID) + "/version")  # a may be too busy to answer
+        got, took = v.get(c.nid, 0) if status == 200 else got, time.monotonic() - since
+    print(f"GV17 nodes drain: a counts {got} of {len(want)} operations of c {took:.1f} s after there was room", flush=True)
+    claim(got == len(want) == count(c, c) and took <= ALL_THERE, f"after {took:.1f} s a counts {got} operations of c, c made {len(want)} and counts {count(c, c)}")
+    claim(keys(a) == keys(c) == want, "a and c do not hold exactly the edits that were made")
+    times = collections.Counter(re.findall('"([^"]*)"', json.dumps(a.get("/api/operations"))))
+    claim(all(times[k] == 1 for k in want), f"a lists an edit other than once: {[(k, times[k]) for k in want if times[k] != 1][:5]}")
+    m = a.get("/api/metrics")
+    claim(m["pending_ops"] == 0 and "lost_ops" not in m, f"a waits for {m['pending_ops']} operations, dropped {m.get('lost_ops')}")
 
 
 def audit_only():
