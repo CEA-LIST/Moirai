@@ -116,6 +116,12 @@ fn key_frontier(delivered: &HashMap<String, Seq>) -> Option<Vec<([u8; 32], u64)>
     Some(frontier)
 }
 
+/// The highest sequence of `id` in `version`.
+fn seq_of(version: &Version, id: &ReplicaId) -> Seq {
+    let idx = version.resolver().get(id);
+    idx.map_or(0, |idx| version.seq_by_idx(idx))
+}
+
 /// The digest of the descriptor `log` was opened with.
 fn rules_digest(log: &ModelLog) -> Option<String> {
     let descriptor = serde_json::from_str(log.opened_descriptor()?).ok()?;
@@ -519,6 +525,7 @@ impl ReplicaFactory for Factory {
             gate: None,
             floored: false,
             lost: Losses::default(),
+            data_lost: Value::Null,
         }
     }
 }
@@ -570,6 +577,8 @@ pub struct InterpReplica {
     /// replica was opened or last adopted a transfer.
     floored: bool,
     lost: Losses,
+    /// What [`Self::data_lost`] answers.
+    data_lost: Value,
 }
 
 impl InterpReplica {
@@ -600,6 +609,56 @@ impl InterpReplica {
         json!({ "total": total, "authors": authors, "others": others })
     }
 
+    /// Null until others show ops under this replica's name that it does not hold; from
+    /// then on who showed the most (`peer`), up to which number (`shown`), and how many
+    /// this replica had made in this log by then (`own`).
+    pub fn data_lost(&self) -> Value {
+        self.data_lost.clone()
+    }
+
+    /// Warns that `peer` shows `shown` ops under this replica's name, unless the warning
+    /// has as many already.
+    fn notice(&mut self, peer: &str, shown: Seq) {
+        if self.data_lost["shown"].as_u64() >= Some(shown as u64) {
+            return;
+        }
+        let me = self.replica_id();
+        let own = self.delivered(me);
+        if self.data_lost.is_null() {
+            eprintln!(
+                "[{me}] log {} data_lost: peer {peer}, shown {shown}, own {own}: ops under this replica's name exist that it does not hold (a higher count is updated, not logged)",
+                self.log
+            );
+        }
+        self.data_lost = json!({ "peer": peer, "shown": shown, "own": own });
+        self.count();
+    }
+
+    /// Warns when `peer`'s `version` shows more ops under this replica's name than it made.
+    fn compare(&mut self, peer: &str, version: &Version) {
+        let shown = seq_of(version, self.replica.id());
+        if shown > self.delivered(self.replica_id()) {
+            self.notice(peer, shown);
+        }
+    }
+
+    /// Governance off, what the events of one frame from `from` show of this replica's ops.
+    fn look(&mut self, from: &str, events: &[Event<ModelOp>], table: &Resolver) {
+        let events: Vec<&Event<ModelOp>> = events
+            .iter()
+            .filter(|event| event.id().resolver().resolve(event.id().idx()).is_some())
+            .collect();
+        let clashes = self.clashes(&events, table);
+        for (event, clash) in events.into_iter().zip(clashes) {
+            let (author, seq) = (event.id().origin_id(), event.id().seq());
+            if author != self.replica.id() {
+                self.compare(&author.0, event.version());
+            } else if clash || seq > self.delivered(&author.0) {
+                self.notice(from, seq);
+            }
+        }
+    }
+
     fn message(&self, payload: Payload, resolver: &Resolver) -> Value {
         to_json(Message {
             payload,
@@ -610,12 +669,8 @@ impl InterpReplica {
 
     /// The highest sequence of `origin` delivered here.
     fn delivered(&self, origin: &str) -> Seq {
-        let since = self.replica.since();
-        let version = since.since().version();
-        version
-            .resolver()
-            .get(&ReplicaId::from(origin))
-            .map_or(0, |idx| version.seq_by_idx(idx))
+        let version = self.replica.tcsb().matrix_clock().origin_version();
+        seq_of(version, &ReplicaId::from(origin))
     }
 
     /// The highest sequence of every origin delivered here.
@@ -739,12 +794,12 @@ impl InterpReplica {
             .collect()
     }
 
-    /// For each of a frame's events at the gate, whether another op of its author, not
-    /// this replica, holds its number here.
+    /// For each of a frame's events, whether another op of its author holds its number
+    /// here. Governance off, of this replica's own events only.
     fn clashes(&self, events: &[&Event<ModelOp>], table: &Resolver) -> Vec<bool> {
         let wanted: HashSet<(&str, Seq)> = events
             .iter()
-            .filter(|event| event.id().origin_id() != self.replica.id() && !self.unseen(event))
+            .filter(|event| event.id().origin_id() == self.replica.id() || !self.unseen(event))
             .map(|event| (event.id().origin_id().0.as_str(), event.id().seq()))
             .collect();
         if wanted.is_empty() {
@@ -755,6 +810,11 @@ impl InterpReplica {
             .iter()
             .map(|event| {
                 let author = event.id().origin_id();
+                // A signature covers the event's own table, not the frame's.
+                let table = match author == self.replica.id() {
+                    true => event.version().resolver(),
+                    false => table,
+                };
                 copies
                     .get(&(author.0.as_str(), event.id().seq()))
                     .is_some_and(|copy| print(author, *copy) != print(author, (event, table)))
@@ -845,6 +905,7 @@ impl InterpReplica {
         if !op.listed {
             op.listed = true;
             self.operations.push(op.event.op().clone());
+            self.compare(&key.0, op.event.version());
         }
         // A stale one would wait for good behind an event refused as stale.
         let stale = self.stale(&op.event, &op.resolver);
@@ -903,9 +964,13 @@ impl InterpReplica {
             let signed = self.gate.as_ref().is_some_and(|gate| gate.signer.is_some());
             if (op.authorship.is_proven() || !signed) && self.clashes(&[&op.event], &op.resolver)[0]
             {
-                let author = op.event.id().origin_id();
+                let (author, seq) = (op.event.id().origin_id(), op.event.id().seq());
+                if author == self.replica.id() {
+                    self.notice(&op.from, seq);
+                    return;
+                }
                 let lost = print(author, (&op.event, &op.resolver));
-                self.lose(&author.0, op.event.id().seq(), SEQ_TAKEN, lost, None);
+                self.lose(&author.0, seq, SEQ_TAKEN, lost, None);
             }
             return;
         }
@@ -941,6 +1006,7 @@ impl InterpReplica {
         }
         // This replica's own event is never received, and the Tcsb panics on it.
         if origin == me {
+            self.notice(&op.from, seq);
             return;
         }
         let behind = gate
@@ -1224,6 +1290,7 @@ impl InterpReplica {
                 gate.last_refused_transfer.as_deref(),
             );
             journal.count_lost(&self.log, self.lost_ops());
+            journal.warn_data_lost(&self.log, self.data_lost());
         }
     }
 
@@ -1562,6 +1629,10 @@ impl ReplicaPort for InterpReplica {
                             cuts.len()
                         ));
                     }
+                    // Signed, a batch's version is under no signature.
+                    if self.gate.as_ref().is_some_and(|gate| gate.signer.is_none()) {
+                        self.compare(from, batch.version());
+                    }
                     batch.into_events().into_iter().zip(cuts).collect()
                 }
                 Payload::Since(_) => return Err(format!("a frontier from {from} is not an event")),
@@ -1597,6 +1668,7 @@ impl ReplicaPort for InterpReplica {
         // Off, a governed event's cut is not read: the event is taken as before.
         match payload {
             Payload::Event(event) | Payload::Governed(event, _) => {
+                self.look(from, std::slice::from_ref(&event), &resolver);
                 // Its own event is dropped: the Tcsb panics on it.
                 if event.id().origin_id() != self.replica.id() {
                     self.count_drops(once((event.id().origin_id(), &event)), &resolver);
@@ -1606,6 +1678,8 @@ impl ReplicaPort for InterpReplica {
             }
             Payload::Batch(batch) | Payload::GovernedBatch(batch, _) => {
                 let (sent, version) = (batch.events().len(), batch.version().clone());
+                self.compare(from, &version);
+                self.look(from, batch.events(), &resolver);
                 // The Tcsb reads a batch's origins through the frame's member table.
                 let events: Vec<Event<ModelOp>> = batch
                     .into_events()
@@ -1657,6 +1731,10 @@ impl ReplicaPort for InterpReplica {
         else {
             return Err("a frontier that is not a since".to_string());
         };
+        // Signed, a request's version is under no signature.
+        if !self.gate.as_ref().is_some_and(|gate| gate.signer.is_some()) {
+            self.compare(&since.origin_id().0, since.version());
+        }
         let answer = self.replica.pull(SinceMessage::new(since, resolver));
         let batch = answer.batch().clone();
         let payload = match &self.gate {

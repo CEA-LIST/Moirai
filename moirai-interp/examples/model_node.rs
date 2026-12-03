@@ -272,7 +272,7 @@
 //! - `GET  /api/state`     — query the default log's state
 //! - `GET  /api/metamodel` — the first metamodel descriptor, when configured
 //! - `GET  /api/metrics`   — causal-stability and log-size counters
-//! - `GET  /api/health`    — health check
+//! - `GET  /api/health`    — health check; `data_lost` names each log with that warning
 //! - `GET  /api/peers`     — list connected peers
 //! - `POST /api/leave`     — deregister from the bootnode session
 //! - `POST /api/pause/<id>`  — simulate disconnection from a peer
@@ -288,6 +288,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -687,14 +688,18 @@ fn parse_lifted<T: DeserializeOwned>(body: &str) -> Result<T, serde_json::Error>
         .inspect_err(|e| eprintln!("Refusing an unreadable operation body: {e}"))
 }
 
-/// The routes model_node answers itself; the library answers health, log-id,
-/// state, peers, pause and resume.
+/// Whether a log of this node warned that its data was lost.
+static DATA_LOST: AtomicBool = AtomicBool::new(false);
+
+/// The routes model_node answers itself; the library answers health until a log
+/// warns of lost data, log-id, state, peers, pause and resume.
 fn claims(method: &str, path: &str) -> Option<Takeover> {
     let segments: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
     match (method, segments.as_slice()) {
         ("POST", ["api", "op"]) | ("POST", ["api", "model", _, "op"]) => Some(Takeover::Op),
         ("POST", ["api", "ops"]) | ("POST", ["api", "model", _, "ops"]) => Some(Takeover::Batch),
         ("POST", ["api", "leave"]) => Some(Takeover::Control),
+        ("GET", ["api", "health"]) if DATA_LOST.load(Ordering::Relaxed) => Some(Takeover::Read),
         ("GET", ["api", "metrics" | "models"]) | (_, ["api", "model", ..]) => Some(Takeover::Read),
         _ => None,
     }
@@ -1925,7 +1930,34 @@ impl Plane {
         if lost["total"] != 0 {
             metrics["lost_ops"] = lost;
         }
+        let warning = hosted.data_lost();
+        if !warning.is_null() {
+            metrics["data_lost"] = warning;
+        }
         Some(metrics)
+    }
+
+    /// The warning of each hosted log that lost its data, by log id.
+    fn data_lost(node: &Node) -> BTreeMap<&str, Value> {
+        node.hosted_logs()
+            .map(|log_id| (log_id, replica(node, log_id)))
+            .filter_map(|(log_id, hosted)| Some((log_id.as_str(), hosted?.data_lost())))
+            .filter(|(_, warning)| !warning.is_null())
+            .collect()
+    }
+
+    /// `GET /api/health`: the library's answer, and the warnings.
+    fn health(&self, node: &Node) -> Value {
+        let mut health = json!({
+            "status": "ok",
+            "replica_id": self.replica_id,
+            "log_id": node.log_id().as_str(),
+        });
+        let lost = Self::data_lost(node);
+        if !lost.is_empty() {
+            health["data_lost"] = json!(lost);
+        }
+        health
     }
 
     /// The default log's counters beside the node's.
@@ -2342,6 +2374,7 @@ impl Routes<GovernedFactory<Factory>, AnyTransport> for Plane {
                 answer
             }
             ("GET", ["api", "metamodel"]) => self.descriptor_for(None),
+            ("GET", ["api", "health"]) => json_answer(200, &self.health(node)),
             ("GET", ["api", "metrics"]) => json_answer(200, &self.metrics(node)),
             ("GET", ["api", "operations"]) => json_answer(200, &Self::operations(node)),
             ("GET", ["api", "models"]) => json_answer(200, &self.models(node)),
@@ -3272,6 +3305,10 @@ fn main() {
         plane.broadcast_imported(&mut node);
         plane.collect_deliveries();
         plane.report_to_dashboard(&node);
+        // The health answer is the library's until then.
+        if !DATA_LOST.load(Ordering::Relaxed) && !Plane::data_lost(&node).is_empty() {
+            DATA_LOST.store(true, Ordering::Relaxed);
+        }
         thread::sleep(Duration::from_millis(10));
     }
 }

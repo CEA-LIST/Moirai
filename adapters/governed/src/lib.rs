@@ -115,6 +115,15 @@ impl Journal {
         }
     }
 
+    /// `log`'s warning that this replica lost its data, once there is one.
+    pub fn warn_data_lost(&mut self, log: &str, warning: Value) {
+        if let Some(entry) = self.admission.get_mut(log)
+            && !warning.is_null()
+        {
+            entry["data_lost"] = warning;
+        }
+    }
+
     /// Ask `peer` for G: it sent an op naming governance ops this node lacks.
     pub fn want_sync(&mut self, peer: &str) {
         self.wanted.insert(peer.to_string());
