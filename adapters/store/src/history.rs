@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as Slot;
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::mem;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use moirai_audit::history::{Entry, HistoryWriter, RECORDS, complete, line};
@@ -14,7 +16,7 @@ use moirai_governance::ReplicaKeypair;
 use moirai_netstack_governed::OpRow;
 use rusqlite::Connection;
 
-use crate::{COLUMNS, Failure, Shared, op_row};
+use crate::{COLUMNS, Failure, Shared, State, lock, op_row};
 
 /// Makes the record of a saved operation from its row.
 pub type Render = fn(&OpRow) -> Result<Entry, String>;
@@ -22,6 +24,9 @@ pub type Render = fn(&OpRow) -> Result<Entry, String>;
 /// A checkpoint comes after so many records, or so long after the first one it covers.
 const RECORDS_COVERED: u64 = 64;
 const COVERED_WITHIN: Duration = Duration::from_secs(10);
+
+/// How many saved operations the exporter reads at once.
+const READ_AT_ONCE: usize = 64;
 
 /// Where the histories go, who records them, and how a row becomes a record.
 #[derive(Clone)]
@@ -35,6 +40,8 @@ pub(crate) struct History {
 pub(crate) struct Chain {
     pub last: u64,
     pub head: [u8; 32],
+    /// Its records that have a line.
+    pub written: u64,
     /// The last record a checkpoint was made for, and when the first one after it was counted.
     pub covered: u64,
     pub since: Option<Instant>,
@@ -70,9 +77,9 @@ pub(crate) struct Checkpoint {
     pub sig: [u8; 64],
 }
 
-/// What the writer thread has exported.
-#[derive(Default)]
+/// What the exporter, a thread of its own, has written.
 pub(crate) struct Export {
+    history: History,
     /// Each log's files, and its last line.
     logs: BTreeMap<String, (HistoryWriter, u64)>,
     /// The checkpoints not written yet, by log and last record.
@@ -82,57 +89,97 @@ pub(crate) struct Export {
 }
 
 impl Export {
-    /// Writes the lines of the rows committed since the last call, and the checkpoints they let go.
-    pub fn pass(&mut self, file: &Connection, shared: &Shared, made: Vec<Checkpoint>) {
-        let state = shared.lock();
-        let Some(history) = state.history.clone() else {
-            return;
-        };
-        let whole = state.captured.iter().filter(|(_, c)| c.broken.is_none());
-        let mut whole: Vec<String> = whole.map(|(log, _)| log.clone()).collect();
-        drop(state);
-        let made = made.into_iter().map(|c| ((c.log.clone(), c.last), c));
-        self.waiting.extend(made);
-        let stop = |whole: &mut Vec<String>, log: &str, why: String| {
-            whole.retain(|other| other != log);
-            shared.break_off(log, &why);
-        };
-        for log in whole.clone() {
-            if let Err(why) = self.checkpoint(&log) {
-                stop(&mut whole, &log, why);
-            }
+    pub fn new(history: History) -> Self {
+        Self {
+            history,
+            logs: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            row: 0,
         }
-        let read = self.each_row(file, |export, op| {
-            if whole.contains(&op.log)
-                && let Err(why) = export.write(&history, &op)
-            {
-                stop(&mut whole, &op.log, why);
-            }
-        });
-        if let Err(e) = read {
-            for log in whole.clone() {
-                stop(&mut whole, &log, format!("the saved rows do not read: {e}"));
+    }
+
+    /// Writes what is saved until the store ends.
+    pub fn run(mut self, file: &Mutex<Connection>, shared: &Shared) {
+        let mut seen = 0;
+        loop {
+            let finish = {
+                let idle = |state: &mut State| {
+                    state.saved == seen && state.checkpoints.is_empty() && !state.finish
+                };
+                let state = shared.export.wait_while(shared.lock(), idle);
+                let state = state.unwrap_or_else(PoisonError::into_inner);
+                seen = state.saved;
+                state.finish
+            };
+            self.pass(file, shared);
+            if finish {
+                return;
             }
         }
     }
 
-    fn each_row(
-        &mut self,
-        file: &Connection,
-        mut each: impl FnMut(&mut Self, OpRow),
-    ) -> rusqlite::Result<()> {
-        let sql = format!("SELECT {COLUMNS} FROM entries WHERE kind = 'op' AND n > ?1 ORDER BY n");
-        let mut all = file.prepare_cached(&sql)?;
-        let mut rows = all.query([self.row as i64])?;
+    /// Writes the lines of the rows committed since the last call, and the checkpoints they let go.
+    fn pass(&mut self, file: &Mutex<Connection>, shared: &Shared) {
+        loop {
+            let ops = match self.read(&lock(file)) {
+                Ok(ops) => ops,
+                Err(e) => return shared.break_all(&format!("the saved rows do not read: {e}")),
+            };
+            // Taken after the rows: a checkpoint is made before the record after its last one.
+            let made = mem::take(&mut shared.lock().checkpoints);
+            let made = made.into_iter().map(|c| ((c.log.clone(), c.last), c));
+            self.waiting.extend(made);
+            for log in self.logs.keys().cloned().collect::<Vec<_>>() {
+                if shared.whole(&log)
+                    && let Err(why) = self.checkpoint(&log)
+                {
+                    shared.break_off(&log, &why);
+                }
+            }
+            for op in &ops {
+                if !shared.whole(&op.log) {
+                    continue;
+                }
+                match self.write(op) {
+                    Ok(()) => {
+                        if let Some(chain) = shared.lock().captured.get_mut(&op.log) {
+                            chain.written += 1;
+                        }
+                    }
+                    Err(why) => shared.break_off(&op.log, &why),
+                }
+            }
+            if !shared.on_disk {
+                // The last one stays: the next number follows it.
+                let read = [self.row as i64];
+                if let Err(e) = lock(file).execute("DELETE FROM entries WHERE n < ?1", read) {
+                    shared.break_all(&format!("the rows in memory do not go: {e}"));
+                }
+            }
+            if ops.len() < READ_AT_ONCE {
+                return;
+            }
+        }
+    }
+
+    /// The next saved operations, a few at once: the writer waits meanwhile.
+    fn read(&mut self, file: &Connection) -> rusqlite::Result<Vec<OpRow>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM entries WHERE kind = 'op' AND n > ?1 ORDER BY n LIMIT {READ_AT_ONCE}"
+        );
+        let mut next = file.prepare_cached(&sql)?;
+        let mut rows = next.query([self.row as i64])?;
+        let mut ops = Vec::new();
         while let Some(row) = rows.next()? {
             self.row = row.get::<_, i64>(0)? as u64;
-            each(self, op_row(row)?);
+            ops.push(op_row(row)?);
         }
-        Ok(())
+        Ok(ops)
     }
 
     /// Writes one line, and the checkpoint that ends there.
-    fn write(&mut self, history: &History, op: &OpRow) -> Result<(), String> {
+    fn write(&mut self, op: &OpRow) -> Result<(), String> {
+        let history = &self.history;
         let entry = (history.render)(op)?;
         let (writer, last) = match self.logs.entry(op.log.clone()) {
             Slot::Occupied(log) => log.into_mut(),
@@ -161,17 +208,12 @@ impl Export {
         let written = writer.checkpoint(made.last, &made.bin, &made.sig);
         written.map(|_| ()).map_err(|e| e.to_string())
     }
-
-    /// The last row read back.
-    pub fn row(&self) -> u64 {
-        self.row
-    }
 }
 
 /// Completes each log's history in `dir` from its rows in `file`; refuses records without rows.
 pub(crate) fn complete_all(
     dir: &Path,
-    file: Option<&Connection>,
+    file: &Connection,
     key: &ReplicaKeypair,
     session: &[u8; 32],
     render: Render,
@@ -190,14 +232,11 @@ pub(crate) fn complete_all(
             Err(e) if e.kind() == ErrorKind::NotFound => 0,
             Err(e) => return Err(format!("{name}: {e}").into()),
         };
-        let saved = match file {
-            Some(file) => file.query_row(
-                "SELECT count(*) FROM entries WHERE kind = 'op' AND log = ?1",
-                [&name],
-                |row| row.get::<_, i64>(0),
-            )?,
-            None => 0,
-        };
+        let saved = file.query_row(
+            "SELECT count(*) FROM entries WHERE kind = 'op' AND log = ?1",
+            [&name],
+            |row| row.get::<_, i64>(0),
+        )?;
         if saved == 0 && records > 0 {
             let why = "holds records, and this node has no rows for them; give an empty directory";
             return Err(format!("{name} {why}").into());
@@ -206,7 +245,6 @@ pub(crate) fn complete_all(
             logs.push(name);
         }
     }
-    let Some(file) = file else { return Ok(()) };
     let sql = format!("SELECT {COLUMNS} FROM entries WHERE kind = 'op' AND log = ?1 ORDER BY n");
     let mut all = file.prepare(&sql)?;
     for log in logs {

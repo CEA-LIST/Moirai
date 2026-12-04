@@ -176,7 +176,8 @@
 //! - `MOIRAI_HISTORY_DIR` — the directory, for its owner only; unset or empty means no history
 //!
 //! With either variable set, SIGTERM saves what is queued, sends what is then free to go, writes
-//! the last checkpoints and ends the node with 0, or with 1 when something is not saved.
+//! the last checkpoints and ends the node with 0, or with 1 when something is not saved. After
+//! 20 s the node ends as it is, with 0 when everything is saved.
 //!
 //! # Monitoring
 //!
@@ -324,8 +325,8 @@ use std::io::{ErrorKind, Read as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -348,7 +349,7 @@ use moirai_netstack_http::{
 use moirai_netstack_interp::{Factory, InterpReplica, Model, factory, fold_writers, history_entry};
 use moirai_netstack_node::{BatchOutcome, BatchResult, OpResult};
 use moirai_netstack_start::dashboard::{DashboardConfig, DashboardSink, SnapshotRecord, now_ms};
-use moirai_netstack_store::{Store, UNSAVED_BYTES, UNSAVED_ROWS};
+use moirai_netstack_store::{Store, UNSAVED_BYTES, UNSAVED_ROWS, Unsaved, Watch};
 use moirai_netstack_transport::HashMap;
 use moirai_netstack_transport::any_transport::AnyTransport;
 use moirai_netstack_transport::discovery::{Discovery, DiscoveryConfig};
@@ -526,6 +527,13 @@ const COPY_STEP: Duration = Duration::from_millis(50);
 
 /// How long one pass of the event loop sends what was saved.
 const SEND_STEP: Duration = Duration::from_millis(50);
+
+/// After making a checkpoint, which reads the whole model, the event loop makes none for so many
+/// times as long.
+const CHECKPOINT_REST: u32 = 10;
+
+/// How long a node may take to end once SIGTERM came.
+const END_WITHIN: Duration = Duration::from_secs(20);
 
 /// How long a peer an ask for G could not reach waits before it is asked again.
 const GOV_RETRY: Duration = Duration::from_secs(1);
@@ -755,6 +763,53 @@ fn stop_on_sigterm() -> std::io::Result<()> {
     }
 }
 
+/// This node's name and store, for [`end_in_time`].
+static ENDING: OnceLock<(String, Watch)> = OnceLock::new();
+
+/// Once SIGTERM came, ends the node [`END_WITHIN`] later if it still runs: a peer that takes
+/// nothing, or a long save, can keep the event loop. The store's writer calls it too, so that one
+/// of them is there to see SIGTERM.
+fn end_in_time() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STOP.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some((replica_id, store)) = ENDING.get() else {
+        return;
+    };
+    thread::spawn(move || {
+        // The event loop may never ask for it.
+        store.hurry();
+        thread::sleep(END_WITHIN);
+        store.unsaved(|left| {
+            let code = exit_code(&left);
+            let (said, wait) = mpsc::channel();
+            thread::spawn(move || {
+                eprintln!("[{replica_id}] still not ended after SIGTERM, ends now");
+                say_unsaved(replica_id, &left);
+                let _ = said.send(());
+            });
+            // Nobody may read what is said.
+            let _ = wait.recv_timeout(Duration::from_secs(1));
+            std::process::exit(code)
+        })
+    });
+}
+
+/// What a node that ends with this much unsaved answers.
+fn exit_code(left: &Unsaved) -> i32 {
+    i32::from(left.rows > 0)
+}
+
+fn say_unsaved(replica_id: &str, left: &Unsaved) {
+    let Unsaved { rows, edits, lines } = left;
+    if rows + lines > 0 {
+        eprintln!(
+            "[{replica_id}] stopped with {edits} edits not saved, {lines} records missing in the history"
+        );
+    }
+}
+
 /// The routes model_node answers itself; the library answers health until a log
 /// warns, log-id, state, peers, pause and resume.
 fn claims(method: &str, path: &str) -> Option<Takeover> {
@@ -795,6 +850,8 @@ struct Plane {
     /// What the node delivered, saved in the background when MOIRAI_DATA_DIR is set, and
     /// exported when MOIRAI_HISTORY_DIR is.
     store: Option<Store>,
+    /// When the next checkpoint may be made.
+    checkpoint_after: Option<Instant>,
     /// Model events still to be sent, in row order.
     unsent: VecDeque<Unsent>,
     /// How many events will never be sent: those of logs that lost their data.
@@ -879,6 +936,7 @@ impl Plane {
             self_only_rosters: Some(0),
             awaiting_join: None,
             store: None,
+            checkpoint_after: None,
             unsent: VecDeque::new(),
             kept_back: 0,
             asked: BTreeMap::new(),
@@ -1215,16 +1273,26 @@ impl Plane {
         }
     }
 
-    /// Signs and queues the checkpoints that are due, or, at the end, all there are to make.
-    fn checkpoint(&self, node: &Node, all: bool) {
+    /// Signs and queues one checkpoint that is due, or, at the end, all there are to make.
+    fn checkpoint(&mut self, node: &Node, all: bool) {
         let Some(store) = &self.store else { return };
+        let start = Instant::now();
+        if !all && self.checkpoint_after.is_some_and(|after| start < after) {
+            return;
+        }
         for (log, last, head) in store.due(all) {
             match self.checkpoint_of(node, &log, last, &head) {
-                Ok(Some((bin, sig))) => store.checkpoint(&log, last, bin, sig),
+                Ok(Some((bin, sig))) => {
+                    store.checkpoint(&log, last, bin, sig);
+                    if !all {
+                        break;
+                    }
+                }
                 Ok(None) => {}
                 Err(why) => store.break_off(&log, &format!("no checkpoint can be made: {why}")),
             }
         }
+        self.checkpoint_after = Some(Instant::now() + start.elapsed() * CHECKPOINT_REST);
     }
 
     /// The checkpoint over the `last` records of a log, and its signature by the node's own key;
@@ -1279,14 +1347,17 @@ impl Plane {
     /// Ends the node: saves and exports what is queued, and sends what is then free to go.
     /// Answers the exit code.
     fn stop(&mut self, node: &mut Node) -> i32 {
+        end_in_time();
         self.checkpoint(node, true);
-        let (rows, edits) = self.store.as_mut().map_or((0, 0), Store::close);
-        self.send_saved(node, None);
-        if rows == 0 {
-            return 0;
+        if let Some(store) = &mut self.store {
+            store.close();
         }
-        eprintln!("[{}] stopped with {edits} edits not saved", self.replica_id);
-        1
+        self.send_saved(node, None);
+        self.store.as_mut().map_or(0, |store| {
+            let left = store.finish();
+            say_unsaved(&self.replica_id, &left);
+            exit_code(&left)
+        })
     }
 
     /// Serve one more descriptor, now: `added: false` when this key is held.
@@ -3094,8 +3165,10 @@ fn data_store(replica_id: &str, genesis: Option<&GenesisCertificate>) -> Option<
         Some(dir) => Store::open(dir, replica_id, every),
         None => Store::in_memory(replica_id, every),
     };
-    let store = opened.unwrap_or_else(|e| refuse(replica_id, format!("MOIRAI_DATA_DIR {e}")));
+    let mut store = opened.unwrap_or_else(|e| refuse(replica_id, format!("MOIRAI_DATA_DIR {e}")));
+    // A node with rows is refused below: it makes no directory.
     if let Some((history, session, key)) = history
+        && (store.last() == 0 || history.exists())
         && let Err(e) = store.export_to(&history, &key, session.as_hash().as_bytes(), history_entry)
     {
         refuse(replica_id, format!("MOIRAI_HISTORY_DIR {e}"))
@@ -3607,10 +3680,12 @@ fn main() {
     if minted {
         plane.made(&node, node.log_id());
     }
-    if plane.store.is_some()
-        && let Err(e) = stop_on_sigterm()
-    {
-        refuse(&replica_id, format!("cannot wait for SIGTERM: {e}"));
+    if let Some(store) = &plane.store {
+        if let Err(e) = stop_on_sigterm() {
+            refuse(&replica_id, format!("cannot wait for SIGTERM: {e}"));
+        }
+        let _ = ENDING.set((replica_id.clone(), store.watch()));
+        store.each_tick(end_in_time);
     }
     plane.governance = genesis
         .as_ref()
