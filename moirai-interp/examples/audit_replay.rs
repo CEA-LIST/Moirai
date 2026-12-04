@@ -184,6 +184,9 @@ fn audit(args: &Args, report: &mut Report<'_>) -> Result<()> {
 
     // 6: decode the entire file before checking range or any chain link.
     let file = args.read("--records")?;
+    if !file.is_empty() && !file.ends_with(b"\n") {
+        return Err(check(6, "record-unreadable"));
+    }
     let mut records = Vec::new();
     for (i, line) in file.split_inclusive(|b| *b == b'\n').enumerate() {
         let record = Record::parse(line).map_err(|_| at(6, "record-unreadable", i as u64 + 1))?;
@@ -204,6 +207,13 @@ fn audit(args: &Args, report: &mut Report<'_>) -> Result<()> {
     // 8: each link as the writer makes it, from the link before.
     let mut link = chain_start(&cp.log_id, &cp.recorder);
     for r in &records {
+        // Note 28 hashes the stored op_digest into R(i); line() hashes the preimage, so a
+        // stored digest that differs breaks the chain here, as it does in note 28's script.
+        // shortcut: a re-chained wrong digest (H1s) reads chain-mismatch, not step 9's
+        // digest-mismatch; exact once moirai_audit can encode R(i) from a given digest.
+        if r.op_digest != sha(&r.preimage) {
+            return Err(at(8, "chain-mismatch", r.index));
+        }
         (_, link) = line(&r.log_id, r.index, &link, &r.entry())
             .map_err(|_| at(8, "chain-mismatch", r.index))?;
         if link != r.link {
@@ -226,9 +236,6 @@ fn audit(args: &Args, report: &mut Report<'_>) -> Result<()> {
         }
         if r.log_id != cp.log_id {
             return Err(reject("log-binding"));
-        }
-        if r.op_digest != sha(&r.preimage) {
-            return Err(reject("digest-mismatch"));
         }
         let pre = Preimage::parse(&r.preimage).map_err(|_| reject("preimage-domain"))?;
         if pre.log_id != cp.log_id {

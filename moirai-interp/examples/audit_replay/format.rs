@@ -248,8 +248,8 @@ impl Preimage {
             version.insert(id, count);
         }
         let gref = r.hashes(false)?;
-        // The predecessors (a fence's ties) are signed over, and an event on the model store
-        // carries none.
+        // The predecessors (the writer's ties) are signed over, but they ride in the envelope:
+        // the store's Event has no field for them and the node applies it without them, as here.
         r.hashes(false)?;
         let out = Self {
             log_id,
