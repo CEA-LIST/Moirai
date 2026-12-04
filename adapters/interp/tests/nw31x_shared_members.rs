@@ -89,6 +89,7 @@ fn transcript(w: &mut dyn TwoLogs) -> Vec<Line> {
     deliver(w, 0, 1, &installs);
     take(w, &mut t, "installs taken", 1);
     // dee, in no table, asks ann for the default log and adopts it.
+    w.ask(2, "ann");
     w.handle(0, "dee", &state_request("dee", LOG));
     let transfer = take(w, &mut t, "state response", 0);
     deliver(w, 0, 2, &transfer);

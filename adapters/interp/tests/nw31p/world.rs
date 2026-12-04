@@ -123,6 +123,11 @@ pub trait World {
     fn out(&mut self, i: usize) -> Vec<(String, String)>;
     /// The default and the identified read of node `i`.
     fn reads(&self, i: usize) -> Value;
+    /// Node `i` asks `donor` for the log's state before the donor's answer is
+    /// handed to it: a netstack node adopts only an answer it asked for (NW.42).
+    /// The frames this sends are not compared, since the reference adopts an
+    /// answer it never asked for and so has nothing to send here.
+    fn ask(&mut self, i: usize, donor: &str);
 }
 
 pub struct Reference {
@@ -183,6 +188,7 @@ impl World for Reference {
     fn out(&mut self, i: usize) -> Vec<(String, String)> {
         std::mem::take(&mut *self.outs[i].borrow_mut())
     }
+    fn ask(&mut self, _i: usize, _donor: &str) {}
     fn reads(&self, i: usize) -> Value {
         let replica = self.nodes[i].hosted(&self.log).expect("the log is hosted");
         serde_json::json!([
@@ -252,6 +258,19 @@ impl<F: ReplicaFactory> World for Candidate<F> {
     }
     fn out(&mut self, i: usize) -> Vec<(String, String)> {
         std::mem::take(&mut *self.outs[i].borrow_mut())
+    }
+    /// The node waits to join and meets `donor`, so it sends `donor` the
+    /// StateRequest model_node's transfer step would.
+    fn ask(&mut self, i: usize, donor: &str) {
+        self.nodes[i].await_join();
+        self.handle(i, donor, &hello(donor));
+        let sent = self.out(i);
+        assert!(
+            sent.iter()
+                .any(|(to, f)| to == donor && f.contains("\"StateRequest\"")),
+            "set-up: {} did not ask {donor} for its state: {sent:?}",
+            self.ids[i]
+        );
     }
     fn reads(&self, i: usize) -> Value {
         let replica = self.replica(i);

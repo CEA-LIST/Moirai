@@ -240,16 +240,17 @@ fn a_state_request_for_a_foreign_log_is_refused_naming_both_ids() {
         .pop()
         .expect("the request was answered");
     assert_eq!(to, "b");
-    match answer {
-        TransportMessage::StateUnavailable { reason, log_id } => {
-            assert_eq!(log_id, ours, "the refusal is stamped with the donor's log");
-            assert!(
-                reason.contains(ours.as_str()) && reason.contains(theirs.as_str()),
-                "the refusal must name both logs, got: {reason}"
-            );
-        }
-        other => panic!("expected StateUnavailable, got {other:?}"),
-    }
+    // NW.48 (Cam, 2026-12-02): the answer carries the log asked for, where it
+    // carried the donor's own; the whole frame is compared.
+    assert_eq!(
+        serde_json::to_string(&answer).unwrap(),
+        format!(
+            "{{\"type\":\"StateUnavailable\",\"reason\":\"`b` asked for log {theirs}, but this \
+             replica does not host it (it hosts {ours}); a state transfer never crosses logs\",\
+             \"log_id\":\"{theirs}\"}}"
+        ),
+        "the refusal names both logs and carries the log asked for"
+    );
 }
 
 #[test]
@@ -416,10 +417,13 @@ fn mp16_a_state_request_for_an_unhosted_log_is_answered_unavailable_naming_the_i
         .expect("the request was answered");
     assert_eq!(to, "joiner");
     match answer {
-        TransportMessage::StateUnavailable { reason, .. } => assert!(
-            reason.contains(third.as_str()),
-            "the refusal must name the id asked for, got: {reason}"
-        ),
+        TransportMessage::StateUnavailable { reason, log_id } => {
+            assert_eq!(log_id, third, "the refusal carries the log asked for");
+            assert!(
+                reason.contains(third.as_str()),
+                "the refusal must name the id asked for, got: {reason}"
+            );
+        }
         other => panic!("a snapshot was served for a log the donor does not have: {other:?}"),
     }
     assert_eq!(node.frames_not_hosted(), 1);

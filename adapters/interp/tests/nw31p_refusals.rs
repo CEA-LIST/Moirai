@@ -70,6 +70,22 @@ impl<F: ReplicaFactory> Net<F> {
     fn replica(&self) -> &F::Replica {
         self.node.hosted(&log()).expect("the log is hosted")
     }
+    /// g waits to join and meets `donor`, so it sends `donor` the StateRequest
+    /// model_node's transfer step would: a node adopts only a state answer it
+    /// asked for (NW.42).
+    fn ask(&mut self, donor: &str) {
+        self.node.await_join();
+        self.handle(
+            donor,
+            &json!({ "type": "Hello", "id": donor, "metadata": null }).to_string(),
+        );
+        let sent = self.sent();
+        assert!(
+            sent.iter()
+                .any(|(to, f)| to == donor && f.contains("\"StateRequest\"")),
+            "set-up: g did not ask {donor} for its state: {sent:?}"
+        );
+    }
     fn last_refusal(&self) -> String {
         self.node.log_metrics(&log()).expect("hosted")["last_refusal"]
             .as_str()
@@ -135,6 +151,7 @@ fn refused(case: &Case) {
     assert_ne!(bad, sound, "set-up: {} changed nothing", case.name);
 
     let mut g = node("g", &["g"]);
+    g.ask("ann");
     let before = g.replica().read_state();
     catch_unwind(AssertUnwindSafe(|| g.handle("ann", &bad)))
         .unwrap_or_else(|_| panic!("{}: the node panicked on the frame", case.name));
@@ -172,6 +189,7 @@ fn refused(case: &Case) {
     }
 
     g.sent();
+    g.ask("ann");
     g.handle("ann", &sound);
     assert_eq!(
         g.replica().read_state(),
