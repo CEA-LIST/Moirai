@@ -12,13 +12,13 @@ use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use moirai_netstack::{LogId, ReplicaPort};
+use moirai_netstack_crdt::{Factory, awset};
 use moirai_netstack_node::Node;
 use moirai_netstack_testkit::contract::Inputs;
 use moirai_netstack_testkit::contract_node::{self, Transfer};
 use moirai_netstack_transport::HashMap;
 use moirai_netstack_transport::direct_transport::DirectTransport;
 use moirai_netstack_transport::transport::{CrdtTransport, PeerId};
-use moirai_netstack_crdt::{Factory, awset};
 use serde_json::{Value, json};
 
 fn add(s: &str) -> Value {
@@ -69,6 +69,14 @@ fn upstream_passes_returning_member_refused_with_transfer_offered() {
 #[test]
 fn upstream_passes_batch_stale_refusal() {
     contract_node::batch_stale_refusal(awset::factory, &inputs());
+}
+#[test]
+fn upstream_passes_one_sided_pause_then_resume() {
+    contract_node::one_sided_pause_then_resume(awset::factory, &inputs());
+}
+#[test]
+fn upstream_passes_one_sided_pause_of_every_peer_then_resume() {
+    contract_node::one_sided_pause_of_every_peer_then_resume(awset::factory, &inputs());
 }
 
 // ---- three upstream nodes, concurrent ops and a pause, add-wins by hand -----

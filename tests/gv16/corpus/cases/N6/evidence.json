@@ -1,0 +1,1 @@
+{"evidence_format": "cea-crdt/detune-evidence", "evidence_version": 1, "version_digest": "976a6a76997dbb8d63167d61935e938e710a1cc631ad8b7aaba46de0f38c1ec5", "anchored": true, "observations": [{"replica": "dt-bob", "etag": "\"forged.1\""}]}

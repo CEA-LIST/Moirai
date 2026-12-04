@@ -126,18 +126,7 @@ impl PublicKey {
     /// treats it as "not a governed principal" rather than as an error, because
     /// hearing an ungoverned name on the wire is a normal event and not a fault.
     pub fn from_display_id(id: &str) -> Option<Self> {
-        let text = id.as_bytes();
-        if text.len() != PUBLIC_KEY_LENGTH * 2 {
-            return None;
-        }
-        let mut bytes = [0u8; PUBLIC_KEY_LENGTH];
-        for (byte, pair) in bytes.iter_mut().zip(text.chunks_exact(2)) {
-            // Lowercase only, spelled out rather than left to `from_str_radix`,
-            // which also accepts uppercase. One canonical spelling is what stops
-            // two ids interning as two columns for one principal.
-            let [high, low] = pair else { return None };
-            *byte = (nibble(*high)? << 4) | nibble(*low)?;
-        }
+        let bytes = unhex(id)?;
         // Through the checked constructor: a display id is untrusted input, and
         // a string of hexadecimal that is not a point on the curve is not an
         // identity however well formed it looks.
@@ -517,6 +506,23 @@ impl Debug for ReplicaKeypair {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(f, "ReplicaKeypair({}…)", self.key().short())
     }
+}
+
+/// The bytes of lowercase hexadecimal text of exactly that length, or `None`.
+pub fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let text = text.as_bytes();
+    if text.len() != N * 2 {
+        return None;
+    }
+    let mut bytes = [0u8; N];
+    for (byte, pair) in bytes.iter_mut().zip(text.chunks_exact(2)) {
+        // Lowercase only, spelled out rather than left to `from_str_radix`,
+        // which also accepts uppercase. One canonical spelling is what stops
+        // two ids interning as two columns for one principal.
+        let [high, low] = pair else { return None };
+        *byte = (nibble(*high)? << 4) | nibble(*low)?;
+    }
+    Some(bytes)
 }
 
 /// One lowercase hexadecimal digit, or `None` for anything else.

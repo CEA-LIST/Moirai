@@ -35,7 +35,8 @@ pub enum TransportMessage {
         log: LogPayload,
         log_id: LogId,
     },
-    /// The donor declined; `log_id` is the log the donor hosts.
+    /// The donor declined; `log_id` is the log asked for (older donors that do not
+    /// host it put their own default log).
     StateUnavailable {
         reason: String,
         log_id: LogId,

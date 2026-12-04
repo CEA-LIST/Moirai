@@ -22,6 +22,7 @@ mod net;
 mod world;
 
 use common::{LOG, MEMBERS, OTHER, open_op, put};
+use serde_json::Value;
 use world::{
     Candidate, Line, Reference, Spec, World, assert_same, deliver, hello, kinds, read,
     state_request, take,
@@ -61,6 +62,7 @@ fn transcript(w: &mut dyn World) -> Vec<Line> {
     read(w, &mut t, "read", 0);
     read(w, &mut t, "read", 1);
     // cy, fresh, asks ann for a state transfer and adopts it.
+    w.ask(2, "ann");
     w.handle(0, "cy", &state_request("cy", LOG));
     let transfer = take(w, &mut t, "state response", 0);
     deliver(w, 0, 2, &transfer);
@@ -104,6 +106,7 @@ fn joiner_transcript(w: &mut dyn World) -> Vec<Line> {
     deliver(w, 1, 0, &e2);
     take(w, &mut t, "ops taken", 0);
     take(w, &mut t, "ops taken", 1);
+    w.ask(2, "ann");
     w.handle(0, "dee", &state_request("dee", LOG));
     let transfer = take(w, &mut t, "state response", 0);
     deliver(w, 0, 2, &transfer);
@@ -124,6 +127,24 @@ fn joiner_transcript(w: &mut dyn World) -> Vec<Line> {
     for i in 0..3 {
         read(w, &mut t, "read at the end", i);
     }
+    t
+}
+
+/// NW.48 (Cam, 2026-12-02): the answer that a log is not hosted carries the
+/// log asked for, where model_node's node code put the donor's own. Only that
+/// field of the reference's "foreign log" frame changes.
+fn the_asked_log(mut t: Vec<Line>) -> Vec<Line> {
+    let mut n = 0;
+    for (step, _, sent) in &mut t {
+        if step == "foreign log" {
+            for frame in sent.as_array_mut().expect("the frames sent") {
+                assert_eq!(frame[1]["type"], "StateUnavailable", "set-up: {frame}");
+                frame[1]["log_id"] = Value::from(OTHER);
+                n += 1;
+            }
+        }
+    }
+    assert_eq!(n, 1, "set-up: one answer for the foreign log");
     t
 }
 
@@ -154,7 +175,7 @@ fn nw31p_frames_and_reads_equal_model_node() {
         ],
         "set-up: the reference transcript"
     );
-    assert_same(&candidate, &reference);
+    assert_same(&candidate, &the_asked_log(reference));
 }
 
 #[test]

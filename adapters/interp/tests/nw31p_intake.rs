@@ -84,6 +84,7 @@ fn lead_in(w: &mut dyn World, kind: Kind) -> (usize, &'static str, String) {
                     w.out(j);
                 }
             }
+            w.ask(3, "ann");
             w.handle(0, "g", &state_request("g", LOG));
             (3, "ann", 0, "StateResponse")
         }
@@ -164,18 +165,6 @@ fn values(sent: &[(String, String)]) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// The frames sent, with the type tag of each.
-fn types(sent: &[(String, String)]) -> Vec<String> {
-    sent.iter()
-        .map(|(_, f)| {
-            serde_json::from_str::<Value>(f).expect("a frame")["type"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string()
-        })
-        .collect()
-}
-
 fn refused_at_intake(kind: Kind) {
     for bad in BAD {
         let mut r = Reference::with(&WORLD);
@@ -203,21 +192,20 @@ fn refused_at_intake(kind: Kind) {
         catch_unwind(AssertUnwindSafe(|| c.handle(at, from, &altered)))
             .unwrap_or_else(|_| panic!("{bad}: the node panicked on the frame"));
         let c_out = c.out(at);
-        // A refused StateResponse is followed by the library's delta request
-        // (NW.31v), which model_node does not send when its transport has
-        // dropped the frame: that request is all the candidate may add.
-        if r_out.is_empty() && matches!(kind, Kind::Snapshot) {
-            assert!(
-                types(&c_out).iter().all(|t| t == "SyncRequest"),
-                "{bad}: frames out beyond the delta request: {c_out:?}"
-            );
-        } else {
-            assert_eq!(
-                values(&c_out),
-                values(&r_out),
-                "{bad}: frames out (left) differ from model_node's (right)"
-            );
-        }
+        // NW.47 (Cam, 2026-12-02): a node whose replica refused a donor's
+        // state asks that donor for no delta of that log, where model_node's
+        // node code asks (or sends nothing, its transport having dropped the
+        // frame): the candidate sends model_node's frames without that request.
+        let refused_state = matches!(kind, Kind::Snapshot | Kind::TransferredLog);
+        let want: Vec<(String, Value)> = values(&r_out)
+            .into_iter()
+            .filter(|(to, v)| !(refused_state && to.as_str() == from && v["type"] == "SyncRequest"))
+            .collect();
+        assert_eq!(
+            values(&c_out),
+            want,
+            "{bad}: frames out (left) differ from model_node's without a delta request to the refused donor (right)"
+        );
         let after = c.replica(at).progress();
         assert_eq!(
             (after.delivered, after.pending),
@@ -240,6 +228,10 @@ fn refused_at_intake(kind: Kind) {
             "{bad}: the refusal does not carry {words:?}: {refusal:?}"
         );
 
+        if refused_state {
+            r.ask(at, from);
+            c.ask(at, from);
+        }
         r.handle(at, from, &sound);
         c.handle(at, from, &sound);
         assert_eq!(

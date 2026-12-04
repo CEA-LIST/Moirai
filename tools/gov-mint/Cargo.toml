@@ -1,0 +1,25 @@
+[package]
+name = "gov-mint"
+version = "0.1.0"
+edition = "2024"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Offline signer of governance operations: keygen, genesis, invite, approve, revoke, chain"
+
+[[bin]]
+name = "gov-mint"
+path = "src/main.rs"
+
+# Offline by construction: no networking crate may enter this package's
+# dependency closure, and `tests/gv14/gate.sh` checks it with `cargo tree`.
+# The governance crate signs; nothing here opens a socket.
+[dependencies]
+moirai-governance = { path = "../../moirai-governance" }
+serde_json = "1.0"
+# A fresh founder seed: 32 bytes from the operating system's random source,
+# the version `moirai-governance` already draws its keys with.
+getrandom = "0.3"
+# Wipes the seed from memory, as model_node does.
+zeroize = "1"

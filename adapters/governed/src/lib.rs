@@ -3,7 +3,7 @@
 //! more log and carried in ordinary frames under its own log id, and the hooks
 //! by which every model log of the node is gated by G's fold.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,6 +23,58 @@ pub fn log_id(session: &SessionId) -> LogId {
     bytes.copy_from_slice(&session.as_hash().as_bytes()[..16]);
     LogId::from_bytes_named(bytes, "governance")
 }
+
+/// One thing a node saves, in the order the node did them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Row {
+    /// A model op this node delivered.
+    Op(OpRow),
+    /// A member of the node's member table.
+    Member { id: String },
+    /// A governance op G placed, as JSON.
+    Gov { hash: String, op: Vec<u8> },
+    /// A log's saved state.
+    State { log: String, body: Vec<u8> },
+}
+
+/// A delivered model op. Governance off, `heads` is empty, `name` none, `survived` false.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpRow {
+    pub log: String,
+    pub author: String,
+    pub seq: u64,
+    /// Whether this node made it.
+    pub local: bool,
+    /// Whether a survivor's op lifted its fence.
+    pub survived: bool,
+    /// This node's governance heads when it delivered the op.
+    pub heads: Vec<String>,
+    /// The hash by which the predecessors of a later cut name it.
+    pub name: Option<String>,
+    /// The frame of this one op, as JSON.
+    pub frame: Vec<u8>,
+}
+
+/// Takes the rows of a node, in order, in the call that did what they say.
+pub trait Recorder {
+    fn record(&self, row: Row);
+    /// How far the saving is; `None` when every row is saved once it is recorded.
+    fn saving(&self) -> Option<Saving> {
+        None
+    }
+}
+
+/// How far a recorder's saving is.
+pub struct Saving {
+    /// The rows recorded, and how many of them, from the first, need no more saving.
+    pub recorded: u64,
+    pub saved: u64,
+    /// The limit that the unsaved rows have passed: ops of others are not taken meanwhile.
+    pub full: Option<String>,
+}
+
+/// One recorder, shared by a node's logs.
+pub type SharedRecorder = Rc<dyn Recorder>;
 
 /// Every G body, event, batch answer or transfer: governance ops in any order,
 /// each decoded (and, signed, verified) on its own.
@@ -45,8 +97,13 @@ const DECISIONS_KEPT: usize = 256;
 #[derive(Default)]
 pub struct Journal {
     admission: BTreeMap<String, Value>,
+    /// Per log that holds ops, how many of each author.
+    held: BTreeMap<String, Value>,
     decisions: VecDeque<Value>,
     wanted: BTreeSet<String>,
+    recorder: Option<SharedRecorder>,
+    /// The governance ops recorded.
+    recorded: BTreeSet<Hash>,
 }
 
 /// One node's journal, shared by G and its model logs.
@@ -64,12 +121,81 @@ impl Journal {
         );
     }
 
-    /// `log`'s ops held now, of those fenced, and refused since start.
-    pub fn count(&mut self, log: &str, held: usize, fenced: usize, refused: u64) {
+    /// `log`'s ops held now per author, of those fenced, refused since start, dropped
+    /// since start past the per-origin and per-log hold caps, and the latest drop.
+    pub fn count(
+        &mut self,
+        log: &str,
+        held: &BTreeMap<&str, usize>,
+        fenced: usize,
+        refused: u64,
+        [per_origin, per_log]: [u64; 2],
+        last_drop: Option<&str>,
+    ) {
+        let rows: Vec<Value> = held
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .map(|(id, count)| json!({ "id": id, "count": count }))
+            .collect();
+        if rows.is_empty() {
+            self.held.remove(log);
+        } else {
+            self.held.insert(log.to_string(), json!(rows));
+        }
         self.admission.insert(
             log.to_string(),
-            json!({ "held": held, "fenced": fenced, "refused": refused }),
+            json!({
+                "held": held.values().sum::<usize>(),
+                "fenced": fenced,
+                "refused": refused,
+                "dropped": { "per_origin": per_origin, "per_log": per_log },
+                "last_drop": last_drop,
+            }),
         );
+    }
+
+    /// `log`'s state transfers refused since start, and the latest refusal.
+    pub fn count_transfers(&mut self, log: &str, refused: u64, last: Option<&str>) {
+        if let Some(entry) = self.admission.get_mut(log) {
+            entry["transfers"] = json!({ "refused": refused, "last": last });
+        }
+    }
+
+    /// `log`'s lost ops, once there are any.
+    pub fn count_lost(&mut self, log: &str, lost: Value) {
+        if let Some(entry) = self.admission.get_mut(log)
+            && lost["total"] != 0
+        {
+            entry["lost_ops"] = lost;
+        }
+    }
+
+    /// `log`'s warning that this replica lost its data, once there is one.
+    pub fn warn_data_lost(&mut self, log: &str, warning: Value) {
+        if let Some(entry) = self.admission.get_mut(log)
+            && !warning.is_null()
+        {
+            entry["data_lost"] = warning;
+        }
+    }
+
+    /// Records the governance ops of `plane` that are not recorded yet.
+    fn record_placed(&mut self, plane: &SharedPlane) {
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        let plane = plane.read();
+        if plane.dag().operation_count() == self.recorded.len() {
+            return;
+        }
+        for op in plane.dag().ordered() {
+            if self.recorded.insert(*op.hash()) {
+                recorder.record(Row::Gov {
+                    hash: op.hash().to_string(),
+                    op: serde_json::to_vec(op).expect("a governance op serializes"),
+                });
+            }
+        }
     }
 
     /// Ask `peer` for G: it sent an op naming governance ops this node lacks.
@@ -96,6 +222,9 @@ pub trait Gated: ReplicaPort {
     /// Signs this log's writes and verifies its remote ops with `signer` (signed mode).
     /// Required, not defaulted: a model log that cannot sign must not build into a signed node.
     fn sign_as(&mut self, signer: ModelSigner);
+    /// Adopts from now on only a transferred log opened with the descriptor of
+    /// `digest`; under governance only.
+    fn expect_rules_digest(&mut self, digest: &str);
 }
 
 /// Every model log a factory opened, for G to refold.
@@ -110,7 +239,10 @@ pub struct GovLog {
     models: Models,
     holding: Holding,
     /// Governance ops refused at receive since start.
-    refused: u64,
+    refused: Cell<u64>,
+    /// Ops the door took, parked or placed, that are still to be broadcast.
+    unsent: RefCell<BTreeSet<Hash>>,
+    /// The key G's ops are signed with: the admin key when one is given, else the node's.
     /// Boxed: a signing key would make every hosted log as large as G.
     keypair: Option<Box<ReplicaKeypair>>,
 }
@@ -127,25 +259,44 @@ impl GovLog {
             .collect()
     }
 
+    /// The ops the door took that G has placed since the last call, for the caller
+    /// to broadcast: one parked here may have been released by a peer's op, which no
+    /// other node sends on.
+    pub fn take_unsent(&self) -> Vec<SignedGovOp> {
+        let mut unsent = self.unsent.borrow_mut();
+        if unsent.is_empty() {
+            return Vec::new();
+        }
+        let plane = self.plane.read();
+        let (placed, parked): (Vec<Hash>, Vec<Hash>) = std::mem::take(&mut *unsent)
+            .into_iter()
+            .partition(|hash| plane.dag().contains(hash));
+        unsent.extend(parked);
+        drop(plane);
+        self.plane.hold_of(&placed)
+    }
+
     /// Whether a model log still holds an op that is not fenced.
     pub fn awaiting(&self) -> bool {
         self.forget_dropped();
         self.journal.borrow().awaiting()
     }
 
-    /// Drops the logs no longer hosted and their admission entries, so a dropped
+    /// Drops the logs no longer hosted and their admission and held entries, so a dropped
     /// log's hold neither stays counted nor keeps G re-asked.
     fn forget_dropped(&self) {
         let mut models = self.models.borrow_mut();
         models.retain(|(_, model)| model.strong_count() > 0);
-        self.journal
-            .borrow_mut()
-            .admission
-            .retain(|log, _| models.iter().any(|(live, _)| live == log));
+        let hosted = |log: &String, _: &mut Value| models.iter().any(|(live, _)| live == log);
+        let mut journal = self.journal.borrow_mut();
+        journal.admission.retain(hosted);
+        journal.held.retain(hosted);
     }
 
-    /// After G moved: every model log rereads the fold and delivers what it admits.
+    /// After G moved: what it placed is recorded, then every model log rereads the fold and
+    /// delivers what it admits.
     fn refold_models(&self) {
+        self.journal.borrow_mut().record_placed(&self.plane);
         self.forget_dropped();
         let models: Vec<(String, Rc<RefCell<dyn Gated>>)> = self
             .models
@@ -162,8 +313,8 @@ impl GovLog {
     }
 
     /// A governance op from `from` refused at receive, counted and logged with its cause.
-    fn refuse(&mut self, from: &str, cause: &str) {
-        self.refused += 1;
+    fn refuse(&self, from: &str, cause: &str) {
+        self.refused.set(self.refused.get() + 1);
         self.journal
             .borrow_mut()
             .record(&self.me, &self.log, from, "refused", cause);
@@ -193,9 +344,79 @@ impl GovLog {
         found
     }
 
-    /// The session, the heads, the members and roles of the fold, the ops
-    /// parked for a predecessor, the governance ops refused and the fold's
-    /// equivocators, and the model logs' gate counts and decisions.
+    /// Merges an op signed elsewhere (the governance door) and answers its result;
+    /// [`GovLog::take_unsent`] has what to broadcast. Unlike an op from a peer, one
+    /// whose author could not cast it at its own predecessors is refused before G
+    /// stores it.
+    pub fn import(&self, op: SignedGovOp) -> Value {
+        let hash = *op.hash();
+        let answer = |receipt: &str| json!({ "receipt": receipt, "hash": hash.to_string() });
+        let refused = |cause: String| {
+            let mut result = answer("refused");
+            result["step"] = json!("fold");
+            result["cause"] = json!(cause);
+            result
+        };
+        let mut plane = self.plane.write();
+        if plane.dag().contains(&hash) {
+            return answer("already_present");
+        }
+        let missing: Vec<String> = op
+            .predecessors()
+            .iter()
+            .filter(|pred| !plane.dag().contains(pred))
+            .map(ToString::to_string)
+            .collect();
+        if !missing.is_empty() {
+            let why = if op.is_signed() != plane.dag().is_signed() {
+                "it is not of the session's mode"
+            } else if op.op().is_genesis() {
+                "it is a second genesis"
+            } else {
+                "too many are held already, post it again later"
+            };
+            if plane.merge([op]).refused().contains(&hash) {
+                return refused(format!(
+                    "operation {hash} is not held for its absent predecessors: {why}"
+                ));
+            }
+            self.unsent.borrow_mut().insert(hash);
+            let mut result = answer("parked");
+            result["missing"] = json!(missing);
+            return result;
+        }
+        // An op without predecessors is the apply's to refuse, by its own cause.
+        if !op.predecessors().is_empty() {
+            match plane.may_cast(&op) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return refused(format!(
+                        "operation {hash}: its author {} holds no authority for it at its own cut",
+                        op.author().display_id()
+                    ));
+                }
+                Err(e) => return refused(e.to_string()),
+            }
+        }
+        let released = match plane.apply_settling(op) {
+            Ok(released) => released,
+            Err(e) => return refused(e.to_string()),
+        };
+        drop(plane);
+        for (author, cause) in self.unauthorized(&released) {
+            self.refuse(&author, &cause);
+        }
+        self.refold_models();
+        let mut unsent = self.unsent.borrow_mut();
+        unsent.insert(hash);
+        unsent.extend(released);
+        answer("inserted")
+    }
+
+    /// The session, the heads, the members and roles of the fold, its standing
+    /// invitations, the ops parked for a predecessor, the governance ops refused
+    /// and the fold's equivocators, and the model logs' gate counts, what they
+    /// hold per author, and decisions.
     pub fn describe(&self) -> Value {
         let plane = self.plane.read();
         let heads: Vec<String> = plane
@@ -210,6 +431,12 @@ impl GovLog {
             .iter()
             .map(|(id, membership)| json!({ "id": id.display_id(), "role": membership.role() }))
             .collect();
+        let invited: Vec<Value> = plane
+            .view()
+            .invitations()
+            .iter()
+            .map(|(id, invitation)| json!({ "id": id.display_id(), "role": invitation.role() }))
+            .collect();
         let equivocators: Vec<String> = plane
             .view()
             .equivocators()
@@ -223,10 +450,12 @@ impl GovLog {
             "session": plane.session_id().to_string(),
             "heads": heads,
             "members": members,
+            "invited": invited,
             "parked": plane.pending(),
-            "gov_refused": self.refused,
+            "gov_refused": self.refused.get(),
             "equivocators": equivocators,
             "admission": journal.admission,
+            "held": journal.held,
             "decisions": journal.decisions,
         })
     }
@@ -255,7 +484,8 @@ impl ReplicaPort for GovLog {
         &self.me
     }
 
-    /// A `GovOp` in its serde form, written by this replica on its heads.
+    /// A `GovOp` in its serde form, on this replica's heads, signed with the admin
+    /// key if it has one, else its own.
     fn submit(&mut self, op: Value) -> Result<Opaque, String> {
         let op: GovOp =
             serde_json::from_value(op).map_err(|e| format!("not a governance op: {e}"))?;
@@ -426,6 +656,15 @@ impl<R> Governed<R> {
     }
 }
 
+impl<R: Gated> Governed<R> {
+    /// [`Gated::expect_rules_digest`] on a model log; nothing on G.
+    pub fn expect_rules_digest(&self, digest: &str) {
+        if let Self::Model { replica, .. } = self {
+            replica.borrow_mut().expect_rules_digest(digest);
+        }
+    }
+}
+
 /// Every call goes to the hosted replica, its own defaults included.
 macro_rules! either {
     ($self:ident, $r:ident => $call:expr) => {
@@ -585,6 +824,21 @@ impl<F> GovernedFactory<F> {
     pub fn plane(&self) -> Option<&SharedPlane> {
         self.governance.as_ref().map(|governance| &governance.plane)
     }
+
+    /// Hands every op G places to `recorder`, the genesis included; before any log is opened.
+    pub fn record_to(&mut self, recorder: SharedRecorder) {
+        if let Some(governance) = &self.governance {
+            governance.journal.borrow_mut().recorder = Some(recorder);
+        }
+    }
+
+    /// Signs the G ops written here with `admin` and no longer with the node's key,
+    /// which still signs the model ops.
+    pub fn decide_as(&mut self, admin: ReplicaKeypair) {
+        if let Some(governance) = &mut self.governance {
+            governance.keypair = Some(admin);
+        }
+    }
 }
 
 /// `inner`'s logs, and G when `genesis` is given (governance on; for a signed
@@ -630,6 +884,10 @@ where
     type Replica = Governed<F::Replica>;
 
     fn open(&mut self, log: &str, self_id: &str, members: &[String]) -> Self::Replica {
+        if let Some(governance) = &self.governance {
+            let mut journal = governance.journal.borrow_mut();
+            journal.record_placed(&governance.plane);
+        }
         match &self.governance {
             Some(governance) if governance.id.as_str() == log => Governed::Gov(GovLog {
                 me: self_id.to_string(),
@@ -638,7 +896,8 @@ where
                 journal: governance.journal.clone(),
                 models: governance.models.clone(),
                 holding: self.holding.clone(),
-                refused: 0,
+                refused: Cell::new(0),
+                unsent: RefCell::default(),
                 keypair: governance.keypair.clone().map(Box::new),
             }),
             _ => {

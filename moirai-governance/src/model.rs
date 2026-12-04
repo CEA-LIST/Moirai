@@ -107,6 +107,134 @@ impl ModelSigner {
     pub fn public(&self) -> Option<PublicKey> {
         self.keypair.as_ref().map(ReplicaKeypair::key)
     }
+
+    /// The signature over a state transfer's statement, or `None` without a
+    /// key and for a donor that is not this signer's key.
+    pub fn sign_transfer(&self, statement: &TransferStatement) -> Option<[u8; SIGNATURE_LENGTH]> {
+        let keypair = self.keypair.as_ref()?;
+        (*keypair.key().as_bytes() == statement.donor)
+            .then(|| keypair.sign(&statement.to_bytes()).to_bytes())
+    }
+}
+
+/// Domain separator and encoding byte of a state transfer's statement.
+const TRANSFER_DOMAIN: &[u8] = b"moirai/state-transfer/v1\0";
+const TRANSFER_ENCODING_VERSION: u8 = 1;
+
+/// SHA-256 and byte length: what a statement says of the snapshot and the log.
+pub fn digest_of(bytes: &[u8]) -> ([u8; 32], u64) {
+    (*digest(bytes).as_bytes(), bytes.len() as u64)
+}
+
+/// What a donor signs about one state transfer, the Detune line's fields and
+/// bytes (its note 28 section 3.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferStatement {
+    /// The joiner's key.
+    pub requester: [u8; 32],
+    /// The donor's key, which signs.
+    pub donor: [u8; 32],
+    /// The request's nonce: zeros on this line, whose requests carry none.
+    pub nonce: [u8; 32],
+    /// The transferred log's id.
+    pub log_id: String,
+    /// The digest of the descriptor the donor's log was opened with.
+    pub rules_digest: [u8; 32],
+    /// The session, which is the genesis hash.
+    pub session: [u8; 32],
+    /// The donor's governance heads.
+    pub donor_heads: Vec<[u8; 32]>,
+    /// The donor's delivered frontier, by key.
+    pub frontier: Vec<([u8; 32], u64)>,
+    /// SHA-256 of the snapshot's text.
+    pub snapshot_sha256: [u8; 32],
+    /// Its length.
+    pub snapshot_len: u64,
+    /// SHA-256 of the log's text.
+    pub log_sha256: [u8; 32],
+    /// Its length.
+    pub log_len: u64,
+}
+
+impl TransferStatement {
+    /// The frontier as it is written: ascending by key, zeros left out.
+    pub fn canonical_frontier(&self) -> Vec<([u8; 32], u64)> {
+        let mut frontier = self.frontier.clone();
+        frontier.retain(|(_, count)| *count != 0);
+        frontier.sort_unstable();
+        frontier
+    }
+
+    /// The bytes a donor signs, the same whatever order the heads and the
+    /// frontier are held in.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut heads = self.donor_heads.clone();
+        heads.sort_unstable();
+        heads.dedup();
+        let frontier = self.canonical_frontier();
+        let mut out =
+            CanonicalWriter::for_domain_version(TRANSFER_DOMAIN, TRANSFER_ENCODING_VERSION);
+        out.fixed(&self.requester);
+        out.fixed(&self.donor);
+        out.fixed(&self.nonce);
+        out.str(&self.log_id);
+        out.fixed(&self.rules_digest);
+        out.fixed(&self.session);
+        out.count(heads.len());
+        for head in &heads {
+            out.fixed(head);
+        }
+        out.count(frontier.len());
+        for (key, count) in &frontier {
+            out.fixed(key);
+            out.u64(*count);
+        }
+        out.fixed(&self.snapshot_sha256);
+        out.u64(self.snapshot_len);
+        out.fixed(&self.log_sha256);
+        out.u64(self.log_len);
+        out.finish()
+    }
+
+    /// A statement read back, or `None` for another domain or version, a field
+    /// cut short or bytes left over.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut rest = bytes
+            .strip_prefix(TRANSFER_DOMAIN)?
+            .strip_prefix(&[TRANSFER_ENCODING_VERSION])?;
+        let rest = &mut rest;
+        let statement = Self {
+            requester: take(rest)?,
+            donor: take(rest)?,
+            nonce: take(rest)?,
+            log_id: {
+                let len = u32::from_be_bytes(take(rest)?) as usize;
+                let (text, tail) = rest.split_at_checked(len)?;
+                *rest = tail;
+                String::from_utf8(text.to_vec()).ok()?
+            },
+            rules_digest: take(rest)?,
+            session: take(rest)?,
+            donor_heads: (0..u32::from_be_bytes(take(rest)?))
+                .map(|_| take(rest))
+                .collect::<Option<_>>()?,
+            frontier: (0..u32::from_be_bytes(take(rest)?))
+                .map(|_| Some((take(rest)?, u64::from_be_bytes(take(rest)?))))
+                .collect::<Option<_>>()?,
+            snapshot_sha256: take(rest)?,
+            snapshot_len: u64::from_be_bytes(take(rest)?),
+            log_sha256: take(rest)?,
+            log_len: u64::from_be_bytes(take(rest)?),
+        };
+        rest.is_empty().then_some(statement)
+    }
+}
+
+/// The next `N` bytes of a statement, taken off `rest`.
+fn take<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
+    let (head, tail) = rest.split_first_chunk()?;
+    *rest = tail;
+    Some(*head)
 }
 
 #[cfg(any(feature = "gov-crypto", all(feature = "signing", not(test))))]
@@ -491,7 +619,7 @@ where
 /// in every build, the length-prefixed text of `log_id` (the log that issues
 /// or receives the operation, never the envelope's), then [`model_preimage`]'s
 /// fields unchanged.
-fn model_preimage_for<O>(log_id: &str, event: &Envelope<O>) -> Option<Vec<u8>>
+pub fn model_preimage_for<O>(log_id: &str, event: &Envelope<O>) -> Option<Vec<u8>>
 where
     O: Serialize,
 {

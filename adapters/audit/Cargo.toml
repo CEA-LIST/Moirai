@@ -1,0 +1,19 @@
+[package]
+name = "moirai-audit"
+edition = "2024"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Signed versions of a model: the v1 payload, its attestation and the verifier of both"
+
+[dependencies]
+# A history line's preimage; the version moirai-governance has.
+base64 = "0.22"
+moirai-governance = { path = "../../moirai-governance" }
+# metamodel_digest: the rules digest a descriptor is checked against.
+moirai-semantics = { path = "../../moirai-semantics" }
+# verify_strict on an attestation; the version moirai-governance signs with.
+ed25519-dalek = "2.2"
+serde_json = "1.0"
+sha2 = "0.10"

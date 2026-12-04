@@ -155,19 +155,16 @@ pub struct GovPlane {
     /// the cut. Monotone, which is the honest shape — a principal that was
     /// revoked and later re-approved is in both sets, and the admit answer wins.
     decided: BTreeSet<String>,
-    /// The governance operation that withdrew each principal in
-    /// [`GovPlane::decided`] that was withdrawn by one.
+    /// The authorized governance operations that withdraw each principal, in the
+    /// order this replica applied them.
     ///
-    /// A strict subset of `decided`, which also holds every principal the fold
-    /// currently admits. What the fence needs from it is one hash: *which*
-    /// revocation a fenced operation raced, because that is the question a
-    /// durable fence record has to answer and because the concurrency test is
-    /// "is this operation in that revocation's causal future".
-    ///
-    /// Last writer wins on re-revocation, which is the honest reading: the
-    /// operative revocation is the most recent one this replica applied, and an
-    /// operation issued before *any* of them is concurrent with all of them.
-    revocations: BTreeMap<String, Hash>,
+    /// The concurrency test reads all of them, those from before a readmission
+    /// too: an operation is written after the withdrawal only if its cut holds
+    /// every one, so the order two votes arrive in changes nothing. One whose
+    /// author lacked the authority at its own cut is not here. That test depends
+    /// on the operation alone, so every replica agrees on it for good. The
+    /// durable fence record names the last one only.
+    revocations: BTreeMap<String, Vec<Hash>>,
     /// What this replica remembers about fences: the evidence, and the record.
     ///
     /// See [`crate::fence`]. It is here rather than beside the DAG because it is
@@ -388,7 +385,10 @@ impl GovPlane {
         self.dag.insert(op)?;
         if let Some(principal) = withdrawn {
             self.decided.insert(principal.clone());
-            self.revocations.insert(principal, hash);
+            // Counted without authority, anybody's revoke would turn a refusal into a fence.
+            if self.authorized(&hash).unwrap_or(false) {
+                self.revocations.entry(principal).or_default().push(hash);
+            }
         }
         self.applied += 1;
         self.applied_bytes += bytes;
@@ -654,8 +654,8 @@ impl GovPlane {
     /// Four answers in one function because they are one decision:
     ///
     /// - already survived, so the record answers and nothing is re-derived;
-    /// - not concurrent — the revocation is in the causal past of the cut the
-    ///   writer declared, so the writer had been told and wrote anyway;
+    /// - not concurrent — every revocation of the writer known here is in the
+    ///   causal past of the cut it declared, so it had been told and wrote anyway;
     /// - concurrent and tied by a survivor, so admitted permanently;
     /// - concurrent and untied, so held.
     ///
@@ -665,18 +665,18 @@ impl GovPlane {
     /// authenticator — cannot fence it either, and says so by refusing rather
     /// than by holding: a fence promises a repair, and a repair arrives by a
     /// survivor *naming* the operation, which is impossible for an operation
-    /// that has no name. And a revocation this plane cannot find is not a
-    /// revocation this plane applied, which cannot happen while `withdrawn` and
-    /// `revocations` are filled in the same statement, and which refuses rather
-    /// than assuming a race.
+    /// that has no name. And a writer no authorized revocation withdrew (made an
+    /// observer, or admitted by a voided grant) has none to race, so it is refused
+    /// too.
     fn fence_verdict(&self, id: &str, request: &AdmissionRequest<'_>) -> Verdict {
-        let (Some(subject), Some(revocation)) = (request.digest(), self.revocations.get(id)) else {
+        let revocations = self.revocations.get(id);
+        let (Some(subject), Some(revocations)) = (request.digest(), revocations) else {
             return Verdict::Unauthorized;
         };
         if self.fences.has_survived(&subject) {
             return Verdict::Survived;
         }
-        if self.declared_after(revocation, request.gref()) {
+        if self.declared_after(revocations, request.gref()) {
             return Verdict::Unauthorized;
         }
         let admits = |author: &str| self.writers.contains(author);
@@ -687,13 +687,13 @@ impl GovPlane {
         }
     }
 
-    /// Whether a governance operation lies in the causal past of a declared cut.
+    /// Whether all of these governance operations lie in the causal past of a
+    /// declared cut.
     ///
-    /// The concurrency test, and the only place the gref is read as more than an
-    /// existence check. A writer whose declared cut *contains* its own
-    /// revocation had applied that revocation before it wrote, so its operation
-    /// is not concurrent with anything: it is defiance, and it is refused
-    /// permanently.
+    /// The concurrency test. A writer whose declared cut *contains* every
+    /// revocation of it known here had applied them all before it wrote, so its
+    /// operation is not concurrent with anything: it is defiance, and it is
+    /// refused permanently. One that lacks any of them raced that one.
     ///
     /// An empty cut declares no governance context at all and therefore contains
     /// nothing, which reads as concurrent — the honest answer for an operation
@@ -701,7 +701,7 @@ impl GovPlane {
     ///
     /// `O(|G|)` and paid only for a revoked writer's operation, which is the one
     /// path in the system where it is not the common case.
-    fn declared_after(&self, revocation: &Hash, gref: &Gref) -> bool {
+    fn declared_after(&self, revocations: &[Hash], gref: &Gref) -> bool {
         if gref.is_empty() {
             return false;
         }
@@ -712,7 +712,22 @@ impl GovPlane {
             // "not after" errs towards the fence, which holds rather than
             // refuses, which is the direction every default at this boundary
             // takes.
-            .is_ok_and(|cut| cut.contains(revocation))
+            .is_ok_and(|cut| revocations.iter().all(|op| cut.contains(op)))
+    }
+
+    /// The authorized operations known here that withdraw this principal.
+    pub fn revokes_of(&self, id: &str) -> &[Hash] {
+        self.revocations.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a declared cut contains every authorized operation known here that
+    /// withdraws a principal no longer admitted. One that does not resolve contains none.
+    pub fn shows_revokes(&self, gref: &Gref) -> bool {
+        let cut = self.dag.cut(gref.heads()).unwrap_or_default();
+        self.revocations
+            .iter()
+            .filter(|(id, _)| !self.writers.contains(*id))
+            .all(|(_, ops)| ops.iter().all(|op| cut.contains(op)))
     }
 
     /// Record what an arriving operation says about other operations.
@@ -820,7 +835,8 @@ impl GovPlane {
         else {
             return;
         };
-        let Some(revocation) = self.revocations.get(&principal).copied() else {
+        let revocation = self.revocations.get(&principal).and_then(|ops| ops.last());
+        let Some(revocation) = revocation.copied() else {
             return;
         };
         let tag = Tag::new(request.origin().clone(), request.lamport());
@@ -942,6 +958,13 @@ impl GovPlane {
         let Some(op) = self.dag.get(hash) else {
             return Ok(false);
         };
+        let view = self.dag.fold_with(op.predecessors(), &mut self.memo)?;
+        Ok(op.op().may_be_cast_by(view.role_of(op.author())))
+    }
+
+    /// [`GovPlane::authorized`] of an operation this DAG need not hold yet; an
+    /// error when it lacks one of its predecessors.
+    pub fn may_cast(&mut self, op: &SignedGovOp) -> Result<bool, GovernanceError> {
         let view = self.dag.fold_with(op.predecessors(), &mut self.memo)?;
         Ok(op.op().may_be_cast_by(view.role_of(op.author())))
     }
