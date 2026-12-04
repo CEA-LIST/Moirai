@@ -30,6 +30,11 @@
 //! DT.170 (vault `spec/items/DT.170.md`): re-pointed to the model store's API. The governed
 //! parts (gov-mint, gov-submit, the minted fixture and the governed stranger) left with
 //! `dt14_governed_nodes_l3` and return with GV.14; what stays launches ungoverned nodes.
+//!
+//! DT.171: the governed fixture returns, on the model store's API: `gov-mint` (GV.14) signs it
+//! offline, a node takes it as `MOIRAI_GOVERNANCE=signed` with `MOIRAI_GOVERNANCE_GENESIS` (the
+//! genesis and its roster in one file) and `MOIRAI_GOV_SEED`, and an operation signed elsewhere
+//! enters a node through the door, `POST /api/governance` (GV.14), where `gov-submit` posted it.
 
 #![allow(dead_code)]
 
@@ -49,10 +54,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use moirai_governance::{ReplicaKeypair, SignedGovOp};
 use moirai_interp::leaf::{LeafOp, Scalar};
 use moirai_interp::testing::{BT_DESCRIPTOR, JSON_DESCRIPTOR};
 use moirai_interp::{InstanceOp, ModelOp};
-use moirai_network::transport::TransportMessage;
 use moirai_semantics::{MetamodelSemantics, from_descriptor, metamodel_digest};
 use serde_json::{Value, json};
 
@@ -163,6 +168,19 @@ pub const X_MARK: &str = "X-WAS-HERE";
 pub const JO_EARLY: &str = "JO-EARLY";
 pub const JO_AFTER: &str = "JO-AFTER-APPROVE";
 
+pub fn key(phrase: &str) -> ReplicaKeypair {
+    ReplicaKeypair::from_phrase(phrase)
+}
+
+/// K_x: the 64-lowercase-hex display form of a phrase's public key.
+pub fn k(phrase: &str) -> String {
+    key(phrase).public().display_id()
+}
+
+pub fn ohx(op: &SignedGovOp) -> String {
+    op.hash().to_string()
+}
+
 // -----------------------------------------------------------------------------
 // Time
 // -----------------------------------------------------------------------------
@@ -216,6 +234,10 @@ fn workspace_bin(env: &str, relative: &str) -> Result<PathBuf, String> {
 pub fn model_node() -> PathBuf {
     workspace_bin("MOIRAI_E2E_INTERP_NODE_BIN", "debug/examples/model_node")
         .unwrap_or_else(|why| harness_error("model_node", why))
+}
+
+pub fn gov_mint() -> Result<PathBuf, String> {
+    workspace_bin("DT14_GOV_MINT", "debug/gov-mint")
 }
 
 /// A fresh scratch directory for one case: `DT14_SCRATCH/<name>-<pid>`.
@@ -365,8 +387,250 @@ pub fn run_bounded(mut command: Command, limit: Duration) -> Result<Ran, String>
     })
 }
 
+/// `gov-mint <args>` inside a network namespace with no route out (as DT.21's
+/// oracle runs it), with `dir` writable, at most 20 s.
+pub fn mint(dir: &Path, args: &[&str]) -> Result<Ran, String> {
+    let binary = gov_mint()?;
+    let d = dir.to_string_lossy().to_string();
+    let mut command = Command::new("bwrap");
+    command
+        .args(["--unshare-net", "--die-with-parent", "--ro-bind", "/", "/"])
+        .args([
+            "--bind", &d, &d, "--dev", "/dev", "--proc", "/proc", "--chdir", &d,
+        ])
+        .arg(&binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    run_bounded(command, Duration::from_secs(20))
+}
+
+fn read_op(path: &Path) -> Result<SignedGovOp, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// One signing command; the operation it wrote, checked against the hash it
+/// printed.
+fn mint_op(dir: &Path, args: &[&str], out: &str) -> Result<SignedGovOp, String> {
+    let ran = mint(dir, args)?;
+    if ran.code != Some(0) {
+        return Err(format!(
+            "gov-mint {args:?} exited {:?}: {}",
+            ran.code,
+            ran.stderr.trim()
+        ));
+    }
+    let op = read_op(&dir.join(out))?;
+    if ran.last_line() != ohx(&op) {
+        return Err(format!(
+            "gov-mint printed `{}` for an operation hashing to {}",
+            ran.last_line(),
+            ohx(&op)
+        ));
+    }
+    Ok(op)
+}
+
+fn heads_file(dir: &Path, name: &str, heads: &[String]) {
+    write_json(&dir.join(name), &json!({ "heads": heads }));
+}
+
 pub fn write_json(path: &Path, value: &Value) {
     fs::write(path, value.to_string()).unwrap_or_else(|e| harness_error("write", e));
+}
+
+/// What the door answered each target for one operation (DT.171: gov-submit
+/// is retired on the model store, GV.14 decision 7). `outcomes` maps each
+/// target to the last `receipt` it answered; `code` is `Some(0)` when every
+/// target answered `inserted` or `already_present`.
+pub struct Submitted {
+    pub code: Option<i32>,
+    pub outcomes: BTreeMap<String, String>,
+    pub lines: Vec<Value>,
+}
+
+impl Submitted {
+    /// The operation is in `target`'s DAG (GV.14's receipts).
+    pub fn stored_at(&self, target: &str) -> bool {
+        matches!(
+            self.outcomes.get(target).map(String::as_str),
+            Some("inserted" | "already_present")
+        )
+    }
+}
+
+/// The operation in `op` through each target's door, `POST /api/governance`
+/// with `{"ops": [op]}` (GV.14), asked again every 200 ms while a target
+/// answers `parked` or cannot be reached, for at most `limit`.
+pub fn submit(op: &Path, targets: &[String], limit: Duration) -> Result<Submitted, String> {
+    let text = fs::read_to_string(op).map_err(|e| format!("{}: {e}", op.display()))?;
+    let op: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", op.display()))?;
+    let body = json!({ "ops": [op] }).to_string();
+    let http = Http::new();
+    let deadline = Instant::now() + limit;
+    let mut outcomes = BTreeMap::new();
+    let mut lines = Vec::new();
+    for target in targets {
+        loop {
+            let answer = http.post(target, "/api/governance", &body);
+            let receipt = match &answer {
+                Ok((200, v)) => v["results"][0]["receipt"].as_str().unwrap_or("").to_owned(),
+                Ok((status, _)) => format!("status {status}"),
+                Err(e) => format!("error {e}"),
+            };
+            lines.push(json!({ "target": target, "answer": format!("{answer:?}") }));
+            let settled = matches!(receipt.as_str(), "inserted" | "already_present" | "refused")
+                || receipt.starts_with("status 4");
+            outcomes.insert(target.clone(), receipt);
+            if settled || Instant::now() > deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let all = targets.iter().all(|t| {
+        matches!(
+            outcomes.get(t).map(String::as_str),
+            Some("inserted" | "already_present")
+        )
+    });
+    Ok(Submitted {
+        code: Some(if all { 0 } else { 1 }),
+        outcomes,
+        lines,
+    })
+}
+
+/// The fixture of note 28 section 4.1, signed by `gov-mint` with a founder
+/// seed file that stays in `dir` and is given to no node: K_admin founds the
+/// session and is its only administrator; dt-alice, dt-bob and dt-carol are
+/// approved Members; dt-jo is invited; dt-xavier appears nowhere.
+pub struct Minted {
+    pub dir: PathBuf,
+    pub founder: String,
+    pub genesis: SignedGovOp,
+    pub roster: Vec<SignedGovOp>,
+}
+
+impl Minted {
+    pub fn session(&self) -> String {
+        ohx(&self.genesis)
+    }
+
+    /// The genesis file every node of the fixture is given: the genesis and
+    /// its roster, `{"genesis", "ops"}` (model_node's `MOIRAI_GOVERNANCE_GENESIS`).
+    pub fn genesis_file(&self) -> PathBuf {
+        let path = self.dir.join("genesis-roster.json");
+        write_json(
+            &path,
+            &json!({ "genesis": self.genesis, "ops": self.roster }),
+        );
+        path
+    }
+
+    /// The governed configuration of one node signing as `phrase`.
+    pub fn env(&self, phrase: &str) -> Vec<(String, String)> {
+        vec![
+            ("MOIRAI_GOVERNANCE".into(), "signed".into()),
+            (
+                "MOIRAI_GOVERNANCE_GENESIS".into(),
+                self.genesis_file().to_string_lossy().into_owned(),
+            ),
+            ("MOIRAI_GOV_SEED".into(), phrase.into()),
+        ]
+    }
+
+    /// `gov-mint approve` of K_jo, as Member, after the heads of `view` (a
+    /// saved `GET /api/governance`).
+    pub fn approve_jo(&self, view: &Value) -> Result<SignedGovOp, String> {
+        write_json(&self.dir.join("heads-approve.json"), view);
+        let principal = k(JO);
+        mint_op(
+            &self.dir,
+            &[
+                "approve",
+                "--founder",
+                "admin.seed",
+                "--principal",
+                &principal,
+                "--role",
+                "member",
+                "--after",
+                "heads-approve.json",
+                "--out",
+                "approve-jo.json",
+            ],
+            "approve-jo.json",
+        )
+    }
+}
+
+pub fn mint_fixture(dir: &Path) -> Result<Minted, String> {
+    let kg = mint(dir, &["keygen", "--out", "admin.seed"])?;
+    if kg.code != Some(0) {
+        return Err(format!(
+            "gov-mint keygen exited {:?}: {}",
+            kg.code,
+            kg.stderr.trim()
+        ));
+    }
+    let founder = kg.last_line();
+    let genesis = mint_op(
+        dir,
+        &[
+            "genesis",
+            "--founder",
+            "admin.seed",
+            "--label",
+            LABEL,
+            "--out",
+            "genesis.json",
+        ],
+        "genesis.json",
+    )?;
+    let mut previous = ohx(&genesis);
+    let mut roster = Vec::new();
+    for (i, (verb, phrase)) in [
+        ("approve", ALICE),
+        ("approve", BOB),
+        ("approve", CAROL),
+        ("invite", JO),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let heads = format!("heads{i}.json");
+        heads_file(dir, &heads, &[previous.clone()]);
+        let out = format!("roster{i}.json");
+        let principal = k(phrase);
+        let op = mint_op(
+            dir,
+            &[
+                verb,
+                "--founder",
+                "admin.seed",
+                "--principal",
+                &principal,
+                "--role",
+                "member",
+                "--after",
+                &heads,
+                "--out",
+                &out,
+            ],
+            &out,
+        )?;
+        previous = ohx(&op);
+        roster.push(op);
+    }
+    Ok(Minted {
+        dir: dir.to_owned(),
+        founder,
+        genesis,
+        roster,
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -798,11 +1062,13 @@ pub fn await_mesh(http: &Http, want: &[(&Proc, Vec<String>)]) -> Result<(), Stri
 }
 
 /// Whether a governance view lists `principal` among its members with `role`.
+/// DT.171: the model store's GET /api/governance lists a member as
+/// `{"id", "role"}` (GV.07), where the Detune line wrote `principal`.
 pub fn has_role(view: &Value, principal: &str, role: &str) -> bool {
     view["members"].as_array().is_some_and(|members| {
         members
             .iter()
-            .any(|m| m["principal"] == json!(principal) && m["role"] == json!(role))
+            .any(|m| m["id"] == json!(principal) && m["role"] == json!(role))
     })
 }
 
@@ -1006,21 +1272,22 @@ impl Drop for Poller {
 
 /// The frame an ungoverned donor sends, with no statement and no signature,
 /// for `f1`: what a forwarder that saw the request can send in its place.
+/// DT.171: in the model store's wire (moirai-netstack's `StateResponse`:
+/// `snapshot`, `log`, `log_id`), its snapshot carrying no `transfer` (GV.11).
 pub fn unsigned_answer(f1: &str) -> String {
     let line = json!({
         "type": "StateResponse",
-        "statement": null,
-        "signature": null,
-        "snapshot_bytes": "{}",
-        "log": {"encoding": "Plain", "log": "null"},
+        "snapshot": {},
+        "log": {"encoding": "Plain", "log": null},
         "log_id": f1,
     })
     .to_string();
-    if let Err(e) = serde_json::from_str::<TransportMessage<ModelOp>>(&line) {
-        harness_error(
+    match moirai_netstack::decode_frame(line.as_bytes()) {
+        Ok(moirai_netstack::TransportMessage::StateResponse { .. }) => {}
+        other => harness_error(
             "forger",
-            format!("the unsigned answer is not a frame of this wire: {e}"),
-        );
+            format!("the unsigned answer is not a StateResponse of this wire: {other:?}"),
+        ),
     }
     line
 }
