@@ -67,6 +67,10 @@ sha2 = "0.10"
 name = "model_node"
 required-features = ["network"]
 
+[[example]]
+name = "audit_replay"
+required-features = ["network"]
+
 [[test]]
 name = "si12_fixtures"
 required-features = ["network"]

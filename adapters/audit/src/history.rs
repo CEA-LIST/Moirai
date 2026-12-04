@@ -18,7 +18,7 @@ use crate::version::hex;
 
 const RECORD: &[u8] = b"cea-crdt/detune-history-record\n";
 const CHAIN: &[u8] = b"cea-crdt/detune-history-chain\n";
-const CHECKPOINT: &[u8] = b"cea-crdt/detune-history-checkpoint\n";
+pub const CHECKPOINT: &[u8] = b"cea-crdt/detune-history-checkpoint\n";
 
 /// The file of the lines.
 pub const RECORDS: &str = "records.jsonl";
