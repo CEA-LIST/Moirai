@@ -55,6 +55,7 @@ fn nw49_a_joiner_refuses_an_unasked_state_answer_and_joins_from_its_donor() {
             return;
         }
     };
+    println!(); // the harness's "test ... " prefix ends here, so every CHECK line starts a line
     match scenario(&binary) {
         Ok(failed) if failed.is_empty() => println!("NW49 E2E OK"),
         Ok(failed) => panic!("NW49 checks failed: {}", failed.join(", ")),

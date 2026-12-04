@@ -13,7 +13,8 @@
 #    with only loopback: exit 0, the 4 checks PASS, "NW49 E2E OK", no E2E-SKIP.
 #  5 netstack: cargo test of the eight netstack packages, no FAILED name but the registered baseline
 #    failure nw32a_default_features_refuse_bootnode_url_and_dashboard_url_and_ignore_the_other_two
-#    and the quarantined z2_three_nodes_converge_partition_heal_converge (an INFO line).
+#    and the quarantined z2_three_nodes_converge_partition_heal_converge (an INFO line);
+#    NW31I_ROUTER_BIN is this HEAD's moirai-netstack-router, as G0 sets it.
 #  6 nw37: bash tests/nw37/gate.sh subset ends SUBSET PASS, or exits 1 with PASS fmt, race_first,
 #    bootnode_restart, lone_first, nw35, nw34 and no FAIL but oracle_unchanged and change_set.
 #  7 g0 (full run only): GV00_SPEC=4146aec bash tests/gv00/gate.sh read as NW.39 read it: exit 0 with
@@ -105,7 +106,7 @@ if on items; then
     summary="$summary $g $okn/$n,"
   done
   failed=$(cat "$OUT"/items-*.log | grep -E '^test .* \.\.\. FAILED$' | grep -vc " $QUARANTINE ")
-  builderr=$(grep -lE '^error(\[|:)' "$OUT"/items-*.log | sed 's#.*/items-##; s#\.log##' | tr '\n' ' ')
+  builderr=$(grep -lE '^error: could not compile' "$OUT"/items-*.log | sed 's#.*/items-##; s#\.log##' | tr '\n' ' ')
   if [ -z "$miss" ] && [ "$failed" = 0 ] && [ -z "$builderr" ]; then echo "PASS items ($summary 0 failed)"
   else bad items "$summary $failed failed; not built: ${builderr:-none}; not ok:$(echo $miss | head -c 700)"; fi
 fi
@@ -119,14 +120,17 @@ if on e2e; then
   [ -x "$bin" ] || { echo "SETUP: no nw49 test binary in $OUT/e2e-build.log"; exit 2; }
   sha256sum "$T/examples/model_node" "$bin" > "$OUT/binaries.sha256"
   ns 300 env "${UNSET[@]}" MOIRAI_E2E_INTERP_NODE_BIN="$T/examples/model_node" "$bin" --test-threads=1 --nocapture > "$OUT/e2e.log" 2>&1; code=$?
-  grep -E '^NW49 E2E CHECK ' "$OUT/e2e.log" | cut -c1-400 | sed 's/^/  /'
-  passed=$(grep -cE '^NW49 E2E CHECK (refused|not_adopted|joined|writes) PASS' "$OUT/e2e.log")
+  grep -oE 'NW49 E2E CHECK .*' "$OUT/e2e.log" | cut -c1-400 | sed 's/^/  /'
+  passed=$(grep -oE 'NW49 E2E CHECK (refused|not_adopted|joined|writes) PASS' "$OUT/e2e.log" | sort -u | grep -c .)
   if [ $code = 0 ] && [ "$passed" = 4 ] && grep -qx 'NW49 E2E OK' "$OUT/e2e.log" && ! grep -q 'E2E-SKIP' "$OUT/e2e.log"; then echo "PASS e2e (4 of 4 checks; model_node $(cut -c1-12 < "$OUT/binaries.sha256" | head -n 1))"
-  else bad e2e "exit $code, $passed of 4 checks PASS: $(grep -E '^NW49 E2E CHECK .* FAIL|HARNESS ERROR|E2E-SKIP' "$OUT/e2e.log" | cut -d: -f1 | tr '\n' ' ' | head -c 400)"; fi
+  else bad e2e "exit $code, $passed of 4 checks PASS: $(grep -oE 'NW49 E2E CHECK [a-z_]+ FAIL|HARNESS ERROR.*|E2E-SKIP.*' "$OUT/e2e.log" | tr '\n' ' ' | head -c 400)"; fi
 fi
 
 # 5
 if on netstack; then
+  cargo_ build -j 2 --locked -p moirai-netstack-router > "$OUT/router-build.log" 2>&1 && [ -x "$T/moirai-netstack-router" ] \
+    || { echo "SETUP: moirai-netstack-router does not build: $(grep -E '^error' -A3 "$OUT/router-build.log" | head -n 6)"; exit 2; }
+  export NW31I_ROUTER_BIN=$T/moirai-netstack-router
   : > "$OUT/netstack.log"; unbuilt=""
   for p in moirai-netstack moirai-netstack-node moirai-netstack-testkit moirai-netstack-crdt moirai-netstack-interp moirai-netstack-transport moirai-netstack-http moirai-netstack-start; do
     cargo_nodes test -j 2 --locked --no-fail-fast -p "$p" -- --test-threads=1 > "$OUT/netstack-$p.log" 2>&1
