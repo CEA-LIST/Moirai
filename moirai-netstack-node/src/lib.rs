@@ -89,6 +89,8 @@ struct Hosted<R> {
     /// Per peer and replica id: the highest sequence already asked back for, so
     /// a lead that never arrives is not asked again.
     asked_back: BTreeMap<PeerId, BTreeMap<String, u64>>,
+    /// Whether the replica's refusal to compare a frontier has been logged.
+    ask_back_unavailable_logged: bool,
 }
 
 impl<R: ReplicaPort> Hosted<R> {
@@ -99,6 +101,7 @@ impl<R: ReplicaPort> Hosted<R> {
             last_refusal: None,
             transfer: TransferState::default(),
             asked_back: BTreeMap::new(),
+            ask_back_unavailable_logged: false,
         }
     }
 
@@ -118,6 +121,17 @@ struct TransferState {
     donors_tried: Vec<PeerId>,
 }
 
+/// A node's wait to join its session, on the default log.
+#[derive(Default)]
+struct JoinWait {
+    /// The peers asked for a delta.
+    asked: BTreeSet<PeerId>,
+    /// The peers that sent a state the replica refused.
+    refused: BTreeSet<PeerId>,
+    /// When the other peers were last asked for a delta after a refusal.
+    last_delta: Option<Instant>,
+}
+
 /// A node hosting logs by id over one transport.
 pub struct Node<F: ReplicaFactory, T: CrdtTransport> {
     factory: F,
@@ -130,9 +144,13 @@ pub struct Node<F: ReplicaFactory, T: CrdtTransport> {
     /// Event, Batch and SyncRequest frames with no usable log id.
     frames_malformed: u64,
     seen_not_hosted: BTreeSet<LogId>,
-    /// `Some` until the node has joined (see [`Self::await_join`]): the peers
-    /// asked for a delta of the default log meanwhile.
-    awaiting_join: Option<BTreeSet<PeerId>>,
+    /// State answers dropped because they answered no outstanding request.
+    state_answers_refused: u64,
+    /// Delta requests on a log with history whose sender could not be asked
+    /// back, because the replica does not compare a frontier.
+    ask_back_unavailable: u64,
+    /// `Some` until the node has joined (see [`Self::await_join`]).
+    awaiting_join: Option<JoinWait>,
 }
 
 impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
@@ -157,14 +175,17 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             frames_not_hosted: 0,
             frames_malformed: 0,
             seen_not_hosted: BTreeSet::new(),
+            state_answers_refused: 0,
+            ask_back_unavailable: 0,
             awaiting_join: None,
         }
     }
 
     /// Refuse local writes on the default log until [`Self::join`], or until
-    /// this node adopts a peer's state or has a delta request answered.
+    /// this node adopts a peer's state or has a delta request answered by a peer
+    /// whose state it has not refused.
     pub fn await_join(&mut self) {
-        self.awaiting_join = Some(BTreeSet::new());
+        self.awaiting_join = Some(JoinWait::default());
     }
 
     /// End the wait [`Self::await_join`] started; `how` goes to the log.
@@ -248,6 +269,8 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         json!({
             "frames_not_hosted": self.frames_not_hosted,
             "frames_malformed": self.frames_malformed,
+            "state_answers_refused": self.state_answers_refused,
+            "ask_back_unavailable": self.ask_back_unavailable,
             "hosted_logs": self.logs.len(),
             "foreign_log_refusals": self
                 .logs
@@ -437,7 +460,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                         && self
                             .awaiting_join
                             .as_ref()
-                            .is_some_and(|asked| asked.contains(&from))
+                            .is_some_and(|w| w.asked.contains(&from) && !w.refused.contains(&from))
                     {
                         self.join(&format!("{from} answered a delta request"));
                     }
@@ -462,19 +485,36 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                 log,
                 log_id,
             } => {
-                if self.hosts(&log_id) {
+                let Some(hosted) = self.logs.get_mut(&log_id) else {
+                    self.note_filtered(&log_id);
+                    return;
+                };
+                // Only the answer to the outstanding request, from the donor asked.
+                if hosted.transfer.donor.as_ref() == Some(&from) {
+                    hosted.transfer.donor = None;
                     self.adopt(&from, &log_id, snapshot, log);
                 } else {
-                    self.note_filtered(&log_id);
+                    self.state_answers_refused += 1;
+                    let asked = hosted
+                        .transfer
+                        .donor
+                        .as_ref()
+                        .map_or_else(|| "no peer".to_string(), |d| format!("donor {d}"));
+                    eprintln!(
+                        "[{}] refused a state answer from {from} for log {log_id}: this node \
+                         has asked {asked} for that log's state; dropped",
+                        self.replica_id
+                    );
                 }
             }
             TransportMessage::StateUnavailable { reason, log_id } => {
                 eprintln!(
-                    "[{}] {from} will not serve a state transfer ({reason}); asking for a delta",
+                    "[{}] {from} will not serve a state transfer ({reason})",
                     self.replica_id
                 );
-                // Stamped with the log the donor answered for; when this node
-                // does not host it, every log waiting on `from` is freed.
+                // Concerns the log it names alone. An older donor names its own
+                // default log; when this node does not host that one, every log
+                // waiting on `from` is freed.
                 let waiting: Vec<LogId> = if self.hosts(&log_id) {
                     vec![log_id]
                 } else {
@@ -490,7 +530,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                     {
                         log.transfer.donor = None;
                     }
-                    self.request_delta(log_id, &from);
+                    self.fall_back_to_delta(log_id, &from);
                 }
             }
             TransportMessage::Hello { id, .. } => {
@@ -523,7 +563,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
     /// then ask the sender back for a lead its frontier shows and this replica
     /// lacks (388715b): the batch first so it catches up before the ask, once
     /// per lead, and never for a log with no history. A replica that does not
-    /// compare a frontier has nothing to ask back for (NW.31x D2).
+    /// compare a frontier cannot ask back: counted, and logged once per log.
     fn answer_sync(&mut self, from: &PeerId, log_id: &LogId, since: &Value) {
         let Some(log) = self.logs.get_mut(log_id) else {
             self.note_filtered(log_id);
@@ -546,7 +586,17 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                         }
                     })
                 }
-                Err(_) => false,
+                Err(reason) => {
+                    self.ask_back_unavailable += 1;
+                    if !log.ask_back_unavailable_logged {
+                        log.ask_back_unavailable_logged = true;
+                        eprintln!(
+                            "[{}] log {log_id} cannot ask a peer back for what it lacks: {reason}",
+                            self.replica_id
+                        );
+                    }
+                    false
+                }
             }
         };
         match log.replica.ops_since(frontier) {
@@ -595,7 +645,9 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
     }
 
     /// Take a donor's snapshot while the log has no history, then ask the donor
-    /// for a delta either way: a second donor's answer must not undo the first.
+    /// for a delta: a second donor's answer must not undo the first. A donor
+    /// whose snapshot the replica refuses is asked for none and cannot join this
+    /// node unless a later state of its own is adopted.
     /// A snapshot that orders the members differently is turned away while a
     /// sibling log holds anything, since the logs may share one member table.
     fn adopt(&mut self, from: &PeerId, log_id: &LogId, snapshot: Value, payload: LogPayload) {
@@ -603,18 +655,16 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             .logs
             .iter()
             .any(|(id, log)| id != log_id && log.replica.progress() != Progress::default());
-        let mut adopted = false;
         if let Some(log) = self.logs.get_mut(log_id)
             && log.has_no_history()
         {
             if siblings_hold && log.replica.reorders_members(&snapshot) {
                 eprintln!(
                     "[{}] cannot adopt {from}'s state for log {log_id}: it orders the members \
-                     differently from this node, which already holds history in another log; \
-                     falling back to a delta sync",
+                     differently from this node, which already holds history in another log",
                     self.replica_id
                 );
-                self.request_delta(log_id, from);
+                self.fall_back_to_delta(log_id, from);
                 return;
             }
             match log.replica.adopt_transfer(from, snapshot, payload) {
@@ -623,15 +673,38 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                         "[{}] adopted state from {from} for log {log_id}",
                         self.replica_id
                     );
-                    adopted = true;
+                    if *log_id == self.default_log {
+                        self.join(&format!("adopted {from}'s state"));
+                    }
                 }
-                Err(reason) => refused(&self.replica_id, log_id, log, reason),
+                Err(reason) => {
+                    refused(&self.replica_id, log_id, log, reason);
+                    if *log_id == self.default_log
+                        && let Some(wait) = &mut self.awaiting_join
+                    {
+                        wait.refused.insert(from.clone());
+                    }
+                    return;
+                }
             }
         }
-        if adopted && *log_id == self.default_log {
-            self.join(&format!("adopted {from}'s state"));
-        }
         self.request_delta(log_id, from);
+    }
+
+    /// Ask `peer`, whose state cannot be had, for a delta instead; not for the
+    /// default log of a node awaiting its join that has refused a state of `peer`.
+    fn fall_back_to_delta(&mut self, log_id: &LogId, peer: &PeerId) {
+        if *log_id == self.default_log
+            && let Some(wait) = &self.awaiting_join
+            && wait.refused.contains(peer)
+        {
+            return;
+        }
+        eprintln!(
+            "[{}] falling back to a delta from {peer} for log {log_id}",
+            self.replica_id
+        );
+        self.request_delta(log_id, peer);
     }
 
     /// Ask `peer` for a delta of every log that has history; a log with none
@@ -667,9 +740,9 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         };
         let since = log.replica.sync_body(log_id);
         if *log_id == self.default_log
-            && let Some(asked) = &mut self.awaiting_join
+            && let Some(wait) = &mut self.awaiting_join
         {
-            asked.insert(peer.clone());
+            wait.asked.insert(peer.clone());
         }
         self.send(peer, TransportMessage::SyncRequest { since });
     }
@@ -728,6 +801,38 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         }
     }
 
+    /// After a refusal, a default log that has gained history asks nobody for a
+    /// state any more: ask every connected peer not refused for a delta, again
+    /// after each [`STATE_TRANSFER_RETRY`], until one answers and joins this node.
+    fn retry_join_by_delta(&mut self) {
+        let Some(wait) = &mut self.awaiting_join else {
+            return;
+        };
+        if wait.refused.is_empty()
+            || self.logs[&self.default_log].has_no_history()
+            || wait
+                .last_delta
+                .is_some_and(|last| last.elapsed() < STATE_TRANSFER_RETRY)
+        {
+            return;
+        }
+        let peers: Vec<PeerId> = self
+            .transport
+            .peers()
+            .into_iter()
+            .filter(|p| p.status == PeerStatus::Connected && !wait.refused.contains(&p.id))
+            .map(|p| p.id)
+            .collect();
+        if peers.is_empty() {
+            return;
+        }
+        wait.last_delta = Some(Instant::now());
+        let log_id = self.default_log.clone();
+        for peer in &peers {
+            self.request_delta(&log_id, peer);
+        }
+    }
+
     /// Count a frame for a log this node does not host, and remember its id.
     fn note_filtered(&mut self, log_id: &LogId) {
         self.frames_not_hosted += 1;
@@ -749,8 +854,8 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
         }
     }
 
-    /// The refusal a state request for a log this node does not host gets: the
-    /// default log is the one a donor stamps, and the reason names both ids.
+    /// The refusal a state request for a log this node does not host gets: it
+    /// carries the log asked for, and the reason also names the logs hosted here.
     fn state_unavailable(&self, requester: &str, log_id: &LogId) -> TransportMessage {
         let hosted: Vec<&str> = self.logs.keys().map(LogId::as_str).collect();
         TransportMessage::StateUnavailable {
@@ -759,7 +864,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
                  (it hosts {}); a state transfer never crosses logs",
                 hosted.join(", ")
             ),
-            log_id: self.default_log.clone(),
+            log_id: log_id.clone(),
         }
     }
 
@@ -822,6 +927,7 @@ impl<F: ReplicaFactory, T: CrdtTransport> Node<F, T> {
             handled += 1;
         }
         self.retry_state_transfer();
+        self.retry_join_by_delta();
         handled
     }
 
