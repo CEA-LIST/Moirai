@@ -334,7 +334,8 @@ impl HistoryWriter {
 }
 
 /// Completes the history that `key` wrote in `dir` from the `entries` of its log, all of them in
-/// order: the missing lines, a torn last one, and the signature of a checkpoint that fits them.
+/// order: the missing lines, a torn last one, and the signature of a checkpoint
+/// that fits them as far as [`sign`] can tell.
 /// A line that is not its entry's is refused, and nothing is written from there on.
 pub fn complete(
     dir: &Path,
@@ -415,7 +416,9 @@ fn unsigned(dir: &Path) -> io::Result<BTreeSet<u64>> {
     Ok(found)
 }
 
-/// Signs the checkpoint over the first `last` records when it fits them, with this `frontier`.
+/// Signs the checkpoint over the first `last` records when its log, recorder, number, link,
+/// `frontier` and session are theirs. Its version, rules and heads are signed as they are found:
+/// making them again needs a replay. Only who can read the node's key can write in its directory.
 fn sign(
     dir: &Path,
     log_id: &str,
