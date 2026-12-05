@@ -574,6 +574,19 @@ impl ReplicaPort for GovLog {
         Ok(json!({ "ops": self.beyond(&heads) }))
     }
 
+    /// Each of the asker's heads this G has not placed, as a lead of its own, so the
+    /// node asks the asker back once per head it lacks.
+    fn undelivered(&self, frontier: &Opaque) -> Result<Vec<(String, u64)>, String> {
+        let Heads { heads } = serde_json::from_value(frontier.clone())
+            .map_err(|e| format!("a malformed governance frontier: {e}"))?;
+        let plane = self.plane.read();
+        Ok(heads
+            .iter()
+            .filter(|hash| !plane.dag().contains(hash))
+            .map(|hash| (hash.to_string(), 1))
+            .collect())
+    }
+
     /// Delivered counts the genesis, so G always holds something; the model
     /// logs' [`Governed::reorders_members`] leaves G out, as it shares no
     /// member table with them.

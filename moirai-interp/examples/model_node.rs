@@ -839,8 +839,8 @@ struct Plane {
     started_at: Instant,
     /// G's log id when governance is on.
     governance: Option<LogId>,
-    /// Peers an ask for G could not reach, with when to ask them again.
-    gov_retry: BTreeMap<String, Instant>,
+    /// When to ask every peer for G again while an op here is held unfenced.
+    gov_retry: Option<Instant>,
     /// J1 counts this node's first rosters while they name no other peer; None once one
     /// does (NW.37's rule, as moirai_netstack_start::run).
     self_only_rosters: Option<u32>,
@@ -932,7 +932,7 @@ impl Plane {
             dashboard: None,
             started_at: Instant::now(),
             governance: None,
-            gov_retry: BTreeMap::new(),
+            gov_retry: None,
             self_only_rosters: Some(0),
             awaiting_join: None,
             store: None,
@@ -983,10 +983,10 @@ impl Plane {
         (probe.outcome == BatchOutcome::Refused).then_some(probe.message)
     }
 
-    /// Asks the sender of an op held for governance ops this node lacks for G,
-    /// so the hold lifts without more model traffic.
-    /// A peer the ask could not reach is asked again after GOV_RETRY, while an
-    /// op here is still held unfenced.
+    /// Asks every connected peer for G once an op is held for governance ops this
+    /// node lacks, so the hold lifts without more model traffic even when the relaying
+    /// peer is gone. A send to an absent peer can succeed (Zenoh client mode), so the
+    /// ask is repeated every GOV_RETRY while an op here is still held unfenced.
     fn sync_governance(&mut self, node: &mut Node) {
         let Some(gov) = &self.governance else {
             return;
@@ -997,30 +997,24 @@ impl Plane {
         let Some(g) = log.gov() else {
             return;
         };
-        let mut wanted = g.take_wanted();
+        let wanted = !g.take_wanted().is_empty();
         let now = Instant::now();
-        if g.awaiting() {
-            self.gov_retry.retain(|peer, at| {
-                let due = *at <= now;
-                if due {
-                    wanted.push(peer.clone());
-                }
-                !due
-            });
-        } else {
-            self.gov_retry.clear();
-        }
-        if wanted.is_empty() {
+        let due = g.awaiting() && self.gov_retry.is_none_or(|at| at <= now);
+        if !wanted && !due {
             return;
         }
+        self.gov_retry = Some(now + GOV_RETRY);
         let since = log.sync_body(gov);
-        for peer in wanted {
+        let peers = node.transport().peers();
+        let connected = peers
+            .into_iter()
+            .filter(|p| p.status == PeerStatus::Connected);
+        for peer in connected.map(|p| p.id) {
             let ask = moirai_netstack::TransportMessage::SyncRequest {
                 since: since.clone(),
             };
             if let Err(e) = node.transport_mut().send(&peer, ask) {
                 eprintln!("[{}] could not ask {peer} for G: {e}", self.replica_id);
-                self.gov_retry.insert(peer, now + GOV_RETRY);
             }
         }
     }
