@@ -43,6 +43,18 @@ where
         }
         state
     }
+
+    pub fn fold_with<U>(stable: &S, unstable: &U, f: impl Fn(&mut S, &TaggedOp<S::Update>)) -> S
+    where
+        S: Clone,
+        R: Reconciliation<S::Update, U>,
+    {
+        let mut state = stable.clone();
+        for event in R::linearize(unstable) {
+            f(&mut state, event);
+        }
+        state
+    }
 }
 
 impl<S, R> ReplicatedDataType for Reconciled<S, R>

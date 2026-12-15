@@ -24,3 +24,6 @@ fuzz = ["moirai-fuzz"]
 sink = ["moirai-protocol/sink"]
 test_utils = ["moirai-protocol/test_utils", "dep:deepsize"]
 serde = ["dep:serde", "moirai-protocol/serde"]
+
+[lints]
+workspace = true

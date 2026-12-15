@@ -49,7 +49,10 @@ enum Direction {
 
 impl AppliedEffect {
     /// Apply to both views after preparing the operation's parent version.
-    fn apply<V: Clone>(doc: &mut Document<V>, event: &TaggedOp<ListUpdate<V>>) -> Self {
+    fn apply<V>(doc: &mut Document<V>, event: &TaggedOp<ListUpdate<V>>) -> Self
+    where
+        V: Clone,
+    {
         match event.op() {
             ListUpdate::Insert { content, pos } => {
                 doc.insert_event(event.id().clone(), content.clone(), *pos);
@@ -67,7 +70,10 @@ impl AppliedEffect {
         }
     }
 
-    fn delete<V: Clone>(doc: &mut Document<V>, start: usize, len: usize) -> Self {
+    fn delete<V>(doc: &mut Document<V>, start: usize, len: usize) -> Self
+    where
+        V: Clone,
+    {
         let end = start
             .checked_add(len)
             .expect("Eg-Walker invariant: delete range overflow");

@@ -27,7 +27,7 @@ use rand::{RngExt, SeedableRng, seq::IteratorRandom};
 use rand_chacha::ChaCha8Rng;
 
 use crate::{
-    config::{OracleDriver, Predicate, RunConfig},
+    config::{LogInitializer, OracleDriver, Predicate, RunConfig},
     execution_graph::ExecutionGraph,
     generator::command_generator::CommandGenerator,
     metrics::Phase,
@@ -59,6 +59,7 @@ pub fn runner<L, Q>(
     final_merge: bool,
     predicate: &Predicate<Q>,
     oracle_driver: Option<&OracleDriver<L>>,
+    log_initializer: Option<LogInitializer<L>>,
     display: bool,
     commitment_accessor: Option<CommitmentAccessor<L>>,
 ) -> RunCapture<L::Update>
@@ -86,6 +87,15 @@ where
         used_seed,
         commitment_accessor,
     );
+    if let Some(initialize) = log_initializer {
+        let members: Vec<_> = replicas
+            .iter()
+            .map(|replica| replica.id().clone())
+            .collect();
+        for (replica, id) in replicas.iter_mut().zip(&members) {
+            initialize(replica.state_mut(), id, &members);
+        }
+    }
 
     let reachability = config.reachability.clone().unwrap_or_else(|| {
         vec![vec![true; config.num_replicas.into()]; config.num_replicas.into()]

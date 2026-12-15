@@ -18,6 +18,9 @@ keywords = [
 ]
 categories = []
 
+[workspace.lints.clippy]
+inline_trait_bounds = "deny"
+
 [profile.release]
 debug = true
 

@@ -26,6 +26,8 @@ pub trait Policy: Ord + Clone + Debug {
 
 /// # Last-Writer-Wins (LWW)
 ///
+/// Orders by Lamport timestamp, then by resolved event identity.
+///
 /// a -> b => Lamport(a) < Lamport(b)
 /// Lamport(a) < Lamport(b) => a -> b || a conc b
 /// Because of the causal broadcast, new_op can only be concurrent or causally after old_op.
@@ -36,14 +38,9 @@ pub struct LwwPolicy;
 
 impl Policy for LwwPolicy {
     fn compare(a: &Tag, b: &Tag) -> Ordering {
-        // First, compare Lamport timestamps
-        match a.lamport().cmp(b.lamport()) {
-            Ordering::Equal => {
-                // Tie-break using origin id
-                a.id().origin_id().cmp(b.id().origin_id())
-            }
-            other_order => other_order,
-        }
+        a.lamport()
+            .cmp(b.lamport())
+            .then_with(|| a.id().cmp_identity(b.id()))
     }
 }
 
@@ -154,10 +151,26 @@ mod tests {
 
     use crate::{
         broadcast::internalizer::Interner,
-        data_type::policy::FairTag,
+        data_type::policy::{FairTag, LwwPolicy, Policy},
         event::{id::EventId, lamport::Lamport, tag::Tag},
         replica::{ReplicaId, ReplicaIdx},
     };
+
+    #[test]
+    fn lww_breaks_timestamp_ties_by_sequence_then_disambiguator() {
+        let mut interner = Interner::new();
+        let (idx, _) = interner.intern(&"replica".into());
+        let resolver = interner.resolver();
+        let first = EventId::new_with_disambiguator(idx, 1, resolver.clone(), Some(2));
+        let second = EventId::new(idx, 2, resolver.clone());
+        let lamport = Lamport::new(2);
+        let first = Tag::new(first, lamport);
+        let derived = Tag::new(second.clone().with_disambiguator(1), lamport);
+        let second = Tag::new(second, lamport);
+
+        assert_eq!(LwwPolicy::compare(&first, &second), Ordering::Less);
+        assert_eq!(LwwPolicy::compare(&second, &derived), Ordering::Less);
+    }
 
     fn fair_cmp(num_members: usize, lamport: usize, left: usize, right: usize) -> Ordering {
         let mut interner = Interner::new();

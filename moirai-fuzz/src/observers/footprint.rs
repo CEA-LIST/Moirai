@@ -17,7 +17,7 @@ use std::{any::type_name, fmt::Display};
 
 use deepsize::DeepSizeOf;
 use moirai_protocol::{
-    commitment::commit_log::CommitmentLog,
+    commitment::{commit_log::CommitmentLog, protocol::AtomicBroadcastProtocol},
     data_type::replicated::ReplicatedDataType,
     state::{cache::CachedLog, log::IsLog, po_log::POLog},
 };
@@ -104,20 +104,23 @@ where
     }
 }
 
-impl<L> LogFootprint for CommitmentLog<L>
+impl<L, A> LogFootprint for CommitmentLog<L, A>
 where
     L: IsLog + LogFootprint,
+    A: AtomicBroadcastProtocol<L>,
     Self: DeepSizeOf,
 {
     fn footprint(&self) -> FootprintNode {
-        FootprintNode::parent(
-            self,
-            vec![
-                self.child().footprint(),
-                self.leader_log().footprint(),
-                FootprintNode::leaf(self.protocol()),
-            ],
-        )
+        let child = self.child().footprint();
+        let child_bytes = child.inclusive_bytes;
+        let mut root = FootprintNode::parent(self, vec![child]);
+        // The inclusive total already counts allocations shared with the child once.
+        root.children.push(FootprintNode {
+            name: "Commitment overhead".to_owned(),
+            inclusive_bytes: root.inclusive_bytes.saturating_sub(child_bytes),
+            children: Vec::new(),
+        });
+        root
     }
 }
 

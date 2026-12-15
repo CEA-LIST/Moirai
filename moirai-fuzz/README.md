@@ -39,7 +39,7 @@ Times use `Duration` internally and integer nanoseconds in JSON (`*_ns`). The te
 
 ### Space
 
-- **Log Size (LS):** Inclusive allocation footprint in bytes of the root log and each observed nested log. It is recorded after each `effect()` and `stabilize()` call.
+- **Log Size (LS):** Inclusive allocation footprint in bytes of the root log and each observed nested log. Samples are taken after selected `effect()` calls and their following `stabilize()` calls. Commitment logs show the child log and the bytes the commitment wrapper adds beyond it.
 - **Replica Size (RS):** Size in bytes of the replica ID, log, and TCSB. The observation variables are excluded.
 
 ### Other
@@ -56,14 +56,15 @@ Times use `Duration` internally and integer nanoseconds in JSON (`*_ns`). The te
 - Average effect time (per replica and across all replicas)
 - P99 effect time (per replica)
 - Total time spent in effect() (per replica, with exhaustive sampling)
+- Effect time throughput is the number of delivered events divided by their total `effect()` time in seconds. It is reported per replica with exhaustive effect sampling and a positive total duration.
 - Average response time (per replica and across all replicas)
 - P99 response time (per replica)
 - Total time spent in send(), receive(), and receive_batch() (per replica, with exhaustive sampling)
-- Client-call (interaction) throughput: the number of `send`, `receive`, and `receive_batch` calls divided by their total response time (per replica, with exhaustive sampling). An empty batch is still one call. This is not wall-clock run throughput or delivered-event throughput.
+- Average response time per delivered event is the total duration of `send`, `receive`, and `receive_batch` divided by the number of events actually delivered by the replica. Response throughput is the reciprocal in delivered events per second of measured response time. Every timed call contributes its full duration, including empty batches. A call that delivers several events contributes one duration and all of its deliveries. Both metrics use exhaustive response sampling.
 - Average query time (per replica)
 - P99 query time (per replica)
 - Replica-size snapshot timeline per communication call
 - Inclusive log-size snapshot timelines per effect counter, with stability progress marked
 - Final log size (per replica), with tree structure of the nested logs.
-- Sampled peak replica size
-- Sampled peak root-log size, retaining the nested footprint tree
+- Sampled peak replica size, including the final snapshot
+- Sampled peak root-log size, including the final snapshot and retaining the corresponding nested footprint tree

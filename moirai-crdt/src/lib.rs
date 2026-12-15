@@ -23,6 +23,7 @@ pub mod map;
 pub mod model;
 pub mod option;
 pub mod query;
+pub mod reconciled;
 pub mod register;
 pub mod set;
 pub mod utils;

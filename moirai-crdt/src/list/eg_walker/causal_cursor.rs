@@ -43,13 +43,7 @@ impl Ord for QueueEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         self.delivery_order
             .cmp(&other.delivery_order)
-            .then_with(|| self.event_id.origin_id().cmp(other.event_id.origin_id()))
-            .then_with(|| self.event_id.seq().cmp(&other.event_id.seq()))
-            .then_with(|| {
-                self.event_id
-                    .disambiguator()
-                    .cmp(&other.event_id.disambiguator())
-            })
+            .then_with(|| self.event_id.cmp_identity(&other.event_id))
     }
 }
 
