@@ -146,10 +146,10 @@ where
         frontier: &CausalFrontier,
         unstable: &U,
     ) -> Vec<TaggedOp<Self::Update>> {
-        let cutoff = frontier.sum();
+        // Concurrent events may have lower timestamps than the checkpoint.
         let mut candidates: Vec<_> = unstable
             .iter()
-            .filter(|event| event.lamport().val() <= cutoff)
+            .filter(|event| frontier.contains(event.id()))
             .collect();
         candidates.sort_unstable_by(|a, b| Sorted::<LwwPolicy>::compare(a, b));
         candidates.into_iter().cloned().collect()
@@ -231,6 +231,33 @@ mod tests {
         assert!(state.is_default());
     }
 
+    #[cfg(feature = "test_utils")]
+    #[test]
+    fn stabilization_keeps_events_outside_the_frontier() {
+        use moirai_protocol::{
+            clock::causal_frontier::CausalFrontier,
+            replica::IsReplica,
+            state::{log::IsLog, po_log::MapLog},
+        };
+
+        use super::{ReconciledOrderedMap, position::Position};
+        use crate::utils::bootstrap::triplet_log;
+
+        let (mut a, mut b, _) = triplet_log::<MapLog<ReconciledOrderedMap<Position, char>>>();
+        let insert = |value| OrderedMapUpdate::InsertAfter { after: None, value };
+        let checkpoint = a.send(insert('a')).unwrap();
+        let concurrent = b.send(insert('b')).unwrap();
+        a.receive(concurrent);
+
+        a.state_mut()
+            .stabilize(&CausalFrontier::from(checkpoint.event().version()));
+
+        let stable = a.state().stable().inner();
+        assert_eq!(stable.len(), 1);
+        assert_eq!(stable.values().next(), Some(&'a'));
+        assert_eq!(a.state().unstable().len(), 1);
+    }
+
     #[cfg(feature = "fuzz")]
     #[ignore]
     #[test]
@@ -250,18 +277,102 @@ mod tests {
 
         type Log = MapLog<ReconciledOrderedMap<Position, char>>;
 
-        let replica_zero =
-            MetricsSampling::new(CallSampling::All, ReplicaSampling::Indices(vec![0]));
+        let metrics = MetricsSampling::new(CallSampling::All, ReplicaSampling::Indices(vec![0]));
+
+        // One replica cannot reach all the others
+        let reachability = vec![
+            vec![true, true, true, false],
+            vec![true, true, true, false],
+            vec![true, true, true, false],
+            vec![false, false, false, true],
+        ];
 
         let runs = vec![
-            RunConfig::new(ChurnConfig::new(0.4, 0.6), 8, 100_000, None, None)
-                .with_response_time(replica_zero.clone()),
+            RunConfig::new(
+                ChurnConfig::new(0.4, 0.6),
+                4,
+                10_000,
+                Some(reachability),
+                None,
+            )
+            // .with_response_time(replica_zero.clone()),
+            .with_log_size(metrics),
         ];
         let config = FuzzerConfig::<Log, Read<BTreeMap<Position, char>>>::new(
             "reconciled_ordered_map",
             runs,
             Predicate::new(Read::new(), |a, b| a == b),
         );
+
+        fuzzer(config);
+    }
+
+    #[cfg(feature = "fuzz")]
+    #[ignore]
+    #[test]
+    fn fuzz_commitment_reconciled_ordered_map() {
+        use std::collections::BTreeMap;
+
+        use moirai_fuzz::{
+            config::{
+                CallSampling, ChurnConfig, FuzzerConfig, MetricsSampling, OracleDriver, Predicate,
+                ReplicaSampling, RunConfig,
+            },
+            fuzzer::fuzzer,
+        };
+        use moirai_protocol::{
+            commitment::{
+                commit_log::CommitmentLog,
+                commit_protocols::omega::{
+                    omega_commit::OmegaCommit, oracle::Omega, use_omega::UseOmega,
+                },
+                wire_id::StableReplicaId,
+            },
+            data_type::query::Read,
+            state::po_log::MapLog,
+        };
+
+        use super::{ReconciledOrderedMap, position::Position};
+
+        type Log = CommitmentLog<MapLog<ReconciledOrderedMap<Position, char>>, OmegaCommit<Omega>>;
+
+        // One replica cannot reach all the others
+        let reachability = vec![
+            vec![true, true, true, false],
+            vec![true, true, true, false],
+            vec![true, true, true, false],
+            vec![false, false, false, true],
+        ];
+
+        let metrics = MetricsSampling::new(CallSampling::All, ReplicaSampling::Indices(vec![0]));
+        let run = RunConfig::new(
+            ChurnConfig::new(0.4, 0.6),
+            4,
+            10_000,
+            Some(reachability),
+            None,
+        )
+        // .with_response_time(metrics);
+        .with_log_size(metrics)
+        .with_track_stability(ReplicaSampling::Indices(vec![0]));
+        let config = FuzzerConfig::<Log, Read<BTreeMap<Position, char>>>::new(
+            "reconciled_ordered_map_with_commitment",
+            vec![run],
+            Predicate::new(Read::new(), |a, b| a == b),
+        )
+        .with_log_initializer(|log, own, members| {
+            let members: Vec<_> = members
+                .iter()
+                .enumerate()
+                .map(|(index, id)| (StableReplicaId(u16::try_from(index).unwrap()), id.clone()))
+                .collect();
+            let own_id = members.iter().find(|(_, id)| id == own).unwrap().0;
+            *log.protocol_mut() =
+                OmegaCommit::from_parts(Omega::with_leader(members[0].0), members, own_id);
+        })
+        .with_oracle_driver(OracleDriver::new(|log: &mut Log, leader| {
+            log.set_leader(leader.clone());
+        }));
 
         fuzzer(config);
     }
