@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{observers::observer_log::CommitmentAccessor, utils::seed_hex};
 
+pub type LogInitializer<L> = fn(&mut L, &ReplicaId, &[ReplicaId]);
+
 /// Connects the generic fuzzer to a log-specific leader oracle.
 pub struct OracleDriver<L>
 where
@@ -111,6 +113,7 @@ where
     pub display: bool,
     /// Optional adapter used to update a protocol oracle immediately before command preparation.
     pub oracle_driver: Option<OracleDriver<L>>,
+    pub(crate) log_initializer: Option<LogInitializer<L>>,
     pub(crate) commitment_accessor: Option<CommitmentAccessor<L>>,
 }
 
@@ -132,12 +135,19 @@ where
             save: None,
             display: true,
             oracle_driver: None,
+            log_initializer: None,
             commitment_accessor: None,
         }
     }
 
     pub const fn with_oracle_driver(mut self, driver: OracleDriver<L>) -> Self {
         self.oracle_driver = Some(driver);
+        self
+    }
+
+    /// Configure each replica's log before the run, using the member list passed to TCSB bootstrap.
+    pub const fn with_log_initializer(mut self, initialize: LogInitializer<L>) -> Self {
+        self.log_initializer = Some(initialize);
         self
     }
 

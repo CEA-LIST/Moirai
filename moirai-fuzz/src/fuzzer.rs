@@ -58,6 +58,7 @@ where
         save,
         display,
         oracle_driver,
+        log_initializer,
         commitment_accessor,
     } = config;
 
@@ -84,6 +85,7 @@ where
             final_merge,
             &predicate,
             oracle_driver.as_ref(),
+            log_initializer,
             display,
             commitment_accessor,
         );
@@ -191,8 +193,17 @@ pub struct ReplicaStats {
         with = "option_duration_nanos"
     )]
     pub total_response_time: Option<Duration>,
+    /// Total response time divided by the number of delivered events.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "avg_response_time_per_event_ns",
+        with = "option_duration_nanos"
+    )]
+    pub avg_response_time_per_event: Option<Duration>,
+    /// Delivered events per second of total response time, including empty batches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub throughput_calls_per_sec: Option<f64>,
+    pub response_throughput_events_per_sec: Option<f64>,
     //* QUERY TIME */
     #[serde(
         default,
@@ -209,11 +220,13 @@ pub struct ReplicaStats {
     )]
     pub p99_query_time: Option<Duration>,
     //* REPLICA SIZE */
+    /// Largest observed replica size, including the final snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_peak_replica_size: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_replica_size: Option<usize>,
     //* LOG SIZE */
+    /// Footprint at the largest observed log size, including the final snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_peak_log_size: Option<FootprintNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,7 +252,8 @@ impl ReplicaStats {
             avg_response_time: None,
             p99_response_time: None,
             total_response_time: None,
-            throughput_calls_per_sec: None,
+            avg_response_time_per_event: None,
+            response_throughput_events_per_sec: None,
             avg_query_time: None,
             p99_query_time: None,
             sampled_peak_replica_size: None,
@@ -291,7 +305,14 @@ impl ReplicaStats {
         stats.avg_response_time(&recorders.response_recorder);
         stats.p99_response_time(&recorders.response_recorder);
         stats.total_response_time(&recorders.response_recorder);
-        stats.throughput(&recorders.response_recorder);
+        if let Some(total) = stats.total_response_time {
+            stats.avg_response_time_per_event =
+                average_duration(total, recorders.delivered_event_count);
+            if !total.is_zero() {
+                stats.response_throughput_events_per_sec =
+                    Some(recorders.delivered_event_count as f64 / total.as_secs_f64());
+            }
+        }
         stats.avg_query_time(&recorders.query_recorder);
         stats.p99_query_time(&recorders.query_recorder);
         stats.sampled_peak_replica_size(&recorders.replica_size_recorder);
@@ -419,21 +440,6 @@ impl ReplicaStats {
         }
     }
 
-    pub fn throughput(&mut self, response_recorder: &ResponseRecorder) {
-        if is_exhaustive(&response_recorder.config) && !response_recorder.time.is_empty() {
-            let total_response_time = response_recorder
-                .time
-                .iter()
-                .map(|response| response.duration())
-                .sum::<Duration>();
-
-            if !total_response_time.is_zero() {
-                self.throughput_calls_per_sec =
-                    Some(response_recorder.time.len() as f64 / total_response_time.as_secs_f64());
-            }
-        }
-    }
-
     pub fn avg_query_time(&mut self, query_recorder: &QueryRecorder) {
         if query_recorder.config.is_some() && !query_recorder.time.is_empty() {
             let total = query_recorder
@@ -465,6 +471,7 @@ impl ReplicaStats {
                 .size
                 .iter()
                 .map(|sample| sample.bytes)
+                .chain(replica_size_recorder.final_size)
                 .max();
         }
     }
@@ -480,8 +487,10 @@ impl ReplicaStats {
             self.sampled_peak_log_size = log_size_recorder
                 .size
                 .iter()
-                .max_by_key(|sample| sample.footprint.inclusive_bytes)
-                .map(|sample| sample.footprint.clone());
+                .map(|sample| &sample.footprint)
+                .chain(log_size_recorder.final_size.as_ref())
+                .max_by_key(|footprint| footprint.inclusive_bytes)
+                .cloned();
         }
     }
 
@@ -727,8 +736,65 @@ mod tests {
     use crate::{
         config::{ChurnConfig, SaveMode},
         execution_graph::ExecutionGraph,
-        metrics::EffectSample,
+        metrics::{EffectSample, ResponseSample},
     };
+
+    #[test]
+    fn response_throughput_uses_deliveries_and_all_response_time() {
+        let mut interner = Interner::new();
+        let (origin, _) = interner.intern(&ReplicaId::from("a"));
+        let event = EventId::new(origin, 1, interner.resolver().clone());
+        let mut response = ResponseRecorder::new(Some(CallSampling::All));
+        response.time = vec![
+            ResponseSample::from_send(1, Duration::from_millis(100), event.clone()),
+            ResponseSample::from_receive(2, Duration::from_millis(40), event.clone()),
+            ResponseSample::from_batch(3, Duration::from_millis(120), vec![event]),
+            ResponseSample::from_batch(4, Duration::from_millis(40), vec![]),
+        ];
+        let mut recorders = ReplicaRecorders {
+            delivered_event_count: 3,
+            response_recorder: response,
+            ..ReplicaRecorders::default()
+        };
+        let stats = ReplicaStats::from_recorders(&recorders);
+        assert_eq!(stats.total_response_time, Some(Duration::from_millis(300)));
+        assert_eq!(
+            stats.avg_response_time_per_event,
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(stats.response_throughput_events_per_sec, Some(10.0));
+        let json = serde_json::to_value(stats).unwrap();
+        assert_eq!(json["avg_response_time_per_event_ns"], 100_000_000);
+        assert_eq!(json["response_throughput_events_per_sec"], 10.0);
+
+        recorders.response_recorder.config = Some(CallSampling::Every {
+            interval: NonZeroUsize::new(2).unwrap(),
+        });
+        let stats = ReplicaStats::from_recorders(&recorders);
+        assert_eq!(stats.avg_response_time_per_event, None);
+        assert_eq!(stats.response_throughput_events_per_sec, None);
+
+        recorders.response_recorder.config = Some(CallSampling::All);
+        recorders.delivered_event_count = 0;
+        recorders.response_recorder.time.clear();
+        recorders
+            .response_recorder
+            .time
+            .push(ResponseSample::from_batch(
+                1,
+                Duration::from_millis(40),
+                vec![],
+            ));
+        let stats = ReplicaStats::from_recorders(&recorders);
+        assert_eq!(stats.avg_response_time_per_event, None);
+        assert_eq!(stats.response_throughput_events_per_sec, Some(0.0));
+
+        let stats = ReplicaStats::from_recorders(&ReplicaRecorders {
+            response_recorder: ResponseRecorder::new(Some(CallSampling::All)),
+            ..ReplicaRecorders::default()
+        });
+        assert_eq!(stats.response_throughput_events_per_sec, None);
+    }
 
     #[test]
     fn effect_throughput_uses_exhaustive_effect_time() {

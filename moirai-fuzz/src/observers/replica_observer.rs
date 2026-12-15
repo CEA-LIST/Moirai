@@ -316,3 +316,49 @@ where
             + DeepSizeOf::deep_size_of_children(self.log, context)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use moirai_protocol::{
+        commitment::examples::commit_set::{CommitSet, SetUpdate},
+        state::po_log::VecLog,
+    };
+
+    use super::*;
+    use crate::{
+        config::{ChurnConfig, MetricsSampling, RunConfig},
+        fuzzer::ReplicaStats,
+        utils::boostrap::bootstrap_n,
+    };
+
+    #[test]
+    fn response_throughput_counts_deliveries_already_in_the_inbox() {
+        let config = RunConfig::new(ChurnConfig::new(0.0, 1.0), 2, 2, None, None)
+            .with_response_time(MetricsSampling::all());
+        let mut replicas =
+            bootstrap_n::<VecLog<CommitSet<u8>>>(2, &config.metrics, false, [0; 32], None);
+        let mut receiver = replicas.pop().unwrap();
+        let mut sender = replicas.pop().unwrap();
+
+        sender.send(SetUpdate::Add(1)).unwrap();
+        let second = sender.send(SetUpdate::Add(2)).unwrap();
+        receiver.receive(second);
+        assert_eq!(receiver.delivered_count(), 0);
+
+        receiver.receive_batch(sender.pull(sender.since()));
+        receiver.receive_batch(sender.pull(receiver.since()));
+        let measurements = receiver.measurements();
+        let samples = &measurements.response_recorder.time;
+        assert_eq!(samples.len(), 3);
+        assert!(samples[1].event_ids().is_empty());
+        assert_eq!(samples[2].event_ids().len(), 1);
+        assert_eq!(measurements.delivered_event_count, 2);
+        let total: std::time::Duration = samples.iter().map(ResponseSample::duration).sum();
+        let stats = ReplicaStats::from_recorders(&measurements);
+        assert_eq!(stats.total_response_time, Some(total));
+        assert_eq!(
+            stats.response_throughput_events_per_sec,
+            (!total.is_zero()).then(|| 2.0 / total.as_secs_f64())
+        );
+    }
+}

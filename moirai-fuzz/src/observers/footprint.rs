@@ -106,12 +106,21 @@ where
 
 impl<L, A> LogFootprint for CommitmentLog<L, A>
 where
-    L: IsLog,
+    L: IsLog + LogFootprint,
     A: AtomicBroadcastProtocol<L>,
     Self: DeepSizeOf,
 {
     fn footprint(&self) -> FootprintNode {
-        FootprintNode::leaf(self)
+        let child = self.child().footprint();
+        let child_bytes = child.inclusive_bytes;
+        let mut root = FootprintNode::parent(self, vec![child]);
+        // The inclusive total already counts allocations shared with the child once.
+        root.children.push(FootprintNode {
+            name: "Commitment overhead".to_owned(),
+            inclusive_bytes: root.inclusive_bytes.saturating_sub(child_bytes),
+            children: Vec::new(),
+        });
+        root
     }
 }
 

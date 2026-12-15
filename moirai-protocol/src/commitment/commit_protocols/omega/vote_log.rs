@@ -95,12 +95,10 @@ impl VoteLog {
             if state.get(&origin) != Some(&false) {
                 continue;
             }
-            if vertex.vote() != candidate.origin_idx() {
-                state.remove(&origin);
-                continue;
-            }
             if vertex.version().seq_by_idx(candidate.origin_idx()) >= candidate.origin_seq() {
                 state.insert(origin, true);
+            } else if vertex.vote() != candidate.origin_idx() {
+                state.remove(&origin);
             }
         }
     }

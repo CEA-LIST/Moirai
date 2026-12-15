@@ -216,7 +216,8 @@ const fn has_displayable_metrics(stats: &crate::fuzzer::ReplicaStats) -> bool {
         || stats.avg_response_time.is_some()
         || stats.p99_response_time.is_some()
         || stats.total_response_time.is_some()
-        || stats.throughput_calls_per_sec.is_some()
+        || stats.avg_response_time_per_event.is_some()
+        || stats.response_throughput_events_per_sec.is_some()
         || stats.response_sample_count.is_some()
         || stats.effect_sample_count.is_some()
         || stats.query_sample_count.is_some()
@@ -408,8 +409,14 @@ fn replica_metrics_table(replica_idx: usize, stats: &crate::fuzzer::ReplicaStats
     add_metric_row(
         &mut table,
         "Response",
+        "Average time per delivered event",
+        format_optional_duration(stats.avg_response_time_per_event),
+    );
+    add_metric_row(
+        &mut table,
+        "Response",
         "Throughput",
-        format_optional_throughput(stats.throughput_calls_per_sec, "calls/s"),
+        format_optional_throughput(stats.response_throughput_events_per_sec, "events/s"),
     );
 
     add_metric_row(
