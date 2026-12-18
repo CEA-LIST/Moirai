@@ -55,7 +55,10 @@ use crate::list::update::ListUpdate;
 pub struct List<V>(PhantomData<V>);
 
 impl<V: Clone + Debug> List<V> {
-    fn visible_len<U: CausalReplay<ListUpdate<V>>>(stable: &[V], unstable: &U) -> usize {
+    fn visible_len<U>(stable: &[V], unstable: &U) -> usize
+    where
+        U: CausalReplay<ListUpdate<V>>,
+    {
         replay(stable, unstable, unstable.iter()).visible_len()
     }
 }

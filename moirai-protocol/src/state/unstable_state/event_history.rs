@@ -363,7 +363,10 @@ where
     }
 
     /// Retain a suffix per origin; panic before pruning if any removal would create a gap.
-    fn retain<T: Fn(&TaggedOp<O>) -> bool>(&mut self, predicate: T) {
+    fn retain<T>(&mut self, predicate: T)
+    where
+        T: Fn(&TaggedOp<O>) -> bool,
+    {
         // Validate every origin before changing any trace.
         let prefixes: Vec<_> = self
             .history

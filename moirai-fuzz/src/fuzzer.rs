@@ -166,6 +166,9 @@ pub struct ReplicaStats {
         with = "option_duration_nanos"
     )]
     pub total_effect_time: Option<Duration>,
+    /// Delivered events per second of measured effect time, with exhaustive sampling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_throughput_events_per_sec: Option<f64>,
     //* RESPONSE TIME */
     #[serde(
         default,
@@ -232,6 +235,7 @@ impl ReplicaStats {
             avg_effect_time: None,
             p99_effect_time: None,
             total_effect_time: None,
+            effect_throughput_events_per_sec: None,
             avg_response_time: None,
             p99_response_time: None,
             total_response_time: None,
@@ -280,6 +284,10 @@ impl ReplicaStats {
         stats.avg_effect_time(&recorders.effect_recorder);
         stats.p99_effect_time(&recorders.effect_recorder);
         stats.total_effect_time(&recorders.effect_recorder);
+        stats.effect_throughput_events_per_sec = stats
+            .total_effect_time
+            .filter(|total| !total.is_zero())
+            .map(|total| recorders.effect_recorder.time.len() as f64 / total.as_secs_f64());
         stats.avg_response_time(&recorders.response_recorder);
         stats.p99_response_time(&recorders.response_recorder);
         stats.total_response_time(&recorders.response_recorder);
@@ -702,10 +710,16 @@ const fn execution_summary(run_results_list: &[RunRecord]) -> Option<ExecutionSu
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use moirai_protocol::{
         broadcast::internalizer::Interner,
         clock::version_vector::Version,
-        event::{Event, id::EventId, lamport::Lamport},
+        event::{
+            Event,
+            id::{EventId, ResolvedEventId},
+            lamport::Lamport,
+        },
         replica::ReplicaId,
     };
 
@@ -713,7 +727,51 @@ mod tests {
     use crate::{
         config::{ChurnConfig, SaveMode},
         execution_graph::ExecutionGraph,
+        metrics::EffectSample,
     };
+
+    #[test]
+    fn effect_throughput_uses_exhaustive_effect_time() {
+        let mut recorders = ReplicaRecorders {
+            effect_recorder: EffectRecorder::new(Some(CallSampling::All)),
+            ..ReplicaRecorders::default()
+        };
+        assert_eq!(
+            ReplicaStats::from_recorders(&recorders).effect_throughput_events_per_sec,
+            None
+        );
+
+        recorders.effect_recorder.time = [250, 750]
+            .into_iter()
+            .enumerate()
+            .map(|(index, millis)| {
+                let id = index + 1;
+                EffectSample::new(
+                    id,
+                    Duration::from_millis(millis),
+                    ResolvedEventId::new(ReplicaId::from("source"), id),
+                )
+            })
+            .collect();
+        let stats = ReplicaStats::from_recorders(&recorders);
+        assert_eq!(stats.effect_throughput_events_per_sec, Some(2.0));
+        assert_eq!(
+            serde_json::to_value(stats).unwrap()["effect_throughput_events_per_sec"],
+            2.0
+        );
+
+        recorders.effect_recorder.config = Some(CallSampling::Every {
+            interval: NonZeroUsize::new(2).unwrap(),
+        });
+        let stats = ReplicaStats::from_recorders(&recorders);
+        assert_eq!(stats.effect_throughput_events_per_sec, None);
+        assert!(
+            serde_json::to_value(stats)
+                .unwrap()
+                .get("effect_throughput_events_per_sec")
+                .is_none()
+        );
+    }
 
     #[test]
     fn final_value_is_preserved_without_extra_debug_formatting_or_truncation() {
