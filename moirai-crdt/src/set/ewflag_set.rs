@@ -149,7 +149,7 @@ mod tests {
     use moirai_protocol::replica::IsReplica;
 
     use super::*;
-    use crate::utils::bootstrap::twins_log;
+    use crate::utils::bootstrap::{triplet_log, twins_log};
 
     #[test]
     fn default_uw_map() {
@@ -192,6 +192,29 @@ mod tests {
         assert_eq!(
             replica_b.query(&Read::<FxHashSet<&str>>::new()),
             FxHashSet::from_iter(vec!["b", "c"])
+        );
+    }
+
+    #[test]
+    fn concurrent_same_adds() {
+        let (mut replica_a, mut replica_b, _) = triplet_log::<EWFlagSetLog<&str>>();
+
+        let event_a_1 = replica_a.send(SetUpdate::Add("a")).unwrap();
+        let event_b_1 = replica_b.send(SetUpdate::Add("a")).unwrap();
+
+        replica_a.receive(event_b_1);
+        replica_b.receive(event_a_1);
+
+        assert_eq!(
+            2,
+            replica_a
+                .state()
+                .inner
+                .children()
+                .get("a")
+                .unwrap()
+                .unstable()
+                .len()
         );
     }
 

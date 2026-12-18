@@ -72,8 +72,8 @@ pub struct Tcsb<O> {
     last_stable_version: CausalFrontier,
     /// Local mapping between remote replica IDs and local replica indices, and resolver for translating between them.
     interner: Interner,
-    /// The indices of the columns that were updated in the last matrix clock update, used for efficient stable version computation.
-    last_updated_columns: Vec<ReplicaIdx>,
+    /// The indices of the columns that were updated in the last matrix clock update AND can advance stability, used for efficient stable version computation.
+    candidate_columns: Vec<ReplicaIdx>,
 }
 
 impl<O> IsTcsb<O> for Tcsb<O>
@@ -89,7 +89,7 @@ where
             last_stable_version: CausalFrontier::new(resolver.clone()),
             interner,
             replica_idx,
-            last_updated_columns: Vec::new(),
+            candidate_columns: Vec::new(),
         }
     }
 
@@ -128,24 +128,25 @@ where
         if let Some(event) = maybe_event {
             self.inbox.remove(event.id()).unwrap();
             self.matrix_clock.origin_version_mut().join(event.version());
-            self.last_updated_columns = self
-                .matrix_clock
-                .set_by_idx_incremental(event.id().idx(), event.version().clone());
+            self.candidate_columns = self.matrix_clock.set_by_idx_incremental(
+                event.id().idx(),
+                event.version(),
+                &self.last_stable_version,
+            );
             return Some(event);
         }
         None
     }
 
     fn is_stable(&mut self) -> Option<&CausalFrontier> {
-        let lsv = self
+        let changed = self
             .matrix_clock
-            .column_wise_min_incremental(&self.last_stable_version, &self.last_updated_columns);
-        if lsv == self.last_stable_version {
+            .column_wise_min_incremental(&mut self.last_stable_version, &self.candidate_columns);
+        self.candidate_columns.clear();
+        if !changed {
             None
         } else {
-            self.prune_outbox(&lsv);
-            self.last_stable_version = lsv;
-
+            Self::prune_outbox(&mut self.outbox, &self.last_stable_version);
             Some(&self.last_stable_version)
         }
     }
@@ -265,15 +266,17 @@ where
     }
 
     /// Remove events from the outbox that have been delivered by every replica.
-    fn prune_outbox(&mut self, lsv: &CausalFrontier) {
+    fn prune_outbox(
+        outbox: &mut FxHashMap<ReplicaIdx, BTreeMap<usize, Event<O>>>,
+        lsv: &CausalFrontier,
+    ) {
         // For each replica, retain only events with sequence greater than the replica's last stable seq
-        for (replica_idx, events_by_seq) in self.outbox.iter_mut() {
+        for (replica_idx, events_by_seq) in outbox.iter_mut() {
             let lsv_seq = lsv.seq_by_idx(*replica_idx);
             events_by_seq.retain(|seq, _| *seq > lsv_seq);
         }
         // Remove empty replica entries
-        self.outbox
-            .retain(|_, events_by_seq| !events_by_seq.is_empty());
+        outbox.retain(|_, events_by_seq| !events_by_seq.is_empty());
     }
 
     /// Internalize an event by mapping its replica IDs to local indices.

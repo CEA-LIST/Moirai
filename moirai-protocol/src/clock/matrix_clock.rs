@@ -85,16 +85,32 @@ impl MatrixClock {
         *self.entries.get_mut(idx).unwrap() = version;
     }
 
-    pub fn set_by_idx_incremental(&mut self, idx: ReplicaIdx, version: Version) -> Vec<ReplicaIdx> {
-        let entry = self.entries.get_mut(idx).unwrap();
-        let mut updated_columns = Vec::new();
-        for (col_idx, seq) in version.iter() {
-            if seq > entry.seq_by_idx(col_idx) {
-                entry.set_by_idx(col_idx, seq);
-                updated_columns.push(col_idx);
+    /// Update the row and return columns whose minimum may advance.
+    pub fn set_by_idx_incremental(
+        &mut self,
+        idx: ReplicaIdx,
+        version: &Version,
+        last_svv: &CausalFrontier,
+    ) -> Vec<ReplicaIdx> {
+        let row = self.entries.get_mut(idx).unwrap();
+        let mut candidates = Vec::new();
+
+        for (col, seq) in version.iter() {
+            let old = row.seq_by_idx(col);
+
+            if seq <= old {
+                continue;
             }
+
+            // Only a previous minimum can advance the column minimum.
+            if old == last_svv.seq_by_idx(col) {
+                candidates.push(col);
+            }
+
+            row.set_by_idx(col, seq);
         }
-        updated_columns
+
+        candidates
     }
 
     pub fn add_replica(&mut self, idx: ReplicaIdx) {
@@ -126,16 +142,15 @@ impl MatrixClock {
     /// less than or equal to the previous minimum is found, since the minimum then cannot grow.
     pub fn column_wise_min_incremental(
         &self,
-        last_svv: &CausalFrontier,
+        last_svv: &mut CausalFrontier,
         updated_columns: &[ReplicaIdx],
-    ) -> CausalFrontier {
-        let mut svv = last_svv.clone();
-
+    ) -> bool {
+        let mut changed = false;
         for col_idx in updated_columns {
             let mut min_value = Seq::MAX;
             for ver in self.entries.0.iter() {
                 let entry = ver.seq_by_idx(*col_idx);
-                if entry == svv.seq_by_idx(*col_idx) {
+                if entry == last_svv.seq_by_idx(*col_idx) {
                     // Cannot advance this column's minimum
                     min_value = entry;
                     break;
@@ -144,10 +159,12 @@ impl MatrixClock {
                     min_value = entry;
                 }
             }
-            svv.set_by_idx(*col_idx, min_value);
+            if min_value != last_svv.seq_by_idx(*col_idx) {
+                changed = true;
+            }
+            last_svv.set_by_idx(*col_idx, min_value);
         }
-
-        svv
+        changed
     }
 
     /// Check if the matrix clock is square
@@ -272,7 +289,7 @@ mod tests {
             ReplicaIdx(0),
             &[&[5, 11, 1], &[4, 11, 0], &[1, 8, 2]],
         );
-        let baseline_svv = baseline_mc.column_wise_min();
+        let mut baseline_svv = baseline_mc.column_wise_min();
         assert_eq!(
             baseline_svv,
             CausalFrontier::from(Version::build(resolver.clone(), ReplicaIdx(0), &[1, 8, 0]))
@@ -286,13 +303,13 @@ mod tests {
             Version::build(resolver.clone(), ReplicaIdx(2), &[3, 10, 2]),
         );
 
-        let incremental =
-            updated_mc.column_wise_min_incremental(&baseline_svv, &[ReplicaIdx(0), ReplicaIdx(1)]);
+        let _ = updated_mc
+            .column_wise_min_incremental(&mut baseline_svv, &[ReplicaIdx(0), ReplicaIdx(1)]);
         let full = updated_mc.column_wise_min();
 
-        assert_eq!(incremental, full);
+        assert_eq!(baseline_svv, full);
         assert_eq!(
-            incremental,
+            baseline_svv,
             CausalFrontier::from(Version::build(resolver.clone(), ReplicaIdx(0), &[3, 10, 0]))
         );
     }

@@ -257,7 +257,10 @@ mod tests {
     use crate::{
         FxHashSet,
         set::{aw_set::AWSet, update::SetUpdate},
-        utils::{bootstrap::twins_log, set_from_slice},
+        utils::{
+            bootstrap::{triplet_log, twins_log},
+            set_from_slice,
+        },
     };
 
     #[test]
@@ -435,6 +438,19 @@ mod tests {
 
         assert_eq!(replica_a.query(&Read::new()), set_from_slice(&[]));
         assert_eq!(replica_b.query(&Read::new()), set_from_slice(&[]));
+    }
+
+    #[test]
+    fn concurrent_same_adds() {
+        let (mut replica_a, mut replica_b, _) = triplet_log::<VecLog<AWSet<&str>>>();
+
+        let event_a_1 = replica_a.send(SetUpdate::Add("a")).unwrap();
+        let event_b_1 = replica_b.send(SetUpdate::Add("a")).unwrap();
+
+        replica_a.receive(event_b_1);
+        replica_b.receive(event_a_1);
+
+        assert_eq!(2, replica_a.state().unstable().len());
     }
 
     #[test]
