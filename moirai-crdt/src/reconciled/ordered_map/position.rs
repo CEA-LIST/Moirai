@@ -1,3 +1,18 @@
+/////////////////////////////////////////////////////////////////////////////
+//  Copyright (c) 2025, 2026 CEA LIST.
+//
+//  This program and the accompanying materials
+//  are made available under the terms of the Apache License, Version 2.0
+//  which accompanies this distribution, and is available at
+//  https://www.apache.org/licenses/LICENSE-2.0
+//
+//  SPDX-License-Identifier: Apache-2.0
+//
+//  Contributors:
+// Léo Olivier -  (CEA LIST) - Initial implementation
+//
+/////////////////////////////////////////////////////////////////////////////
+
 use std::{
     cmp::Ordering,
     fmt::Debug,
@@ -27,6 +42,13 @@ pub trait Positionable {
 #[derive(Clone, Debug)]
 pub struct Position(Rc<PositionLink>);
 
+impl Position {
+    pub fn new(parent: Option<&Position>, tag: Tag) -> Self {
+        let parent_link = parent.map(|p| Rc::clone(&p.0));
+        Self(Rc::new(PositionLink::new(parent_link, tag)))
+    }
+}
+
 /// Contains a Tag that uniquely idenfities the insertion and a reference to the parent PositionLink.
 #[derive(Debug, Hash)]
 struct PositionLink {
@@ -35,6 +57,13 @@ struct PositionLink {
     // The depth of the node in the insertion path.
     // It is used to avoid deep recursion when comparing two positions.
     depth: usize,
+}
+
+impl PositionLink {
+    pub fn new(parent: Option<Rc<PositionLink>>, tag: Tag) -> Self {
+        let depth = parent.as_ref().map_or(1, |p| p.depth + 1);
+        Self { parent, tag, depth }
+    }
 }
 
 impl Drop for PositionLink {
@@ -53,11 +82,7 @@ impl Positionable for Position {
     type Seed = Tag;
 
     fn position(left: Option<&Self>, seed: &Tag) -> Self {
-        Self(Rc::new(PositionLink {
-            parent: left.map(|left| Rc::clone(&left.0)),
-            tag: seed.clone(),
-            depth: left.map_or(1, |left| left.0.depth + 1),
-        }))
+        Position::new(left, seed.clone())
     }
 }
 
@@ -72,7 +97,6 @@ impl Hash for Position {
     where
         H: Hasher,
     {
-        self.0.depth.hash(state);
         self.0.tag.hash(state);
     }
 }

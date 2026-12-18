@@ -34,7 +34,7 @@ use moirai_protocol::{
 mod position;
 mod sequential;
 
-use self::position::Positionable;
+pub use self::position::{Position, Positionable};
 use crate::reconciled::{ordered_map::sequential::SequentialOrderedMap, reconciliation::Sorted};
 
 pub struct ReconciledOrderedMap<K, V>(PhantomData<(K, V)>);
