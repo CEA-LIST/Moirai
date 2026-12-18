@@ -1,5 +1,6 @@
-use crate::FxHashSet;
 use std::hash::Hash;
+
+use crate::FxHashSet;
 
 pub mod bootstrap;
 
